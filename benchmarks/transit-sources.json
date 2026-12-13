@@ -1,0 +1,97 @@
+[
+  {
+    "id": "aus00",
+    "url": "https://www.capmetro.org/docs/default-source/riders-guide-docs/our-services-docs/pickup-docs/zone-maps/pickup-zone-maps-decker.pdf?sfvrsn=fae7caaa_11",
+    "sha256": "2f8fed2cd3d47d5911c43417dc95a0563349d9ea8f383860391c4b630577a9b2"
+  },
+  {
+    "id": "aus01",
+    "url": "https://www.capmetro.org/docs/default-source/riders-guide-docs/our-services-docs/pickup-docs/zone-maps/pickup-dessau-web.pdf?sfvrsn=4d84d22a_6",
+    "sha256": "4dc94e64479eb184d55c4d51349b22489104fcbd47fd2b74d1da3186b0106eb4"
+  },
+  {
+    "id": "aus02",
+    "url": "https://www.capmetro.org/docs/default-source/riders-guide-docs/our-services-docs/pickup-docs/zone-maps/final-map-pickup-dovesprings.pdf?sfvrsn=b7fe8e22_8",
+    "sha256": "96cf942c3691cde192236bc585c2e9654e0f2ad23c6084c7fee4c308a51c46cc"
+  },
+  {
+    "id": "aus03",
+    "url": "https://www.capmetro.org/docs/default-source/riders-guide-docs/our-services-docs/pickup-docs/zone-maps/pickup-east-atx.pdf?sfvrsn=a935a106_6",
+    "sha256": "589c7bbae6d7727689a40aef46632670225d5ac88d24d1d7c3b6b91b56e1ac1c"
+  },
+  {
+    "id": "aus04",
+    "url": "https://www.capmetro.org/docs/default-source/riders-guide-docs/our-services-docs/pickup-docs/zone-maps/exposition-pickup.pdf?sfvrsn=65c0f73d_9",
+    "sha256": "8890e7a370169b95df999658556bda34000e13c85d03e8101ac8e2e4230aca58"
+  },
+  {
+    "id": "aus05",
+    "url": "https://www.capmetro.org/docs/default-source/riders-guide-docs/our-services-docs/pickup-docs/zone-maps/pickup-lago-vista_map.pdf?sfvrsn=7eb7b0be_4",
+    "sha256": "8782d48242f269f34790c1c9f128434c36e54357cbba838e73936da414f4f300"
+  },
+  {
+    "id": "aus06",
+    "url": "https://www.capmetro.org/docs/default-source/riders-guide-docs/our-services-docs/pickup-docs/zone-maps/pickup-leander-(2).pdf?sfvrsn=9730c6e0_11",
+    "sha256": "57d0acaeb60cbeec0d57644b8ba401f78cd0a6cdb777d76fbaa51ebbcfac3617"
+  },
+  {
+    "id": "aus07",
+    "url": "https://www.capmetro.org/docs/default-source/riders-guide-docs/our-services-docs/pickup-docs/zone-maps/pickup-manor-map.pdf?sfvrsn=f98c377_6",
+    "sha256": "0a13967fa6a93ef1b7cc7334ac71bfc7f59515c1749e0c85945a3429fa90fb4c"
+  },
+  {
+    "id": "aus08",
+    "url": "https://www.capmetro.org/docs/default-source/riders-guide-docs/our-services-docs/pickup-docs/zone-maps/pickup-north-oak-hill-map.pdf?sfvrsn=bf5d7e3_7",
+    "sha256": "b9f0c2297fa938df747fe423019f72033b847fa3c76f0cc70949a6435f2c614e"
+  },
+  {
+    "id": "aus09",
+    "url": "https://www.capmetro.org/docs/default-source/riders-guide-docs/our-services-docs/pickup-docs/zone-maps/pickup-ne-atx.pdf?sfvrsn=aa5053a5_15",
+    "sha256": "f86df9873c19e9b2df3255c7087ca0a7a89369002558606bf21afaf388c29b6a"
+  },
+  {
+    "id": "aus10",
+    "url": "https://www.capmetro.org/docs/default-source/riders-guide-docs/our-services-docs/pickup-docs/zone-maps/pickup-south-menchaca-map.pdf?sfvrsn=202b3e69_6",
+    "sha256": "076aaaa59af27044285fced1c1e46115ea8be8999dd693e3531f8f328e3804b4"
+  },
+  {
+    "id": "aus11",
+    "url": "https://www.capmetro.org/docs/default-source/riders-guide-docs/our-services-docs/pickup-docs/zone-maps/pickup-walnut-creek.pdf?sfvrsn=affe4992_5",
+    "sha256": "e6aa2537a8ee889dd37be5968f14650301e81c7f8b0e353d4cd85e394c1b5a8d"
+  },
+  {
+    "id": "pace0",
+    "url": "https://www.pacebus.com/sites/default/files/2023-11/20231108_SPANISH_RT598s_PaceNapervilleAurora_Transit_OnDemand_Apps_Brochure.pdf",
+    "sha256": "104713156b9a4d7cf6e7c5032beeb1e6769f8ff5db9bea56b49aae38648a982f"
+  },
+  {
+    "id": "pace1",
+    "url": "https://www.pacebus.com/sites/default/files/2026-05/NorthWest%20Cook%20On%20Demand%20Brochure%20-%20Spanish.pdf",
+    "sha256": "8e7f410008f7543856e6945d4c123600c8a25411e69e69e75394a956a86b99d7"
+  },
+  {
+    "id": "pace2",
+    "url": "https://www.pacebus.com/sites/default/files/2023-11/20231108_SPANISH_RT590s_PaceRoundLakeArea_Transit_OnDemand_Apps_Brochure.pdf",
+    "sha256": "beef76656d5b51ab42ffc54b3316e16a48d6fe38a265abd03858ed61911d6d17"
+  },
+  {
+    "id": "pace3",
+    "url": "https://www.pacebus.com/sites/default/files/2023-11/20231108_SPANISH_RT597s_PaceSoutheastAurora_Transit_OnDemand_Apps_Brochure.pdf",
+    "sha256": "e55c97ca3790a1b012b873da4dcc4b421cfba9397ddd4712b86bd5a954d11bb9"
+  },
+  {
+    "id": "pace4",
+    "url": "https://www.pacebus.com/sites/default/files/2023-11/20231108_SPANISH_RT510s_PaceWestJoliet_Transit_OnDemand_Apps_Brochure.pdf",
+    "sha256": "b76e79a98109bcce4797bfbae09a7f44680171079eb1b39bae6113492e9c23c8"
+  },
+  {
+    "id": "dart",
+    "url": "https://dartorgcmsblob.dart.org/prod/docs/default-source/marketing/golink/golinkbro-digital_eff-091525.pdf",
+    "sha256": "4f5e01e7f0edcc70bbed9856366a8eb359aabb85218e6839cc50fea8c27e9017"
+  },
+  {
+    "id": "via",
+    "url": "https://www.viainfo.net/wp-content/uploads/2025/05/VIA24_LINK_English-V2.pdf",
+    "sha256": "768f0c4eaa0f648826eccb193641e4da9169378228a6b68552b7e1a68e2a749b"
+  }
+]

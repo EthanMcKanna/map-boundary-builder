@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 from PIL import Image
 from shapely.geometry import MultiPolygon, Polygon
+from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
 DEFAULT_SIMPLIFY_PX = 6.0
@@ -912,21 +913,28 @@ def remove_exterior_repair_bleeds(mask: np.ndarray, seed_mask: np.ndarray) -> np
 def mask_to_geometry(mask: np.ndarray, simplify_px: float) -> tuple[Polygon | MultiPolygon, int]:
     h, w = mask.shape
     tolerance = max(0.0, float(simplify_px))
-    contours, _ = cv2.findContours(mask.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    # CCOMP promotes islands inside exclusions to separate shells and links
+    # each interior to its actual parent, even with multiple disjoint zones.
+    contours, tree = cv2.findContours(mask.astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
     polygons: list[Polygon] = []
-    min_area = max(200.0, h * w * 0.00005)
-    for contour in contours:
-        if cv2.contourArea(contour) < min_area:
+    # A nested island can be much smaller than a standalone zone.
+    nested = tree is not None and (tree[0, :, 3] >= 0).any()
+    min_area = max(64.0 if nested else 200.0, h * w * 0.00005)
+    for index, contour in enumerate(contours):
+        _, _, child, parent = tree[0, index]
+        if parent >= 0 or cv2.contourArea(contour) < min_area or len(contour) < 3:
             continue
-        coords = [(float(point[0][0]), float(point[0][1])) for point in contour]
-        if len(coords) < 4:
-            continue
-        poly = Polygon(coords)
+        holes = []
+        while child >= 0:
+            ring = contours[child]
+            if len(ring) >= 3 and cv2.contourArea(ring) >= max(16, min_area * 0.08):
+                holes.append(ring[:, 0])
+            child = tree[0, child, 0]
+        poly = Polygon(contour[:, 0], holes)
         if not poly.is_valid:
             poly = poly.buffer(0)
         if poly.is_empty or poly.area < min_area:
             continue
-        poly = simplify_geometry(poly, tolerance)
         if poly.is_valid and not poly.is_empty:
             polygons.append(poly)
 
@@ -934,6 +942,10 @@ def mask_to_geometry(mask: np.ndarray, simplify_px: float) -> tuple[Polygon | Mu
         raise ValueError("No service-area polygon could be extracted from the image.")
 
     merged = unary_union(polygons)
+    # Simplify the entire collection together so a ring cannot cross a
+    # neighboring island. Keep more vertices around small exclusions.
+    if any(p.interiors for p in getattr(merged, "geoms", [merged])):
+        tolerance = min(tolerance, max(1.0, min(h, w) / 520))
     merged = simplify_geometry(merged, tolerance)
     if isinstance(merged, Polygon):
         return orient_pixel_polygon(merged), len(polygons)
@@ -952,9 +964,7 @@ def simplify_geometry(geometry: Polygon | MultiPolygon, tolerance: float) -> Pol
 
 
 def orient_pixel_polygon(poly: Polygon) -> Polygon:
-    if poly.exterior.is_ccw:
-        return poly
-    return Polygon(list(poly.exterior.coords)[::-1], [list(ring.coords) for ring in poly.interiors])
+    return orient(poly, sign=1.0)
 
 
 def extraction_confidence(mask: np.ndarray, style: str, contour_count: int) -> float:
@@ -1024,7 +1034,7 @@ def write_overlay_image(
     table = (values * 0.62 + tint * 0.38).astype(np.uint8)
     mask_u8 = mask.astype(np.uint8)
     out = cv2.copyTo(cv2.LUT(rgb, table[:, None, :]), mask_u8, rgb.copy())
-    contours, _ = cv2.findContours(mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contours, _ = cv2.findContours(mask_u8, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     if contours:
         outline_width = max(2, min(6, round(min(mask.shape) / 360)))
         cv2.drawContours(out, contours, -1, (23, 33, 29), thickness=outline_width)

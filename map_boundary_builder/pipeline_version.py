@@ -46,6 +46,7 @@ PIPELINE_VERSION_FILES = (
     "runtime_warmup.py",
     "segment.py",
     "upload_payload.py",
+    "zone_fill.py",
 )
 # Model artifacts are hashed when present so a retrained boundary model
 # invalidates caches, but a source checkout without the trained model still

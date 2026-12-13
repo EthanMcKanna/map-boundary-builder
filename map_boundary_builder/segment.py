@@ -26,6 +26,7 @@ from .extract import (
     resolve_extraction_hints,
 )
 from .overlay import bordered_fill, contrast_overlay, overlay_mask
+from .zone_fill import printed_zone
 from .model_extract import (
     ModelExtractionConfig,
     load_onnx_session,
@@ -127,6 +128,12 @@ def segment_image(
         and extraction_hints.seed_point is None and extraction_hints.target_rgb is None
     )
     if automatic:
+        mask = printed_zone(rgb)
+        if mask is not None:
+            tolerance = min(simplify_px, max(1.0, min(rgb.shape[:2]) / 500))
+            result = _overlay_result(mask, tolerance, "zone-fill")
+            if result is not None:
+                return result
         mask = overlay_mask(rgb)
         if mask is None:
             mask = contrast_overlay(rgb)

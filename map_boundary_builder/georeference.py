@@ -2430,7 +2430,8 @@ def city_context_line_features(rgb: np.ndarray, pixel_geometry) -> LineFeatureSe
     for poly in getattr(pixel_geometry, "geoms", [pixel_geometry]):
         exterior = np.array(poly.exterior.coords, dtype=np.int32)
         if len(exterior) >= 3:
-            cv2.fillPoly(raster, [exterior], 255)
+            holes = [np.asarray(r.coords, dtype=np.int32) for r in poly.interiors]
+            cv2.fillPoly(raster, [exterior, *holes], 255)
 
     scale = 5 if min(h, w) < 360 else 2
     up = cv2.resize(rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)

@@ -2876,7 +2876,7 @@ function renderBoundarySvg(geojson) {
   boundarySvg.setAttribute("viewBox", `0 0 ${width} ${height}`);
   boundarySvg.innerHTML = `
     <rect x="0" y="0" width="${width}" height="${height}" fill="transparent"></rect>
-    <path d="${pathData}" fill="var(--svg-boundary-fill)" stroke="var(--ink)" stroke-width="5" stroke-linejoin="round"></path>
+    <path d="${pathData}" fill-rule="evenodd" fill="var(--svg-boundary-fill)" stroke="var(--ink)" stroke-width="5" stroke-linejoin="round"></path>
     <circle cx="${offsetX}" cy="${offsetY + usedHeight}" r="5" fill="var(--ink)"></circle>
     <text x="${offsetX}" y="${offsetY + usedHeight + 28}" fill="var(--muted)" font-size="20">${minLon.toFixed(4)}, ${minLat.toFixed(4)}</text>
   `;
