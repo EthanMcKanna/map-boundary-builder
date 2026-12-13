@@ -446,8 +446,8 @@ def test_unguided_overview_uses_fine_verification_before_full_ocr(tmp_path, monk
     assert calls == [352]
 
 
-@pytest.mark.parametrize("anchors", [3, 8])
-def test_large_overlay_keeps_strong_label_fit_and_checks_sparse_one(tmp_path, monkeypatch, anchors):
+@pytest.mark.parametrize("anchors,refined", [(3, False), (5, True), (8, False), (8, True)])
+def test_large_overlay_keeps_strong_label_fit_and_checks_sparse_one(tmp_path, monkeypatch, anchors, refined):
     from dataclasses import replace
 
     from map_boundary_builder.geocoder import GeocodeResult
@@ -467,7 +467,7 @@ def test_large_overlay_keeps_strong_label_fit_and_checks_sparse_one(tmp_path, mo
     points = [ControlPoint(OcrLabel(str(x), x, 200, 25, 12, 99),
                            GeocodeResult(str(x), transform.lon, transform.lat, str(x), None, 1))
               for x in range(100, 100 + 100 * anchors, 100)]
-    labels = GeoreferenceResult(transform, points, 50, 120)
+    labels = GeoreferenceResult(transform, points, 50, 120, road_match=fit.road_match if refined else None)
     monkeypatch.setattr(pipeline, "georeference_from_labels", lambda *a, **kw: labels)
     calls = []
 
@@ -478,5 +478,5 @@ def test_large_overlay_keeps_strong_label_fit_and_checks_sparse_one(tmp_path, mo
     monkeypatch.setattr(road_match, "fit_overview", verify)
     result = pipeline.run_pipeline(path)
     assert result.status == "complete"
-    assert bool(calls) == (anchors == 3)
-    assert result.georeference is (fit if anchors == 3 else labels)
+    assert bool(calls) == (anchors < 6)
+    assert result.georeference is (fit if anchors < 6 else labels)

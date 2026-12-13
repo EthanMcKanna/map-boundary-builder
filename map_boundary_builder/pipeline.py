@@ -531,11 +531,12 @@ def _georeference_and_export(
         # per-request policy also reaches nested place and geocode workers.
         with local_lookups():
             georeference = road_fit or local_fit()
-            # On larger maps retain a well-constrained solution. Search the
-            # street field only for missing or underconstrained placements.
+            # A local road refinement can inherit a bad rotation from a
+            # sparse label fit. Verify it independently just like a raw
+            # label fit. Preserve strong fits and pure road registrations.
             if overview_crop is not None and extraction.style == "overlay" and (
                 georeference is None or (
-                    georeference.road_match is None and (
+                    (georeference.road_match is None or georeference.control_points) and (
                         len(georeference.control_points) < 6 or georeference.transform.confidence < 0.84
                         or abs(georeference.transform.rotation_radians) > 0.04
                     )
