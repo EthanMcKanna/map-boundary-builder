@@ -27,7 +27,7 @@ def prompt(tmp_path, monkeypatch):
 
 def test_city_retry_requires_same_image_and_options_and_is_one_use(prompt):
     state, result, options, digest = prompt
-    web.remember_city_retry(state, options, result)
+    assert web.remember_city_retry(state, options, result)
     for key, settings in (("different", options), (digest, replace(options, seed_point=(3, 7)))):
         with pytest.raises(web.RequestError) as error:
             web.take_city_retry(state.run_id, key, settings)
@@ -52,6 +52,6 @@ def test_city_retry_expires_and_caps_retained_masks(prompt, monkeypatch):
 
 def test_city_retry_never_retains_failed_or_transient_results(prompt):
     state, result, options, _ = prompt
-    web.remember_city_retry(state, options, replace(result, status="failed"))
-    web.remember_city_retry(state, options, replace(result, cacheable=False))
+    assert not web.remember_city_retry(state, options, replace(result, status="failed"))
+    assert not web.remember_city_retry(state, options, replace(result, cacheable=False))
     assert not web.CITY_RETRIES

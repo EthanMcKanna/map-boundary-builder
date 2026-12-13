@@ -122,6 +122,41 @@ def test_needs_city_when_no_georeference(image_path, patched_stages):
     assert result.summary["needs_city"]["reason"] == "no_city_context"
 
 
+def test_printed_diagram_skips_only_unanchored_grid_search(monkeypatch):
+    from dataclasses import replace
+
+    extraction = replace(fake_extraction(), diagnostics={"segmentation_engine": "zone-fill"})
+    rgb = np.full((120, 160, 3), 255, dtype=np.uint8)
+    calls = []
+    monkeypatch.setattr(pipeline_module, "resolve_city_contexts", lambda *a: [])
+    monkeypatch.setattr(pipeline_module, "_label_anchors", lambda *a: [])
+    monkeypatch.setattr(pipeline_module, "georeference_from_city_context", lambda *a: calls.append(a[1]))
+    labels = (replace(fake_labels()[0], text="Service Zone"),)
+    assert pipeline_module._road_search_fallback(rgb, extraction, labels, "Leander") is None
+    assert not calls
+    pipeline_module._road_search_fallback(rgb, extraction, tuple(fake_labels()), "Austin")
+    pipeline_module._road_search_fallback(rgb, fake_extraction(), labels, "Miami")
+    pipeline_module._road_search_fallback(rgb // 2, extraction, labels, "Dallas")
+    assert calls == ["Austin", "Miami", "Dallas"]
+
+
+def test_manual_placement_preserves_unfittable_city_retry(image_path, patched_stages, tmp_path):
+    patched_stages.setattr(pipeline_module, "_road_search_fallback", lambda *args: None)
+    patched_stages.setattr(pipeline_module, "georeference_from_labels", lambda *args, **kwargs: None)
+    patched_stages.setattr(pipeline_module, "LOOKUP_SECONDS", 0)
+    opts = PipelineOptions(allow_manual_placement=True)
+    first = run_pipeline(image_path, options=opts)
+    assert first.status == "needs_city"
+    for prior in (None, first):
+        kwargs = dict(city="Leander, TX", options=opts, debug_dir=tmp_path / "debug")
+        result = run_pipeline(image_path, **kwargs) if prior is None else complete_with_city(image_path, prior, **kwargs)
+        assert result.status == "needs_city"
+        assert result.summary["city_input"] == "Leander, TX"
+        assert result.summary["pixel_geometry"] == first.summary["pixel_geometry"]
+        assert result.overlay_path.is_file()
+        assert result.geojson is None
+
+
 def test_failed_when_city_supplied_but_unfittable(image_path, patched_stages):
     # A live lookup failure would make this a transient, uncacheable miss.
     patched_stages.setattr(pipeline_module, "_road_search_fallback", lambda *args: None)

@@ -375,7 +375,7 @@ form.addEventListener("submit", async (event) => {
     return;
   }
 
-  const resumeId = latestRunStatus === "needs_city" ? latestRunId : null;
+  const resumeId = latestRunStatus === "needs_city" && latestRunSummary?.can_resume !== false ? latestRunId : null;
   resetRun();
   setRunButtonState("running");
   scheduleGenerationRuntimePrewarm({ eager: true, allowDuringRun: true });
@@ -396,6 +396,7 @@ form.addEventListener("submit", async (event) => {
     // controls so an old form, extension, or restored page cannot re-enable
     // exact historical geometry substitution.
     formData.set("no_catalog", "1");
+    formData.set("manual_placement", "1");
     formData.delete("allow_catalog");
     formData.delete("catalog_probe_only");
     formData.delete("catalog_probe_missed");
@@ -2010,8 +2011,10 @@ function applyNeedsCityStatus(status, runId = null) {
   markProgressStep("georeference", "pending", "Waiting for a city name.");
   showNeedsCityPanel(latestRunSummary?.needs_city || null);
   document.querySelector("#manualButton").hidden = !latestRunSummary?.pixel_geometry;
-  setStatus("Boundary extracted, city needed", 100, "needs_city", {
-    note: "Enter the city shown in the screenshot to place the boundary.",
+  const attempted = Boolean(latestRunSummary?.city_input);
+  setStatus(attempted ? "Boundary traced, placement uncertain" : "Boundary extracted, city needed", 100, "needs_city", {
+    note: attempted ? "Try a different city or place the outline manually."
+      : "Enter the city shown in the screenshot to place the boundary.",
   });
   activateTab("input");
   updateRunButton();
@@ -2024,6 +2027,9 @@ function showNeedsCityPanel(needsCity) {
     : [];
   needsCityLabels.hidden = labels.length === 0;
   needsCityLabels.textContent = labels.length ? `Labels read from the map: ${labels.join(", ")}` : "";
+  needsCityPanel.querySelector("p").textContent = latestRunSummary?.city_input
+    ? "The map labels didn't give a reliable match for this city. Your outline is still available."
+    : "Boundary extracted, but the city couldn't be determined.";
   needsCityInput.value = cityInput.value.trim();
   needsCityButton.disabled = !selectedFile;
   needsCityPanel.hidden = false;

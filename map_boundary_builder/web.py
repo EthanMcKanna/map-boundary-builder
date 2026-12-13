@@ -88,17 +88,17 @@ CITY_RETRIES: dict[str, CityRetry] = {}
 MAX_RETRY_MASK_BYTES = 32 * 1024 * 1024
 
 
-def remember_city_retry(state: RunState, options: PipelineOptions, result: PipelineResult) -> None:
+def remember_city_retry(state: RunState, options: PipelineOptions, result: PipelineResult) -> bool:
     if result.status != "needs_city" or result.extraction is None or not result.cacheable:
-        return
+        return False
     size = result.extraction.mask.nbytes
     if size > MAX_RETRY_MASK_BYTES:
-        return
+        return False
     try:
         with state.image_path.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
     except OSError:
-        return
+        return False
     now = time.monotonic()
     with RUNS_LOCK:
         while CITY_RETRIES:
@@ -110,6 +110,7 @@ def remember_city_retry(state: RunState, options: PipelineOptions, result: Pipel
         CITY_RETRIES[state.run_id] = CityRetry(
             state.image_path, state.original_filename, digest, options, result, now + 120,
         )
+    return True
 
 
 def take_city_retry(run_id: str, digest: str, options: PipelineOptions) -> CityRetry:
@@ -211,6 +212,7 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
         extraction_hints = extraction_hints_for_request(fields) or {}
         options = PipelineOptions(
             compact_preview=fields.get("preview") == "compact",
+            allow_manual_placement=fields.get("manual_placement") == "1",
             simplify_px=float_field(fields, "simplify_px", DEFAULT_SIMPLIFY_PX, 0.0, 10.0),
             min_confidence=float_field(fields, "min_confidence", 0.55, 0.0, 1.0),
             min_control_points=int_field(fields, "min_control_points", 3, 0, 12),
@@ -466,7 +468,8 @@ def run_worker(state: RunState, options: PipelineOptions, prior: PipelineResult 
                 state.image_path, city=state.city, output_path=state.output_path,
                 debug_dir=state.debug_dir, options=options, progress=progress,
             )
-        remember_city_retry(state, options, result)
+        if result.status == "needs_city":
+            result.summary["can_resume"] = remember_city_retry(state, options, result)
     except Exception as exc:
         record_event(
             state,
@@ -501,8 +504,11 @@ def run_worker(state: RunState, options: PipelineOptions, prior: PipelineResult 
             state,
             {
                 "stage": "needs_city",
-                "message": "Boundary extracted, but the city could not be determined. "
-                "Enter a city to finish georeferencing.",
+                "message": (
+                    "City match uncertain. Place the boundary manually or try another city."
+                    if result.summary.get("city_input")
+                    else "Boundary extracted. Enter a city to finish georeferencing."
+                ),
                 "percent": 100,
                 "status": "needs_city",
                 "details": result.summary,
