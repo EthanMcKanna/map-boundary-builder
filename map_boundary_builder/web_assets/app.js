@@ -378,6 +378,7 @@ form.addEventListener("submit", async (event) => {
     return;
   }
 
+  const resumeId = latestRunStatus === "needs_city" ? latestRunId : null;
   resetRun();
   setRunButtonState("running");
   scheduleGenerationRuntimePrewarm({ eager: true, allowDuringRun: true });
@@ -435,7 +436,8 @@ form.addEventListener("submit", async (event) => {
       step: "prepare",
       note: "Sending screenshot to the builder.",
     });
-    const { response, payload } = await postRunUpload(formData, uploadFile);
+    const resumed = resumeId && cityValue && await tryCityRetry(resumeId, formData, uploadFile);
+    const { response, payload } = resumed || await postRunUpload(formData, uploadFile);
     if (!response.ok) {
       if (isFailedRunPayload(payload)) {
         finishWithFailedRunPayload(payload);
@@ -1513,6 +1515,20 @@ function fileToBase64(file) {
     reader.onerror = () => reject(reader.error || new Error("Could not read image upload."));
     reader.readAsDataURL(file);
   });
+}
+
+async function tryCityRetry(runId, formData, file) {
+  if (!window.crypto?.subtle || !file.arrayBuffer) return null;
+  const retry = new FormData();
+  for (const [key, value] of formData) {
+    if (typeof value === "string") retry.append(key, value);
+  }
+  retry.set("resume_id", runId);
+  retry.set("image_sha256", await sha256Hex(await file.arrayBuffer()));
+  const response = await fetch("/api/runs", { method: "POST", body: retry });
+  // An expired container, changed settings, or an older server needs the image.
+  if ([400, 404, 409].includes(response.status)) return null;
+  return { response, payload: await responseJsonOrNull(response) };
 }
 
 async function postRunUpload(formData, file, options = {}) {

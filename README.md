@@ -106,7 +106,10 @@ Open `http://127.0.0.1:8765`, drop in a screenshot, and run the builder. The
 app streams each stage, previews the extracted mask, renders the boundary on
 a map, and offers the GeoJSON for download. An optional **City** field
 overrides auto-detection; when a run ends in *city needed*, the app shows
-what it extracted and asks inline.
+what it extracted and asks inline. The server can reuse the mask and labels
+for two minutes when the image digest and settings still match. It holds at
+most eight prompts with up to 32 MiB of masks in total. A changed upload,
+expired prompt, or restarted container triggers a fresh run.
 
 The production app at [mapboundary.app](https://mapboundary.app) serves
 static assets from a Cloudflare Worker. It forwards API requests to a

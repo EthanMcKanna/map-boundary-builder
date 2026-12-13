@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import mimetypes
 import os
@@ -20,7 +21,7 @@ from .extract import DEFAULT_SIMPLIFY_PX
 from .github_reports import FailureReport, GithubReportError, create_failure_issue
 from .image_io import safe_image_extension
 from .pipeline_version import get_pipeline_version, pipeline_version_dependency_versions
-from .pipeline import PipelineOptions, run_pipeline
+from .pipeline import PipelineOptions, PipelineResult, complete_with_city, run_pipeline
 from .request_options import (
     city_hint_for_request,
     extraction_hints_for_request,
@@ -69,6 +70,58 @@ class RunState:
                 "events": self.events[-20:],
                 "artifacts": artifact_urls(self) if self.status in {"complete", "needs_city"} else {},
             }
+
+
+@dataclass(frozen=True)
+class CityRetry:
+    image_path: Path
+    filename: str
+    digest: str
+    options: PipelineOptions
+    result: PipelineResult
+    expires: float
+
+
+# Keep masks only for recent city prompts. Ordinary run history contains
+# descriptions and artifact paths, never a live reference to the mask.
+CITY_RETRIES: dict[str, CityRetry] = {}
+MAX_RETRY_MASK_BYTES = 32 * 1024 * 1024
+
+
+def remember_city_retry(state: RunState, options: PipelineOptions, result: PipelineResult) -> None:
+    if result.status != "needs_city" or result.extraction is None or not result.cacheable:
+        return
+    size = result.extraction.mask.nbytes
+    if size > MAX_RETRY_MASK_BYTES:
+        return
+    try:
+        with state.image_path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    except OSError:
+        return
+    now = time.monotonic()
+    with RUNS_LOCK:
+        while CITY_RETRIES:
+            oldest = next(iter(CITY_RETRIES))
+            used = sum(r.result.extraction.mask.nbytes for r in CITY_RETRIES.values() if r.result.extraction)
+            if len(CITY_RETRIES) < 8 and used + size <= MAX_RETRY_MASK_BYTES and CITY_RETRIES[oldest].expires > now:
+                break
+            del CITY_RETRIES[oldest]
+        CITY_RETRIES[state.run_id] = CityRetry(
+            state.image_path, state.original_filename, digest, options, result, now + 120,
+        )
+
+
+def take_city_retry(run_id: str, digest: str, options: PipelineOptions) -> CityRetry:
+    with RUNS_LOCK:
+        entry = CITY_RETRIES.get(run_id)
+        if (
+            entry is None or entry.expires <= time.monotonic() or entry.options != options
+            or not digest.isascii() or not secrets.compare_digest(entry.digest, digest)
+            or not entry.image_path.is_file()
+        ):
+            raise RequestError(HTTPStatus.CONFLICT, "Retry unavailable. Upload the image again.")
+        return CITY_RETRIES.pop(run_id)
 
 
 class RequestError(ValueError):
@@ -150,23 +203,36 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
         fields, files = self.parse_upload_request()
         city = city_hint_for_request(fields)
         upload = files.get("image")
-        if upload is None:
+        extraction_hints = extraction_hints_for_request(fields) or {}
+        options = PipelineOptions(
+            simplify_px=float_field(fields, "simplify_px", DEFAULT_SIMPLIFY_PX, 0.0, 10.0),
+            min_confidence=float_field(fields, "min_confidence", 0.55, 0.0, 1.0),
+            min_control_points=int_field(fields, "min_control_points", 3, 0, 12),
+            seed_point=extraction_hints.get("seed_point"),  # type: ignore[arg-type]
+            target_rgb=extraction_hints.get("target_rgb"),  # type: ignore[arg-type]
+        )
+        retry = None
+        if upload is not None:
+            original_filename, image_bytes = upload
+            if not image_bytes:
+                raise RequestError(HTTPStatus.BAD_REQUEST, "Uploaded image is empty.")
+        elif city and fields.get("resume_id"):
+            retry = take_city_retry(fields["resume_id"], fields.get("image_sha256", ""), options)
+            original_filename, image_bytes = retry.filename, b""
+        else:
             raise RequestError(HTTPStatus.BAD_REQUEST, "Image upload is required.")
-
-        original_filename, image_bytes = upload
-        if not image_bytes:
-            raise RequestError(HTTPStatus.BAD_REQUEST, "Uploaded image is empty.")
 
         run_id = secrets.token_hex(6)
         output_root = Path(os.environ.get("MAP_BOUNDARY_WEB_OUT", "out/web-runs"))
         run_dir = output_root / run_id
         debug_dir = run_dir / "debug"
         run_dir.mkdir(parents=True, exist_ok=True)
-        ext = safe_extension(original_filename)
-        image_path = run_dir / f"input{ext}"
-        image_path.write_bytes(image_bytes)
+        if retry:
+            image_path = retry.image_path
+        else:
+            image_path = run_dir / f"input{safe_extension(original_filename)}"
+            image_path.write_bytes(image_bytes)
         output_path = run_dir / "boundary.geojson"
-        extraction_hints = extraction_hints_for_request(fields) or {}
         state = RunState(
             run_id=run_id,
             city=city,
@@ -183,13 +249,6 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
         with RUNS_LOCK:
             RUNS[run_id] = state
 
-        options = PipelineOptions(
-            simplify_px=float_field(fields, "simplify_px", DEFAULT_SIMPLIFY_PX, 0.0, 10.0),
-            min_confidence=float_field(fields, "min_confidence", 0.55, 0.0, 1.0),
-            min_control_points=int_field(fields, "min_control_points", 3, 0, 12),
-            seed_point=extraction_hints.get("seed_point"),  # type: ignore[arg-type]
-            target_rgb=extraction_hints.get("target_rgb"),  # type: ignore[arg-type]
-        )
         record_event(
             state,
             {
@@ -199,7 +258,8 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
                 "status": "queued",
             },
         )
-        thread = threading.Thread(target=run_worker, args=(state, options), daemon=True)
+        args = (state, options, retry.result) if retry else (state, options)
+        thread = threading.Thread(target=run_worker, args=args, daemon=True)
         thread.start()
         self.send_json({"id": run_id, "status_url": f"/api/runs/{run_id}"}, status=HTTPStatus.CREATED)
 
@@ -375,7 +435,7 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def run_worker(state: RunState, options: PipelineOptions) -> None:
+def run_worker(state: RunState, options: PipelineOptions, prior: PipelineResult | None = None) -> None:
     build_started = time.perf_counter()
 
     def progress(stage: str, percent: int, detail: str) -> None:
@@ -387,14 +447,17 @@ def run_worker(state: RunState, options: PipelineOptions) -> None:
         )
 
     try:
-        result = run_pipeline(
-            state.image_path,
-            city=state.city,
-            output_path=state.output_path,
-            debug_dir=state.debug_dir,
-            options=options,
-            progress=progress,
-        )
+        if prior is not None and state.city:
+            result = complete_with_city(
+                state.image_path, prior, state.city, output_path=state.output_path,
+                debug_dir=state.debug_dir, options=options, progress=progress,
+            )
+        else:
+            result = run_pipeline(
+                state.image_path, city=state.city, output_path=state.output_path,
+                debug_dir=state.debug_dir, options=options, progress=progress,
+            )
+        remember_city_retry(state, options, result)
     except Exception as exc:
         record_event(
             state,
