@@ -1,3 +1,4 @@
+from io import BytesIO
 import os
 import unittest
 from http import HTTPStatus
@@ -58,6 +59,21 @@ class LocalWebHandlerTests(unittest.TestCase):
             self.assertEqual(web.artifact_file(state, "overlay"), root / "overlay.png")
             (root / "overlay.webp").touch()
             self.assertEqual(web.artifact_file(state, "overlay"), root / "overlay.webp")
+
+    def test_webp_preview_without_system_mime_database(self):
+        request = web.BoundaryWebHandler.__new__(web.BoundaryWebHandler)
+        request.wfile = BytesIO()
+        headers = {}
+        request.send_response = lambda status: self.assertEqual(status, HTTPStatus.OK)
+        request.send_header = headers.__setitem__
+        request.end_headers = lambda: None
+        with TemporaryDirectory() as folder, patch.object(web.mimetypes, "guess_type", return_value=(None, None)):
+            root = Path(folder)
+            state = web.RunState("test", None, "map.png", root, root / "in.png", root / "out.json", root)
+            (root / "overlay.webp").write_bytes(b"test preview")
+            request.send_artifact(state, "overlay")
+        self.assertEqual(headers["Content-Type"], "image/webp")
+        self.assertEqual(request.wfile.getvalue(), b"test preview")
 
     def test_terminal_event_has_bounded_inline_geometry(self):
         with TemporaryDirectory() as folder:
