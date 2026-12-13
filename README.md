@@ -218,6 +218,19 @@ Retraining:
   mapping back through the full screenshot. Use real screenshots to evaluate
   provider differences and the full pipeline.
 
+- `tools.evaluate_street_fit` checks close-ups and larger tinted maps with
+  known translation, scale, angle and compression. It measures center and
+  worst-corner error for returned matches, and reports abstentions and
+  accepted mirrors separately. Add `--end-to-end` to measure the geographic
+  overlap of the exported GeoJSON with the known polygon. These generated
+  scenes share the matcher's street data, so they cannot establish accuracy
+  on a new provider or city.
+
+  ```bash
+  MAP_BOUNDARY_BLOCK_NETWORK=1 .venv/bin/python -m tools.evaluate_street_fit \
+    --seed 951307 --per-city 6 --end-to-end --out out/street-fit.json
+  ```
+
 - `tools/check_promotion.py` is the single gate: a fresh synthetic report
   must meet the committed pre-revamp v12 baseline, and the real manifest may
   not regress any previously-complete case to failure. Baselines live in
@@ -239,6 +252,16 @@ screenshots it can exclude a dark bottom panel. Both paths preserve the
 original image coordinates and require at least seven matching patches
 when using a cropped window. A verified road fit can finish the run
 directly. Otherwise OCR retries at normal resolution.
+
+On filled maps, the matcher uses local brightness to detect a street even
+when its contrast reverses at the boundary. It reduces broad changes in
+brightness during the search, then checks the original streets. Dimmed
+close-ups can search a city center at four times the usual resolution.
+Wide maps can use regional highways or retry on a smaller field of view.
+The matcher verifies each proposal against fine street detail in a 5 × 5
+grid. At least nine distributed patches must agree, with stronger support
+required for weak matches. Disagreement between verified placements or
+insufficient evidence leaves the regular pipeline available.
 
 For a thin outline on a muted map, the matcher checks streets inside
 the outline. When light and dark details are both common, it first

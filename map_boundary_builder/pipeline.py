@@ -169,10 +169,18 @@ def _run(
         summary.update(image_width=width, image_height=height)
 
         road_fit = None
+        overview_crop = None
         if prior is None:
             emit("extract", 20, "Extracting boundary and reading labels")
             window = _road_window(rgb, opts)
             preview = window is not None or _use_road_preview(rgb, opts)
+            if _can_preview(opts) and (window is None or window[2] < width):
+                from .road_match import overview_window
+
+                overview_crop = overview_window(rgb)
+            # On small images, try the street field before expensive full OCR.
+            # Keep the existing fast paths for larger, label-rich source maps.
+            early_overview = overview_crop is not None and max(width, height) < 960
             # On tinted regional maps, the outline and freeway network can
             # independently establish the geometry before running OCR.
             start = time.monotonic()
@@ -187,7 +195,9 @@ def _run(
                     road_fit = candidate
                 timings["road_region_s"] = round(time.monotonic() - search_start, 3)
             if road_fit is None:
-                extraction, labels, error = _extract(normalized, rgb, opts, timings, preview=preview)
+                extraction, labels, error = _extract(
+                    normalized, rgb, opts, timings, preview=preview or early_overview,
+                )
             else:
                 labels, error = (), None
                 timings["extract_s"] = round(time.monotonic() - start, 3)
@@ -207,6 +217,20 @@ def _run(
                 if candidate and candidate.transform.confidence * extraction.confidence >= opts.min_confidence:
                     road_fit = candidate
                 timings["road_window_s"] = round(time.monotonic() - start, 3)
+            if early_overview and extraction is not None and road_fit is None:
+                from .road_match import fit_overview
+
+                if extraction.style == "overlay":
+                    start = time.monotonic()
+                    candidate = fit_overview(rgb, labels, city, overview_crop)
+                    if candidate and candidate.transform.confidence * extraction.confidence >= opts.min_confidence:
+                        road_fit = candidate
+                    timings["street_field_s"] = round(time.monotonic() - start, 3)
+                overview_crop = None
+                if road_fit is None and not preview:
+                    start = time.monotonic()
+                    labels = _read_labels(normalized, rgb, opts, preview=False)
+                    timings["ocr_retry_s"] = round(time.monotonic() - start, 3)
             if preview and extraction is not None and road_fit is None:
                 # Overview thumbnails that retain multiple labels are
                 # promising candidates for a full-resolution label fit.
@@ -261,7 +285,8 @@ def _run(
             extraction=extraction, labels=labels, city=city,
             output_path=Path(output_path) if output_path is not None else None,
             debug_dir=debug, options=opts, summary=summary, timings=timings,
-            road_fit=road_fit, started=started, emit=emit, retry_ocr=prior is None and opts.allow_tesseract_fallback,
+            road_fit=road_fit, overview_crop=overview_crop, started=started, emit=emit,
+            retry_ocr=prior is None and opts.allow_tesseract_fallback,
         )
 
 
@@ -450,6 +475,7 @@ def _georeference_and_export(
     emit: ProgressCallback,
     retry_ocr: bool,
     road_fit: GeoreferenceResult | None = None,
+    overview_crop: tuple[int, int, int, int] | None = None,
 ) -> PipelineResult:
     height, width = rgb.shape[:2]
     stage_start = time.monotonic()
@@ -505,6 +531,23 @@ def _georeference_and_export(
         # per-request policy also reaches nested place and geocode workers.
         with local_lookups():
             georeference = road_fit or local_fit()
+            # On larger maps retain a well-constrained solution. Search the
+            # street field only for missing or underconstrained placements.
+            if overview_crop is not None and extraction.style == "overlay" and (
+                georeference is None or (
+                    georeference.road_match is None and (
+                        len(georeference.control_points) < 6 or georeference.transform.confidence < 0.84
+                        or abs(georeference.transform.rotation_radians) > 0.04
+                    )
+                )
+            ):
+                from .road_match import fit_overview
+
+                start = time.monotonic()
+                candidate = fit_overview(rgb, labels, city, overview_crop)
+                if candidate and candidate.transform.confidence * extraction.confidence >= options.min_confidence:
+                    georeference = candidate
+                timings["street_field_s"] = round(time.monotonic() - start, 3)
             if (
                 georeference is not None and georeference.road_match is None
                 and options.min_control_points <= 3 and len(georeference.control_points) <= 4

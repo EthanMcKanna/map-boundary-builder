@@ -214,3 +214,38 @@ def test_gray_bordered_fill_needs_brightness_separation():
     cv2.polylines(image, [vertices], True, (200, 200, 200), 2)
     mask = bordered_fill(image)
     assert np.sum(mask & truth) / np.sum(mask | truth) > 0.985
+
+
+@pytest.mark.parametrize("tint", [(181, 198, 221), (188, 225, 191), (215, 186, 222)])
+def test_neutral_cutout_recovers_streets_brighter_than_the_zone(tint):
+    from map_boundary_builder.overlay import contrast_overlay
+
+    _, truth = _region()
+    rgb = np.full((*truth.shape, 3), tint, np.uint8)
+    rgb[truth] = (230, 233, 238)
+    # A flat, light icon on a monochrome background lacks street texture.
+    assert contrast_overlay(rgb) is None
+    roads = np.zeros(truth.shape, np.uint8)
+    for x in range(0, 600, 34):
+        cv2.line(roads, (x, 0), (x + 120, 430), 35, 4)
+    roads[::27] = 30
+    rgb = np.clip(rgb.astype(np.int16) + roads[:, :, None], 0, 255).astype(np.uint8)
+    cv2.rectangle(rgb, (0, 0), (172, 56), (250, 250, 250), -1)
+    _, data = cv2.imencode(".jpg", rgb[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 75])
+    image = cv2.cvtColor(cv2.imdecode(data, 1), cv2.COLOR_BGR2RGB)
+    result = contrast_overlay(image)
+    assert result is not None
+    assert np.sum(result & truth) / np.sum(result | truth) > 0.97
+    assert not result[:50, :165].any()
+
+
+def test_neutral_cutout_rejects_rectangular_panels_and_mixed_hue():
+    from map_boundary_builder.overlay import contrast_overlay
+
+    image = np.full((420, 580, 3), (180, 207, 218), np.uint8)
+    panel = image[70:360, 180:470]
+    panel[:] = 237
+    panel[::12] = 253
+    assert contrast_overlay(image) is None
+    image[:, :120] = (208, 182, 222)
+    assert contrast_overlay(image) is None

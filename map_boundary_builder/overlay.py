@@ -295,6 +295,54 @@ def _shaded_phone_zone(rgb, sample):
     return _textured_fill(rgb, region)
 
 
+def _clear_zone(rgb, sample):
+    """Recover a pale cutout even when surrounding streets are brighter than the fill."""
+    hue, saturation, value = cv2.split(sample)
+    # The tint persists across roads while their brightness can vary sharply.
+    # Require a consistent hue on the surroundings and a separate neutral mode.
+    tinted = (saturation >= 24) & (saturation <= 85) & (value >= 145)
+    if not 0.32 < tinted.mean() < 0.88 or np.mean(saturation > 90) > 0.025:
+        return None
+    if _single_hue(hue[tinted]) is None:
+        return None
+    for side in (tinted[:6], tinted[-6:], tinted[:, :6], tinted[:, -6:]):
+        if side.mean() < 0.50:
+            return None
+    pale = (saturation <= 16) & (value >= 180)
+    if not 0.08 < pale.mean() < 0.64:
+        return None
+    background = np.median(saturation[tinted])
+    foreground = np.median(saturation[pale])
+    if background - foreground < 22:
+        return None
+    cutoff = int(foreground + (background - foreground) * 0.34)
+    brightness = int(np.median(value[pale])) - 22
+    evidence = cv2.inRange(cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV), (0, 0, brightness), (179, cutoff, 255))
+    # A white corner card can be separated from the zone by less than one
+    # street width. Strip its continuous runs before closing narrow gaps.
+    vertical = np.minimum.accumulate(evidence, axis=0) | np.minimum.accumulate(evidence[::-1], axis=0)[::-1]
+    horizontal = np.minimum.accumulate(evidence, axis=1) | np.minimum.accumulate(evidence[:, ::-1], axis=1)[:, ::-1]
+    evidence[(vertical & horizontal) > 0] = 0
+    radius = max(2, round(min(rgb.shape[:2]) / 180))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
+    clean = cv2.morphologyEx(evidence, cv2.MORPH_OPEN, kernel)
+    clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    main = max(contours, key=cv2.contourArea)
+    x, y, w, h = cv2.boundingRect(main)
+    height, width = evidence.shape
+    area = cv2.contourArea(main)
+    if min(x, y, width - x - w, height - y - h) <= 0 or not 0.07 * evidence.size < area < 0.93 * w * h:
+        return None
+    region = cv2.drawContours(np.zeros_like(evidence), [main], -1, 255, -1)
+    support = cv2.countNonZero(evidence & region)
+    if support < 0.95 * cv2.countNonZero(region) or support < 0.78 * cv2.countNonZero(evidence):
+        return None
+    return _textured_fill(rgb, region)
+
+
 def contrast_overlay(rgb: np.ndarray) -> np.ndarray | None:
     """Isolate a dominant fill on a white sheet or a tinted dark basemap.
 
@@ -314,6 +362,10 @@ def contrast_overlay(rgb: np.ndarray) -> np.ndarray | None:
             return phone
     if h > 2.3 * w:
         return None
+    if np.mean((sat >= 24) & (value >= 145)) > 0.32:
+        zone = _clear_zone(rgb, sample)
+        if zone is not None:
+            return zone
     paper = np.mean((value >= 248) & (sat < 12)) > 0.40
     levels = None
     if not paper and np.mean((value >= 180) & (sat < 12)) > 0.45:

@@ -388,3 +388,95 @@ def test_regional_thumbnail_retry_requires_agreement(monkeypatch):
     monkeypatch.setattr(road_match, "_match_region", match)
     assert road_match.fit_region(frame, mask, None) is None
     assert attempts == [384, 256]
+
+
+@pytest.mark.parametrize("city,close", [("Denver", False), ("Dallas", True)])
+def test_street_field_recovers_rotated_compressed_maps_and_corners(city, close):
+    from tools.evaluate_street_fit import measure, render
+
+    scene = render(city, np.random.default_rng(553), angle=1.65, size=500, close=close)
+    result = measure(*scene, city)
+    assert result["predicted"] == city
+    # The uneven resize is deliberately half a feature pixel off-center.
+    assert result["center_m"] < 8
+    assert result["worst_corner_m"] < 18
+    assert measure(*scene, city, mirrored=True)["predicted"] is None
+    image = scene[0]
+    window = road_match.overview_window(image)
+    assert road_match.fit_overview(image, (), "Orlando", window) is None
+    assert road_match.fit_overview(image, (), "Denver, Texas", window) is None
+
+
+def test_street_search_checks_detail_and_rejects_multiple_verified_places(monkeypatch):
+    from tools.evaluate_street_fit import render
+
+    image, *_ = render("Austin", np.random.default_rng(553), angle=1.65, size=500)
+    window = road_match.overview_window(image)
+    assert road_match.fit_overview(image, (), "Austin", window) is not None
+    monkeypatch.setattr(road_match, "_street_details", lambda *args: None)
+    assert road_match.fit_overview(image, (), "Austin", window) is None
+
+    def competing(*args, **kwargs):
+        return [(road_match.Peak(city, 0.8, 62, 69, 72), np.zeros(13), 100)
+                for city in ("Denver", "Austin")]
+
+    monkeypatch.setattr(road_match, "_street_matches", competing)
+    assert road_match.fit_overview(image, (), None, window) is None
+
+
+def test_unguided_overview_uses_fine_verification_before_full_ocr(tmp_path, monkeypatch):
+    from tools.evaluate_street_fit import render
+
+    image, *_ = render("Denver", np.random.default_rng(553), angle=1.65, size=500)
+    path = tmp_path / "anonymous.png"
+    Image.fromarray(image).save(path)
+    calls = []
+
+    def read(*args, **kwargs):
+        calls.append(kwargs.get("rapidocr_max_dimension"))
+        return []
+
+    monkeypatch.setattr(pipeline, "extract_ocr_labels_from_rgb", read)
+    monkeypatch.setattr(pipeline, "live_lookups", lambda *a: pytest.fail("unexpected network"))
+    result = pipeline.run_pipeline(path, options=pipeline.PipelineOptions(min_confidence=0.55))
+    assert result.status == "complete"
+    assert result.georeference.transform.city == "Denver"
+    assert result.georeference.road_match.tie_points >= 9
+    assert "street_field_s" in result.summary["timings"]
+    assert calls == [352]
+
+
+@pytest.mark.parametrize("anchors", [3, 8])
+def test_large_overlay_keeps_strong_label_fit_and_checks_sparse_one(tmp_path, monkeypatch, anchors):
+    from dataclasses import replace
+
+    from map_boundary_builder.geocoder import GeocodeResult
+    from map_boundary_builder.georeference import ControlPoint, GeoreferenceResult
+    from tools.evaluate_street_fit import render
+
+    image, *_ = render("Denver", np.random.default_rng(553), angle=0, size=1150)
+    path = tmp_path / "large.png"
+    Image.fromarray(image).save(path)
+    # Isolate ordering from the older road preview and downstream refinement.
+    monkeypatch.setattr(pipeline, "_road_window", lambda *a: None)
+    monkeypatch.setattr(road_match, "refine_label_fit", lambda rgb, fit: fit)
+    monkeypatch.setattr(pipeline, "extract_ocr_labels_from_rgb", lambda *a, **kw: [])
+    fit = road_match.fit_overview(image, (), "Denver", road_match.overview_window(image))
+    assert fit is not None
+    transform = replace(fit.transform, source="label-fit", confidence=0.95, rotation_radians=0.0)
+    points = [ControlPoint(OcrLabel(str(x), x, 200, 25, 12, 99),
+                           GeocodeResult(str(x), transform.lon, transform.lat, str(x), None, 1))
+              for x in range(100, 100 + 100 * anchors, 100)]
+    labels = GeoreferenceResult(transform, points, 50, 120)
+    monkeypatch.setattr(pipeline, "georeference_from_labels", lambda *a, **kw: labels)
+    calls = []
+
+    def verify(*args):
+        calls.append(True)
+        return fit
+
+    monkeypatch.setattr(road_match, "fit_overview", verify)
+    result = pipeline.run_pipeline(path)
+    assert result.status == "complete"
+    assert bool(calls) == (anchors == 3)
+    assert result.georeference is (fit if anchors == 3 else labels)
