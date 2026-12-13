@@ -149,6 +149,17 @@ def overlay_mask(rgb: np.ndarray) -> np.ndarray | None:
         return None
     if any(np.count_nonzero(edge) > 0.1 * len(edge) for edge in (region[0], region[-1], region[:, 0], region[:, -1])):
         return None
+    # Wide area charts have a horizontal baseline and a completely flat
+    # interior. Check for actual map detail before treating one as a fill.
+    x, y, width, height = cv2.boundingRect(retained[0])
+    if width > 0.75 * w and height > 0.2 * h:
+        base = region[y + height - max(5, height // 20):y + height, x:x + width]
+        if np.count_nonzero(base.any(axis=0)) > 0.94 * width:
+            inside = cv2.erode(region, np.ones((17, 17), np.uint8))
+            gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+            detail = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+            if cv2.countNonZero(inside & (detail > 10).astype(np.uint8)) < 0.001 * cv2.countNonZero(inside):
+                return None
     support = cv2.countNonZero(region & evidence)
     if dark and midtone is None:
         # A partially connected fill can split at narrow streets. Leave

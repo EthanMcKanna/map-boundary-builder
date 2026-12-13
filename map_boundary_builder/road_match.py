@@ -1,4 +1,4 @@
-"""Register north-up maps against a small index of public OSM road geometry."""
+"""Register near-north-up maps against a small index of public OSM road geometry."""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ class Peak:
     x: float
     y: float
     span: float
+    rotation: float = 0.0
 
 
 @lru_cache(maxsize=1)
@@ -67,13 +68,19 @@ def _mask_empty_windows(scores, city, w, h):
     scores[counts < w * h * 0.01] = -1
 
 
-def _features(rgb: np.ndarray) -> np.ndarray:
+def _features(rgb: np.ndarray, *, mixed: bool = False) -> np.ndarray:
     scale = min(1.0, 512 / max(rgb.shape[:2]))
     small = cv2.resize(rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
     # Thin strokes stand out against either polarity of slowly varying fill.
     # Clipping limits the influence of text, badges and the service outline.
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    if mixed:
+        # Light roads on a dark fill can cross into a pale basemap
+        # where the same road becomes darker than the background.
+        light = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
+        dark = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel)
+        return np.minimum(cv2.max(light, dark), 18).astype(np.float32)
     op = cv2.MORPH_TOPHAT if gray.mean() < 128 else cv2.MORPH_BLACKHAT
     return np.minimum(cv2.morphologyEx(gray, op, kernel), 18).astype(np.float32)
 
@@ -95,9 +102,9 @@ def _atlas_statistics(city: str):
 
 
 def _window_sums(integral, w, h):
-    result = integral[h:, w:] - integral[:-h, w:]
-    result -= integral[h:, :-w]
-    result += integral[:-h, :-w]
+    result = cv2.subtract(integral[h:, w:], integral[:-h, w:])
+    cv2.subtract(result, integral[h:, :-w], result)
+    cv2.add(result, integral[:-h, :-w], result)
     return result
 
 
@@ -115,17 +122,18 @@ def _query_spectrum(template):
 def _correlate(city, spectrum, w, h):
     reference, total, squares = _atlas_statistics(city)
     product = cv2.mulSpectrums(reference, spectrum, 0, conjB=True)
-    correlation = cv2.idft(product, flags=cv2.DFT_SCALE)
+    rows = reference.shape[0] - h + 1
+    correlation = cv2.idft(product, flags=cv2.DFT_SCALE, nonzeroRows=rows)
     # Only take windows fully inside the atlas so the circular transform
     # never wraps a road from one edge of the tile to the opposite edge.
-    scores = correlation[:reference.shape[0] - h + 1, :reference.shape[1] - w + 1]
+    scores = correlation[:rows, :reference.shape[1] - w + 1]
     energy = _window_sums(squares, w, h)
     sums = _window_sums(total, w, h)
-    sums *= sums
-    energy -= sums * (1.0 / (w * h))
+    cv2.multiply(sums, sums, sums, scale=1.0 / (w * h))
+    cv2.subtract(energy, sums, energy)
     np.maximum(energy, 1.0, out=energy)
-    scores /= np.sqrt(energy, out=energy)
-    return scores
+    cv2.sqrt(energy, energy)
+    return cv2.divide(scores, energy, dtype=cv2.CV_32F)
 
 
 def _search(features, cities):
@@ -200,8 +208,16 @@ def _refine(features, peak):
     return best, reference, target, origin, step, cv2.countNonZero(crop)
 
 
-def _align_patches(peak, reference, target, origin, step):
-    """Measure local offsets independently and polish north-up scale/translation."""
+def _peak_offset(left, center, right):
+    """Fit a parabola through the three samples around a correlation maximum."""
+    curvature = 2 * center - left - right
+    if curvature <= 1e-6:
+        return 0.0
+    return 0.5 * (right - left) / curvature
+
+
+def _align_patches(peak, reference, target, origin, step, shape):
+    """Measure local offsets independently and refine scale, angle and position."""
     h, w = target.shape
     radius = 6
     pairs = []
@@ -220,25 +236,48 @@ def _align_patches(peak, reference, target, origin, step):
             _, score, _, (u, v) = cv2.minMaxLoc(scores)
             if score < 0.45 or max(abs(u - radius), abs(v - radius)) > 3:
                 continue
+            dx = _peak_offset(float(scores[v, u - 1]), score, float(scores[v, u + 1]))
+            dy = _peak_offset(float(scores[v - 1, u]), score, float(scores[v + 1, u]))
             # Reject straight streets that constrain only one axis.
             scores[max(0, v - 2):v + 3, max(0, u - 2):u + 3] = -1
             if scores.max() > score - 0.06:
                 continue
-            pairs.append(((left + right - w) / 2, (top + bottom - h) / 2, u - radius, v - radius))
+            pairs.append(((left + right - w) / 2, (top + bottom - h) / 2, u + dx - radius, v + dy - radius))
     if len(pairs) < 5:
         return None
     points, offsets = np.hsplit(np.asarray(pairs), 2)
-    centered = points - points.mean(axis=0)
     if np.any(np.ptp(points, axis=0) < np.array([w, h]) * 0.45):
         return None
-    delta = float((centered * offsets).sum() / (centered ** 2).sum())
-    shift = np.median(offsets - points * delta, axis=0)
-    errors = np.linalg.norm(offsets - points * delta - shift, axis=1)
-    if abs(delta) > 0.02 or np.quantile(errors, 0.9) > 2.5:
+    # The resized template has an integer aspect ratio. Undo its rounding
+    # before estimating a similarity transform from the patch displacements.
+    expected = np.array(shape[::-1]) * (max(w, h) / max(shape))
+    ideal = points * (expected / [w, h])
+    offsets += points - ideal
+    centered = ideal - ideal.mean(axis=0)
+    norm = (centered ** 2).sum()
+    delta = float((centered * offsets).sum() / norm)
+    # A positive geographic angle turns a rightward vector up in image space.
+    perpendicular = ideal[:, ::-1] * (1, -1)
+    spin = float(((perpendicular - perpendicular.mean(axis=0)) * offsets).sum() / norm)
+    residuals = offsets - ideal * delta
+    if len(points) >= 7 and abs(spin) >= 0.003:
+        rotated = residuals - perpendicular * spin
+        before = np.linalg.norm(residuals - np.median(residuals, axis=0), axis=1)
+        after = np.linalg.norm(rotated - np.median(rotated, axis=0), axis=1)
+        if np.median(after) < 0.70 * np.median(before):
+            residuals = rotated
+        else:
+            spin = 0.0
+    else:
+        spin = 0.0
+    shift = np.median(residuals, axis=0)
+    errors = np.linalg.norm(residuals - shift, axis=1)
+    if abs(delta) > 0.02 or abs(spin) > 0.04 or np.quantile(errors, 0.9) > 2.5:
         return None
     refined = Peak(
         peak.city, peak.score, peak.x + float(shift[0]) * step,
-        peak.y + float(shift[1]) * step, peak.span * (1 + delta),
+        peak.y + float(shift[1]) * step, peak.span * float(np.hypot(1 + delta, spin)),
+        float(np.arctan2(spin, 1 + delta)),
     )
     return refined, errors * step
 
@@ -280,14 +319,27 @@ def fit_roads(
     peak, reference, target, origin, step, samples = matches[0]
     # Global correlation alone can be dominated by one highway or a coast.
     # Require spatial support and reject near-ties with another placement.
-    if peak.score < 0.50:
-        return None
     if len(matches) > 1 and peak.score - matches[1][0].score < 0.07:
         return None
-    aligned = _align_patches(peak, reference, target, origin, step)
+    aligned = _align_patches(peak, reference, target, origin, step, rgb.shape[:2])
     if aligned is None:
         return None
     peak, errors = aligned
+    if peak.score < 0.50:
+        # Slight rotation can hide a good global match. Only remeasure it
+        # if the patches independently agree on the angle. No angle sweep.
+        if len(errors) < 10 or abs(peak.rotation) < 0.008:
+            return None
+        h, w = features.shape
+        matrix = cv2.getRotationMatrix2D(((w - 1) / 2, (h - 1) / 2), np.degrees(peak.rotation), 1)
+        rotated = cv2.warpAffine(features, matrix, (w, h))
+        check, reference, target, origin, step, _ = _refine(rotated, peak)
+        if check.score < max(0.55, peak.score + 0.07):
+            return None
+        verified = _align_patches(check, reference, target, origin, step, rgb.shape[:2])
+        if verified is None or len(verified[1]) < 8 or abs(verified[0].rotation) > 0.005:
+            return None
+        peak = replace(peak, score=check.score)
     return _registration(peak, errors, samples, width, height)
 
 
@@ -305,9 +357,12 @@ def _registration(peak, errors, samples, width, height):
     # quantize to zero. It is a ranking score, not a calibrated probability.
     confidence = confidence_from_fit(len(errors), 16, median, p90)
     transform = GeoreferenceTransform(
-        city=peak.city, lon=lon, lat=lat, origin_x_ratio=0.5, origin_y_ratio=0.5,
+        city=peak.city, lon=lon, lat=lat,
+        # OpenCV contours use integer pixel centers. The matched window
+        # center lies halfway between the first and last sample.
+        origin_x_ratio=(width - 1) / (2 * width), origin_y_ratio=(height - 1) / (2 * height),
         meters_per_pixel=peak.span * factor * resolution / max(width, height),
-        rotation_radians=0.0, confidence=min(confidence, peak.score ** 0.5), source="osm-road-correlation",
+        rotation_radians=peak.rotation, confidence=min(confidence, peak.score ** 0.5), source="osm-road-correlation",
     )
     return GeoreferenceResult(
         transform=transform, control_points=[], residual_median_m=float(median), residual_p90_m=float(p90),
@@ -333,19 +388,19 @@ def refine_label_fit(rgb: np.ndarray, fit: GeoreferenceResult) -> GeoreferenceRe
 
     meters = resolution * len(_tile(seed.city)) / GRID
     span = max(w, h) * seed.meters_per_pixel / meters
-    if not 24 <= span <= GRID:
+    if not 24 <= span <= GRID + 2 * PAD:
         return fit
-    x, y = lonlat_to_mercator(*pixel_to_lonlat(w / 2, h / 2, w, h, seed))
+    x, y = lonlat_to_mercator(*pixel_to_lonlat((w - 1) / 2, (h - 1) / 2, w, h, seed))
     cx, cy = lonlat_to_mercator(*entries[seed.city]["center"])
     # Invert the atlas pixel-center convention in _registration.
     center = GRID / 2 + 0.5 * resolution / meters
     prior = Peak(seed.city, 0, center + (x - cx) / meters, center + (cy - y) / meters, span)
     if not (0 < prior.x < GRID and 0 < prior.y < GRID):
         return fit
-    peak, reference, target, origin, step, samples = _refine(_features(rgb), prior)
+    peak, reference, target, origin, step, samples = _refine(_features(rgb, mixed=True), prior)
     if peak.score < 0.55:
         return fit
-    aligned = _align_patches(peak, reference, target, origin, step)
+    aligned = _align_patches(peak, reference, target, origin, step, rgb.shape[:2])
     if aligned is None:
         return fit
     peak, errors = aligned

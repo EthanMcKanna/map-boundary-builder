@@ -93,3 +93,12 @@ def test_large_clear_interior_is_not_automatically_filled():
     rgb[truth] = (36, 95, 240)
     rgb[120:210, 170:270] = 240
     assert overlay_mask(rgb) is None
+
+
+def test_wide_flat_area_chart_is_not_a_map():
+    rgb = np.full((480, 720, 3), 40, np.uint8)
+    shape = np.array([(30, 185), (190, 80), (320, 260), (540, 150), (690, 90), (690, 420), (30, 420)])
+    cv2.fillPoly(rgb, [shape], (155, 54, 201))
+    assert overlay_mask(rgb) is None
+    rgb[120:400:32, 150:300] = (187, 80, 219)
+    assert overlay_mask(rgb) is not None

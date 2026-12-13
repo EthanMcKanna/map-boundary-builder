@@ -286,9 +286,15 @@ def _unsupported_map(extraction: ExtractionResult, labels: tuple[OcrLabel, ...])
         return False
     if core < 0.05 and extraction.coverage_ratio < 0.04:
         return True
+    text = " ".join(label.text.casefold() for label in labels)
+    # An ordered risk legend plus multiple regions signals a thematic
+    # map. A single neighborhood name such as High Point is insufficient.
+    if extraction.contour_count >= 3 and re.search(r"\b(?:risk|hazard|vulnerability)\b", text):
+        levels = set(re.findall(r"\b(?:low|moderate|medium|high|severe|extreme)\b", text))
+        if len(levels) >= 3:
+            return True
     if core >= 0.65:
         return False
-    text = " ".join(label.text.casefold() for label in labels)
     endpoint = re.search(r"\b(?:pick[ -]?up|drop[ -]?off)\b", text)
     trip = re.search(r"\b(?:cancel (?:ride|trip)|trip fare|ride receipt|plate [a-z0-9]{4,})\b", text)
     return bool(endpoint and trip)
