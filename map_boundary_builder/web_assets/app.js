@@ -1,3 +1,4 @@
+const replaceButton = document.querySelector("#replaceButton");
 const form = document.querySelector("#runForm");
 const imageInput = document.querySelector("#imageInput");
 const dropZone = document.querySelector("#dropZone");
@@ -6,7 +7,6 @@ const dropTitle = document.querySelector("#dropTitle");
 const dropMeta = document.querySelector("#dropMeta");
 const brandButton = document.querySelector("#brandButton");
 const brandHomeLink = document.querySelector("#brandHomeLink");
-const brandMark = document.querySelector(".brand-mark");
 const runButton = document.querySelector("#runButton");
 const runButtonLabel = runButton.querySelector(".primary-action-label");
 const progressPanel = document.querySelector("#progressPanel");
@@ -61,7 +61,6 @@ const tabs = [...document.querySelectorAll(".tab")];
 const panes = [...document.querySelectorAll(".pane")];
 const themeModeButtons = [...document.querySelectorAll("[data-theme-mode]")];
 const themeColorMeta = document.querySelector('meta[name="theme-color"]');
-const iconLinks = [...document.querySelectorAll('link[rel="icon"], link[rel="apple-touch-icon"]')];
 
 let selectedFile = null;
 let latestGeojson = null;
@@ -178,7 +177,7 @@ const RUN_BUTTON_LABELS = {
   ready: "Build boundary",
   running: "Building",
 };
-const EMPTY_DROP_TITLE = "Drop or paste map screenshot";
+const EMPTY_DROP_TITLE = "Map to GeoJSON";
 const EMPTY_DROP_META = "PNG, JPG, WebP, AVIF, GIF, BMP, TIFF, SVG";
 const CLIPBOARD_IMAGE_EXTENSIONS = new Map([
   ["image/avif", "avif"],
@@ -195,10 +194,6 @@ const MAX_HISTORY_BYTES = 4_400_000;
 const MAX_HISTORY_TITLE_LENGTH = 80;
 const COPY_BUTTON_IDLE_HTML = copyButton.innerHTML;
 const systemThemeMedia = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
-const iconAssets = {
-  light: "/static/boundary-builder-icon.png",
-  dark: "/static/boundary-builder-icon-dark.png",
-};
 let activeThemeMode = loadThemeMode();
 const embeddedRunCachePipelineVersionValue = embeddedRunCachePipelineVersion();
 let cachedRunCacheRuntimeVersion = null;
@@ -347,6 +342,8 @@ inputPreview.addEventListener("click", (event) => {
 });
 
 document.addEventListener("paste", handleClipboardPaste);
+
+replaceButton.addEventListener("click", () => imageInput.click());
 
 runButton.addEventListener("click", (event) => {
   if (selectedFile || isRunButtonRunning()) return;
@@ -588,9 +585,9 @@ document.addEventListener("click", (event) => {
 function loadThemeMode() {
   try {
     const storedMode = localStorage.getItem(THEME_STORAGE_KEY);
-    return THEME_MODES.has(storedMode) ? storedMode : "system";
+    return THEME_MODES.has(storedMode) ? storedMode : "dark";
   } catch (error) {
-    return "system";
+    return "dark";
   }
 }
 
@@ -606,9 +603,8 @@ function applyThemeMode(mode, options = {}) {
     button.setAttribute("aria-pressed", String(isActive));
   });
   if (themeColorMeta) {
-    themeColorMeta.content = resolvedMode === "dark" ? "#101512" : "#f8f6ee";
+    themeColorMeta.content = resolvedMode === "dark" ? "#0a0a0a" : "#ffffff";
   }
-  syncThemeIcons(resolvedMode);
   if (options.persist !== false) {
     try {
       localStorage.setItem(THEME_STORAGE_KEY, nextMode);
@@ -617,16 +613,6 @@ function applyThemeMode(mode, options = {}) {
     }
   }
   syncBoundaryMapTheme();
-}
-
-function syncThemeIcons(resolvedMode) {
-  const icon = iconAssets[resolvedMode] || iconAssets.light;
-  if (brandMark && brandMark.getAttribute("src") !== icon) {
-    brandMark.src = icon;
-  }
-  iconLinks.forEach((link) => {
-    if (link.getAttribute("href") !== icon) link.href = icon;
-  });
 }
 
 function resolvedThemeMode(mode = activeThemeMode) {
@@ -748,6 +734,7 @@ function setSelectedFile(file) {
   pendingRunCacheKey = null;
   pendingRunCacheKeys = [];
   pendingRunCacheKeysPromise = null;
+  void loadMapRenderer();
   selectedImageHashTask = createImageHashTask(file);
   progressValue = 0;
   stopEstimatedProgress();
@@ -1723,7 +1710,7 @@ function setStatus(message, percent, status = "running", options = {}) {
   progressFill.style.width = `${progressValue}%`;
   progressMeter.setAttribute("aria-valuenow", String(progressValue));
   if (status === "error") {
-    progressFill.style.background = "var(--coral)";
+    progressFill.style.background = "var(--ink)";
     progressMeter.classList.add("error");
   } else {
     progressFill.style.background = "";
@@ -2634,7 +2621,7 @@ function imageUrlToStoredDataUrl(src) {
         canvas.width = width;
         canvas.height = height;
         const context = canvas.getContext("2d");
-        context.fillStyle = cssVariable("--paper", "#f8f6ee");
+        context.fillStyle = cssVariable("--paper", "#ffffff");
         context.fillRect(0, 0, width, height);
         context.drawImage(image, 0, 0, width, height);
         resolve(canvas.toDataURL("image/jpeg", 0.78));
@@ -2648,8 +2635,33 @@ function imageUrlToStoredDataUrl(src) {
   });
 }
 
+// The editor and GeoJSON export work without the third-party map renderer.
+let mapRendererReady;
+let mapUnavailable = false;
+function loadMapRenderer() {
+  if (window.maplibregl) return Promise.resolve(true);
+  if (!mapRendererReady) {
+    mapRendererReady = new Promise((resolve) => {
+      const base = "https://unpkg.com/maplibre-gl@5.24.0/dist/maplibre-gl";
+      const style = document.createElement("link");
+      style.rel = "stylesheet";
+      style.href = base + ".css";
+      const script = document.createElement("script");
+      script.src = base + ".js";
+      script.onload = () => resolve(Boolean(window.maplibregl));
+      script.onerror = () => resolve(false);
+      document.head.append(style, script);
+    });
+  }
+  return mapRendererReady;
+}
+
 function renderBoundary(geojson) {
   boundaryPane.classList.add("has-content");
+  if (mapUnavailable) {
+    renderBoundarySvg(geojson);
+    return;
+  }
   if (window.maplibregl && boundaryMapEl) {
     boundarySvg.classList.remove("ready");
     boundarySvg.innerHTML = "";
@@ -2660,12 +2672,17 @@ function renderBoundary(geojson) {
     return;
   }
   renderBoundarySvg(geojson);
+  loadMapRenderer().then((loaded) => {
+    if (loaded && latestGeojson === geojson) renderBoundary(geojson);
+  });
 }
 
 function renderBoundaryMapWhenVisible(geojson) {
   window.requestAnimationFrame(() => {
+    if (geojson !== latestGeojson) return;
     renderBoundaryMap(geojson);
     window.setTimeout(() => {
+      if (geojson !== latestGeojson) return;
       if (boundaryMap && latestBoundaryBounds) {
         boundaryMap.resize();
         fitBoundaryMap(latestBoundaryBounds);
@@ -2677,7 +2694,7 @@ function renderBoundaryMapWhenVisible(geojson) {
 }
 
 function renderBoundaryMap(geojson) {
-  if (!window.maplibregl || !boundaryMapEl) {
+  if (mapUnavailable || !window.maplibregl || !boundaryMapEl) {
     renderBoundarySvg(geojson);
     return;
   }
@@ -2692,13 +2709,21 @@ function renderBoundaryMap(geojson) {
 
   if (!boundaryMap) {
     currentBoundaryMapStyle = boundaryMapStyleUrl();
-    boundaryMap = new maplibregl.Map({
-      container: boundaryMapEl,
-      style: currentBoundaryMapStyle,
-      center: [(bounds.minLon + bounds.maxLon) / 2, (bounds.minLat + bounds.maxLat) / 2],
-      zoom: 11,
-      attributionControl: { compact: true },
-    });
+    try {
+      boundaryMap = new maplibregl.Map({
+        container: boundaryMapEl,
+        style: currentBoundaryMapStyle,
+        center: [(bounds.minLon + bounds.maxLon) / 2, (bounds.minLat + bounds.maxLat) / 2],
+        zoom: 11,
+        attributionControl: { compact: true },
+      });
+    } catch {
+      // A browser with WebGL disabled can still preview the exported polygon.
+      mapUnavailable = true;
+      boundaryMapEl.classList.remove("ready");
+      renderBoundarySvg(geojson);
+      return;
+    }
     boundaryMap.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
   } else if (currentBoundaryMapStyle !== boundaryMapStyleUrl()) {
     currentBoundaryMapStyle = boundaryMapStyleUrl();
@@ -2735,7 +2760,7 @@ function isBoundaryStyleLoadingError(error) {
 function updateBoundaryLayerPaint() {
   if (!boundaryMap) return;
   try {
-    const color = cssVariable("--green", "#0e6f5c");
+    const color = cssVariable("--ink", "#171717");
     if (boundaryMap.getLayer(BOUNDARY_FILL_ID)) {
       boundaryMap.setPaintProperty(BOUNDARY_FILL_ID, "fill-color", color);
     }
@@ -2768,7 +2793,7 @@ function upsertBoundaryLayers(geojson) {
       type: "fill",
       source: BOUNDARY_SOURCE_ID,
       paint: {
-        "fill-color": cssVariable("--green", "#0e6f5c"),
+        "fill-color": cssVariable("--ink", "#171717"),
         "fill-opacity": 0.24,
       },
     });
@@ -2780,7 +2805,7 @@ function upsertBoundaryLayers(geojson) {
       type: "line",
       source: BOUNDARY_SOURCE_ID,
       paint: {
-        "line-color": cssVariable("--green", "#0e6f5c"),
+        "line-color": cssVariable("--ink", "#171717"),
         "line-width": 4,
         "line-opacity": 0.96,
       },
@@ -2842,8 +2867,8 @@ function renderBoundarySvg(geojson) {
   boundarySvg.setAttribute("viewBox", `0 0 ${width} ${height}`);
   boundarySvg.innerHTML = `
     <rect x="0" y="0" width="${width}" height="${height}" fill="transparent"></rect>
-    <path d="${pathData}" fill="var(--svg-boundary-fill)" stroke="var(--green)" stroke-width="5" stroke-linejoin="round"></path>
-    <circle cx="${offsetX}" cy="${offsetY + usedHeight}" r="5" fill="var(--gold)"></circle>
+    <path d="${pathData}" fill="var(--svg-boundary-fill)" stroke="var(--ink)" stroke-width="5" stroke-linejoin="round"></path>
+    <circle cx="${offsetX}" cy="${offsetY + usedHeight}" r="5" fill="var(--ink)"></circle>
     <text x="${offsetX}" y="${offsetY + usedHeight + 28}" fill="var(--muted)" font-size="20">${minLon.toFixed(4)}, ${minLat.toFixed(4)}</text>
   `;
   boundarySvg.classList.add("ready");
@@ -2876,7 +2901,10 @@ function extractRings(geojson) {
 
 function activateTab(name) {
   if (name === "overlay") name = "input";
-  tabs.forEach((tab) => tab.classList.toggle("active", tab.dataset.tab === name));
+  tabs.forEach((tab) => {
+    tab.classList.toggle("active", tab.dataset.tab === name);
+    tab.setAttribute("aria-pressed", String(tab.dataset.tab === name));
+  });
   panes.forEach((pane) => pane.classList.toggle("active", pane.dataset.pane === name));
   if (name === "boundary" && latestGeojson) {
     renderBoundaryMapWhenVisible(latestGeojson);
@@ -3275,6 +3303,7 @@ function setRunButtonState(state) {
   const nextState = Object.prototype.hasOwnProperty.call(RUN_BUTTON_LABELS, state) ? state : "empty";
   runButton.dataset.state = nextState;
   runButton.disabled = nextState === "running";
+  replaceButton.disabled = runButton.disabled;
   runButtonLabel.textContent = RUN_BUTTON_LABELS[nextState];
   if (nextState === "empty") {
     runButton.title = "Choose a map screenshot";
