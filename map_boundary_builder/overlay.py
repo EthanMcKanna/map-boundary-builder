@@ -103,6 +103,58 @@ def _center_stroke(rgb: np.ndarray, region: np.ndarray) -> np.ndarray:
     return cv2.erode(region, kernel)
 
 
+def bordered_fill(rgb: np.ndarray) -> np.ndarray | None:
+    """Trace a neutral pen line enclosing a single tint on a muted basemap."""
+    h, w = rgb.shape[:2]
+    if min(h, w) < 192 or max(h, w) > 3 * min(h, w):
+        return None
+    step = max(1, round(max(w, h) / 160))
+    sample = np.ascontiguousarray(rgb[::step, ::step])
+    r, g, b = cv2.split(sample)
+    chroma = cv2.max(cv2.max(r, g), b) - cv2.min(cv2.min(r, g), b)
+    vivid = chroma >= 45
+    # Some dark themes use a brighter gray fill instead of a hue.
+    gray_fill = vivid.mean() < 0.01 and np.mean(sample[:, :, 1] < 40) > 0.50
+    if not gray_fill and not (0.045 < vivid.mean() < 0.70 and np.mean(chroma < 16) >= 0.25):
+        return None
+    # A color threshold alone stops at the inside of the line. Recover
+    # both edges from the neutral ink independently of the fill hue.
+    light = not gray_fill and np.median(g[chroma < 16]) > 128
+    if light:
+        ink = cv2.inRange(rgb, (0, 0, 0), (135, 135, 135))
+    else:
+        ink = cv2.inRange(rgb, (135, 135, 135), (255, 255, 255))
+    loops, _ = cv2.findContours(ink, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not loops:
+        return None
+    loop = max(loops, key=cv2.contourArea)
+    area = cv2.contourArea(loop)
+    _, _, width, height = cv2.boundingRect(loop)
+    if not 0.05 * w * h < area < 0.75 * w * h or not 0.22 < area / (width * height) < 0.92:
+        return None
+    body = cv2.drawContours(np.zeros_like(ink), [loop], 0, 255, -1)
+    inside = body[::step, ::step] > 0
+    if gray_fill:
+        gray = sample[:, :, 1]
+        if np.percentile(gray[inside], 10) < np.percentile(gray[~inside], 90) + 12:
+            return None
+    else:
+        covered = np.count_nonzero(inside & vivid)
+        if covered < 0.85 * inside.sum() or covered < 0.85 * vivid.sum():
+            return None
+        hue = cv2.cvtColor(sample, cv2.COLOR_RGB2HSV)[:, :, 0]
+        if _single_hue(hue[inside & vivid]) is None:
+            return None
+    # Only count ink near the edge so labels cannot inflate the pen width.
+    band = body ^ cv2.erode(body, np.ones((21, 21), np.uint8))
+    thickness = cv2.countNonZero(ink & band) / cv2.arcLength(loop, True)
+    if not 1.2 <= thickness <= 9:
+        return None
+    radius = int(thickness / 2)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
+    return cv2.erode(body, kernel).astype(bool)
+
+
 def overlay_mask(rgb: np.ndarray) -> np.ndarray | None:
     """Return a supported mask, or defer the entire decision to the model."""
     h, w = rgb.shape[:2]

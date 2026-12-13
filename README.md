@@ -218,6 +218,12 @@ bold text. Otherwise, it first looks for a single street color. If the
 first search lacks support, it tries the other. Both searches require
 nine matching patches and map them back to the original screenshot.
 
+For a regional map with a dark border around a tint, or a bright border
+around a gray fill, the pipeline can trace the center of the border before
+OCR. It checks freeways across the bounding rectangle, including roads
+outside the polygon, and suppresses bold text. At least ten distributed
+patches must agree. Otherwise the normal segmentation and OCR paths run.
+
 On clear overlays with a nearly north-up label fit, the atlas can also refine
 scale and position. The correction requires at least ten spatially distributed
 patches and agreement with the original labels. A fitted area without a name
@@ -238,9 +244,11 @@ accuracy. A weak match leaves the other fallbacks available.
 
 ### Offline road data
 
-`map_boundary_builder/road_atlas.npz` contains projected major roads at
-32 Web Mercator meters per pixel. Coverage varies by city. The 15 city
-centers and query bounds are listed in `tools/road_atlas_cities.json`.
+`map_boundary_builder/road_atlas.npz` contains 15 city tiles at 32 Web
+Mercator meters per pixel and a Bay Area regional tile at 64 meters per
+pixel. The regional layer emphasizes highways and bridges across the bay.
+Tile centers, query bounds, regional resolution and accepted regional
+aliases are listed in `tools/road_atlas_cities.json`.
 Each tile records its Overpass cache key and OSM timestamp. The atlas
 contains no service polygons, screenshot coordinates or provider rules.
 

@@ -37,7 +37,7 @@ from .image_io import is_svg_image, normalize_image_for_processing
 from .network_policy import live_lookups, local_lookups, network_blocked
 from .ocr import OcrLabel, extract_ocr_labels_from_rgb, supplement_sparse_labels
 from .runtime_config import LOOKUP_SECONDS, RAPIDOCR_DET_LIMIT_SIDE_LEN, RAPIDOCR_MAX_DIMENSION, SVG_RASTER_MAX_DIMENSION
-from .segment import segment_image
+from .segment import bordered_extraction, segment_image
 
 PipelineStatus = Literal["complete", "needs_city", "failed"]
 
@@ -173,7 +173,24 @@ def _run(
             emit("extract", 20, "Extracting boundary and reading labels")
             window = _road_window(rgb, opts)
             preview = window is not None or _use_road_preview(rgb, opts)
-            extraction, labels, error = _extract(normalized, rgb, opts, timings, preview=preview)
+            # On tinted regional maps, the outline and freeway network can
+            # independently establish the geometry before running OCR.
+            start = time.monotonic()
+            extraction = bordered_extraction(rgb, opts.simplify_px) if _can_preview(opts) else None
+            if extraction is not None:
+                from .road_match import fit_region
+
+                timings["segment_s"] = round(time.monotonic() - start, 3)
+                search_start = time.monotonic()
+                candidate = fit_region(rgb, extraction.mask, city)
+                if candidate and candidate.transform.confidence * extraction.confidence >= opts.min_confidence:
+                    road_fit = candidate
+                timings["road_region_s"] = round(time.monotonic() - search_start, 3)
+            if road_fit is None:
+                extraction, labels, error = _extract(normalized, rgb, opts, timings, preview=preview)
+            else:
+                labels, error = (), None
+                timings["extract_s"] = round(time.monotonic() - start, 3)
             if (
                 extraction is not None and _can_preview(opts)
                 and (extraction.diagnostics or {}).get("segmentation_engine") == "stroke"

@@ -12,11 +12,14 @@ from map_boundary_builder.osm_roads import overpass_cache_file
 SIDE = 2048
 RESOLUTION = 32
 WEIGHTS = {"tertiary": 135, "secondary": 205, "primary": 255, "trunk": 255, "motorway": 255}
+# At regional zoom, dense local streets obscure bridges and freeways.
+REGIONAL_WEIGHTS = {"primary": 90, "trunk": 255, "motorway": 255}
 
 
-def render(data, center):
+def render(data, center, *, resolution=RESOLUTION):
+    weights = REGIONAL_WEIGHTS if resolution > RESOLUTION else WEIGHTS
     canvas = np.zeros((SIDE, SIDE), np.uint8)
-    roads = {kind: [] for kind in WEIGHTS}
+    roads = {kind: [] for kind in weights}
     for element in data["elements"]:
         kind = element.get("tags", {}).get("highway")
         points = element.get("geometry", [])
@@ -26,9 +29,9 @@ def render(data, center):
         if not lines:
             continue
         coords = np.asarray([xy for line in lines for xy in line])
-        pixels = np.rint((coords - center) / [RESOLUTION, -RESOLUTION] + SIDE / 2).astype(np.int32)
+        pixels = np.rint((coords - center) / [resolution, -resolution] + SIDE / 2).astype(np.int32)
         offsets = np.cumsum([0] + [len(line) for line in lines])
-        cv2.polylines(canvas, [pixels[i:j] for i, j in zip(offsets, offsets[1:])], False, WEIGHTS[kind])
+        cv2.polylines(canvas, [pixels[i:j] for i, j in zip(offsets, offsets[1:])], False, weights[kind])
     if not canvas.any():
         raise ValueError(f"No road geometry near {center}")
     return canvas
@@ -43,7 +46,9 @@ def main():
         data = json.loads(path.read_bytes())
         entry["source"] = path.stem
         entry["timestamp"] = data["osm3s"]["timestamp_osm_base"]
-        tiles[entry["city"]] = render(data, lonlat_to_mercator(*entry["center"]))
+        tiles[entry["city"]] = render(
+            data, lonlat_to_mercator(*entry["center"]), resolution=entry.get("resolution", RESOLUTION),
+        )
         del data
     if len(tiles) != len(cities):
         raise ValueError("City names must be unique")
