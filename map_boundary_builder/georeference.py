@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from itertools import combinations
+from itertools import batched, combinations
 from math import atan2, cos, exp, log, sin, sqrt
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import numpy as np
 
 from .geocoder import GeocodeResult, geocode, geocode_cached_only
 from .georef_transform import GeoreferenceTransform, lonlat_to_mercator, mercator_to_lonlat
+from .network_policy import network_blocked
 from .ocr import OcrLabel, extract_ocr_labels
 from .osm_places import PlacePoint, load_place_points
 from .osm_roads import (
@@ -452,7 +454,7 @@ def geocode_many(
     unique_requests = list(dict.fromkeys(normalized))
     geocode_backend = geocode if allow_network else geocode_cached_only
     worker_count = GEOCODE_WORKERS if allow_network else GEOCODE_CACHED_ONLY_WORKERS
-    if len(unique_requests) == 1 or worker_count == 1:
+    if len(unique_requests) == 1 or worker_count == 1 or network_blocked():
         results_by_request = {
             request: geocode_backend(request[0], limit=request[1], country_codes=request[2])
             for request in unique_requests
@@ -464,7 +466,8 @@ def geocode_many(
             return request, geocode_backend(request[0], limit=request[1], country_codes=request[2])
 
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            results_by_request = dict(executor.map(run, unique_requests))
+            futures = [executor.submit(copy_context().run, run, request) for request in unique_requests]
+            results_by_request = dict(future.result() for future in futures)
 
     return [results_by_request[request] for request in normalized]
 
@@ -521,11 +524,9 @@ def georeference_from_labels(
         control_labels = anchor_labels_to_marker_dots(control_labels, image_path, rgb=rgb)
     city_contexts = resolve_city_contexts(labels, city)
     best: tuple[float, GeoreferenceResult, CityContext] | None = None
-    tried_header_street_retry = False
     if label_y_min is None:
         header_filtered_labels = header_filtered_street_control_labels(control_labels, width, height)
         if len(header_filtered_labels) < len(control_labels):
-            tried_header_street_retry = True
             for city_context in city_contexts:
                 result = georeference_from_label_context(
                     header_filtered_labels,
@@ -587,37 +588,6 @@ def georeference_from_labels(
                 result,
             ):
                 break
-    if best is None and label_y_min is None and not tried_header_street_retry:
-        header_filtered_labels = header_filtered_street_control_labels(control_labels, width, height)
-        if len(header_filtered_labels) < len(control_labels):
-            for city_context in city_contexts:
-                result = georeference_from_label_context(
-                    header_filtered_labels,
-                    image_path,
-                    city_context,
-                    width,
-                    height,
-                    rgb=rgb,
-                    min_control_points=min_control_points,
-                    allow_two_control_fit=allow_two_control_fit,
-                    road_feature_distance=road_feature_distance,
-                    allow_road_refinement=allow_road_refinement,
-                    allow_sparse_regional_fit=allow_sparse_regional_fit,
-                    expand_street_controls=True,
-                    allow_credible_cached_fit=False,
-                )
-                if result is None:
-                    continue
-                if city is None and city_context.query == "Inferred map area":
-                    result = georeference_result_with_city(result, city_context.center.display_name)
-                score = georeference_result_score(result)
-                if best is None or score > best[0]:
-                    best = (score, result, city_context)
-                if is_decisive_georeference_result(result) or is_decisive_exact_admin_context_result(
-                    city_context,
-                    result,
-                ):
-                    break
     return best[1] if best is not None else None
 
 
@@ -1001,7 +971,7 @@ def georeference_from_label_context(
             min_required_controls = 2 if allow_two_control_fit and len(inliers) == 2 else min_control_points
             if len(inliers) >= min_required_controls:
                 residual_median, residual_p90 = residual_median_p90([residuals[i] for i in inliers])
-                if residual_median <= 2500 and residual_p90 <= 6500 and abs(rotation) <= 0.35:
+                if residual_median <= 2500 and residual_p90 <= 6500:
                     lon, lat = mercator_to_lonlat(tx, ty)
                     confidence = confidence_from_fit(len(inliers), len(controls), residual_median, residual_p90)
                     geo_transform = GeoreferenceTransform(
@@ -2889,6 +2859,7 @@ def build_control_points(
     # accept a fast OSM-place fit only when it is already decisive.
     place_executor = ThreadPoolExecutor(max_workers=1)
     place_future = place_executor.submit(
+        copy_context().run,
         build_osm_place_control_points,
         labels,
         city_center,
@@ -3751,105 +3722,120 @@ def _robust_similarity_fit_cached(
     key: tuple[float, float | None, float, tuple[tuple[float, float, float, float], ...]],
 ) -> tuple[float, float, float, float, list[int], list[float]] | None:
     max_meters_per_pixel, max_inlier_residual_m, inlier_threshold_pixel_multiplier, control_key = key
-    if len(control_key) < 2:
+    if len(control_key) < 3:
         return None
-    pixel = np.array([(item[0], item[1]) for item in control_key], dtype=float)
-    merc = np.array([(item[2], item[3]) for item in control_key], dtype=float)
-
-    best: tuple[float, float, float, float, list[int], list[float]] | None = None
-    best_score: float | None = None
+    coordinates = np.asarray(control_key, dtype=float)
+    pixel, merc = coordinates[:, :2], coordinates[:, 2:]
+    # In the complex plane a similarity is w = a*z + b. Fit and score a
+    # batch of hypotheses together, with no per-control Python/SVD loop.
+    z = pixel[:, 0] + 1j * pixel[:, 1]
+    w = merc[:, 0] + 1j * merc[:, 1]
+    n = len(z)
     total_spread = control_spread(pixel)
-    for i, j in combinations(range(len(control_key)), 2):
-        p1, p2 = pixel[i], pixel[j]
-        m1, m2 = merc[i], merc[j]
-        p_vec = p2 - p1
-        m_vec = m2 - m1
-        p_norm = np.linalg.norm(p_vec)
-        m_norm = np.linalg.norm(m_vec)
-        if p_norm < 30 or m_norm < 300:
-            continue
-        scale = float(m_norm / p_norm)
-        if scale <= 0 or scale > max_meters_per_pixel:
-            continue
-        rotation = float(atan2(m_vec[1], m_vec[0]) - atan2(p_vec[1], p_vec[0]))
-        transformed = apply_similarity(pixel, scale, rotation, 0.0, 0.0)
-        tx, ty = (m1 - transformed[i]).tolist()
-        residuals = np.linalg.norm(apply_similarity(pixel, scale, rotation, tx, ty) - merc, axis=1).tolist()
-        threshold = robust_similarity_inlier_threshold(
-            scale,
-            max_inlier_residual_m,
-            pixel_multiplier=inlier_threshold_pixel_multiplier,
-        )
-        inliers = [idx for idx, residual in enumerate(residuals) if residual <= threshold]
-        if len(inliers) < 2:
-            continue
-        refined = fit_similarity(pixel[inliers], merc[inliers])
-        if refined is None:
-            continue
-        r_scale, r_rotation, r_tx, r_ty = refined
-        if abs(r_rotation) > 0.35:
-            continue
-        r_residuals = np.linalg.norm(apply_similarity(pixel, r_scale, r_rotation, r_tx, r_ty) - merc, axis=1).tolist()
-        r_threshold = robust_similarity_inlier_threshold(
-            r_scale,
-            max_inlier_residual_m,
-            pixel_multiplier=inlier_threshold_pixel_multiplier,
-        )
-        r_inliers = [idx for idx, residual in enumerate(r_residuals) if residual <= r_threshold]
-        if len(r_inliers) < 3:
-            continue
-        spread = control_spread(pixel[r_inliers])
-        median, p90 = residual_median_p90([r_residuals[idx] for idx in r_inliers], empty=float("inf"))
-        if median > 2500.0 or p90 > 6500.0:
-            continue
-        score = fit_candidate_score(
-            len(r_inliers),
-            len(control_key),
-            spread,
-            total_spread,
-            median,
-            p90,
-            r_rotation,
-        )
-        if best_score is None or score > best_score:
-            best_score = score
-            best = (r_scale, r_rotation, r_tx, r_ty, r_inliers, r_residuals)
+    limit = np.inf if max_inlier_residual_m is None else max_inlier_residual_m
 
-    for seed in combinations(range(len(control_key)), 3):
-        refined = fit_similarity(pixel[list(seed)], merc[list(seed)])
-        if refined is None:
-            continue
-        r_scale, r_rotation, r_tx, r_ty = refined
-        if abs(r_rotation) > 0.35:
-            continue
-        r_residuals = np.linalg.norm(apply_similarity(pixel, r_scale, r_rotation, r_tx, r_ty) - merc, axis=1).tolist()
-        r_threshold = robust_similarity_inlier_threshold(
-            r_scale,
-            max_inlier_residual_m,
-            pixel_multiplier=inlier_threshold_pixel_multiplier,
-        )
-        r_inliers = [idx for idx, residual in enumerate(r_residuals) if residual <= r_threshold]
-        if len(r_inliers) < 3:
-            continue
-        spread = control_spread(pixel[r_inliers])
-        median, p90 = residual_median_p90([r_residuals[idx] for idx in r_inliers])
-        if median > 2500.0 or p90 > 6500.0:
-            continue
-        score = fit_candidate_score(
-            len(r_inliers),
-            len(control_key),
-            spread,
-            total_spread,
-            median,
-            p90,
-            r_rotation,
-        )
-        if best_score is None or score > best_score:
-            best_score = score
-            best = (r_scale, r_rotation, r_tx, r_ty, r_inliers, r_residuals)
+    def inlier_limit(scale):
+        return np.minimum(limit, np.maximum(1200, scale * inlier_threshold_pixel_multiplier))
+
+    def solve(x, y, weights):
+        count = weights.sum(axis=1)
+        cx = (weights * x).sum(axis=1) / count
+        cy = (weights * y).sum(axis=1) / count
+        dx, dy = x - cx[:, None], y - cy[:, None]
+        variance = (weights * np.abs(dx) ** 2).sum(axis=1)
+        slope = (weights * dx.conj() * dy).sum(axis=1) / np.where(variance > 0, variance, 1)
+        return slope, cy - slope * cx
+
+    best = None
+    best_score = -np.inf
+    for size in (2, 3):
+        # Triples rescue noisy small sets. For dense maps all pairs already
+        # provide ample seeds, without an exhaustive fourth-order search.
+        if size == 3 and n > 32:
+            break
+        for batch in batched(combinations(range(n), size), 512):
+            seeds = np.asarray(batch)
+            if size == 2:
+                i, j = seeds.T
+                dz, dw = z[j] - z[i], w[j] - w[i]
+                valid = (abs(dz) >= 30) & (abs(dw) >= 300) & (abs(dw) <= max_meters_per_pixel * abs(dz))
+                if not valid.any():
+                    continue
+                slope = dw[valid] / dz[valid]
+                offset = w[i[valid]] - slope * z[i[valid]]
+                error = abs(slope[:, None] * z + offset[:, None] - w)
+                support = error <= inlier_limit(abs(slope))[:, None]
+                pair_support = support[support.sum(axis=1) >= 2]
+                slope, offset = solve(z, w, pair_support)
+            else:
+                slope, offset = solve(z[seeds], w[seeds], np.ones_like(seeds))
+
+            scale = abs(slope)
+            angle = np.angle(slope)
+            error = abs(slope[:, None] * z + offset[:, None] - w)
+            support = error <= inlier_limit(scale)[:, None]
+            counts = support.sum(axis=1)
+            valid = (counts >= 3) & (scale > 0) & (scale <= max_meters_per_pixel)
+            if not valid.any():
+                continue
+
+            # Sort only the supporting errors to compute interpolated quantiles.
+            rows = np.flatnonzero(valid)
+            inside = support[rows]
+            ordered = np.sort(np.where(inside, error[rows], np.inf), axis=1)
+            count = counts[rows]
+
+            def percentile(q):
+                position = q * (count - 1)
+                lo = position.astype(int)
+                hi = np.ceil(position).astype(int)
+                idx = np.arange(len(rows))
+                return ordered[idx, lo] + (position - lo) * (ordered[idx, hi] - ordered[idx, lo])
+
+            median, p90 = percentile(0.5), percentile(0.9)
+
+            def span(values):
+                return (np.max(values, axis=1, where=inside, initial=-np.inf)
+                        - np.min(values, axis=1, where=inside, initial=np.inf))
+
+            spread = span(np.broadcast_to(z.real, inside.shape)) * span(np.broadcast_to(z.imag, inside.shape))
+            rotation = abs(angle[rows])
+            # A strongly rotated map needs independent, well-spread support
+            # with small pixel errors. Sparse matches retain the north-up prior.
+            strong = (
+                (rotation > 0.35) & (count >= 5) & (count * 3 >= 2 * n)
+                & (p90 <= 20 * scale[rows]) & (spread >= max(10000, 0.5 * total_spread))
+            )
+            if strong.any():
+                # A diagonal line can have a large bounding box but offers
+                # little cross-track evidence for a large rotation.
+                weights = inside[strong]
+                center = (weights * z).sum(axis=1) / count[strong]
+                delta = (z - center[:, None]) * weights
+                variance = (abs(delta) ** 2).sum(axis=1)
+                anisotropy = abs((delta ** 2).sum(axis=1))
+                strong[strong] = variance - anisotropy >= 2 * count[strong] * 15**2
+            eligible = (median <= 2500) & (p90 <= 6500) & ((rotation <= 0.35) | strong)
+            if not eligible.any():
+                continue
+            scores = fit_candidate_score(count, n, spread, total_spread, median, p90, np.where(strong, 0, rotation))
+            scores[~eligible] = -np.inf
+            index = int(scores.argmax())
+            if scores[index] > best_score:
+                best_score = scores[index]
+                k = rows[index]
+                seed = np.flatnonzero(pair_support[k]) if size == 2 else seeds[k]
+                best = seed, np.flatnonzero(support[k]).tolist()
     if best is None:
         return None
-    return prune_single_noisy_similarity_control(best, pixel, merc, total_spread)
+    # Use the same scalar estimator as pruning and two-point refinement for
+    # the winning hypothesis, including its rounding in close context ties.
+    seed, inliers = best
+    fitted = fit_similarity(pixel[seed], merc[seed])
+    if fitted is None:
+        return None
+    residuals = np.linalg.norm(apply_similarity(pixel, *fitted) - merc, axis=1).tolist()
+    return prune_single_noisy_similarity_control((*fitted, inliers, residuals), pixel, merc, total_spread)
 
 
 def prune_single_noisy_similarity_control(
@@ -4074,23 +4060,22 @@ def control_spread(points: np.ndarray) -> float:
 
 
 def fit_candidate_score(
-    inlier_count: int,
+    inlier_count: int | np.ndarray,
     total_count: int,
-    spread: float,
+    spread: float | np.ndarray,
     total_spread: float,
-    median_residual: float,
-    p90_residual: float,
-    rotation: float,
-) -> float:
-    residual_score = max(0.0, 1.0 - median_residual / 2000.0) * 0.7
-    residual_score += max(0.0, 1.0 - p90_residual / 4500.0) * 0.3
-    rotation_score = max(0.0, 1.0 - abs(rotation) / 0.35)
-    spread_score = min(1.0, spread / max(total_spread, 1.0))
-    inlier_score = min(1.0, inlier_count / max(total_count, 3))
+    median_residual: float | np.ndarray,
+    p90_residual: float | np.ndarray,
+    rotation: float | np.ndarray,
+) -> float | np.ndarray:
+    residual_score = np.maximum(0.0, 1.0 - median_residual / 2000.0) * 0.7
+    residual_score += np.maximum(0.0, 1.0 - p90_residual / 4500.0) * 0.3
+    rotation_score = np.maximum(0.0, 1.0 - abs(rotation) / 0.35)
+    spread_score = np.minimum(1.0, spread / max(total_spread, 1.0))
+    inlier_score = np.minimum(1.0, inlier_count / max(total_count, 3))
     score = 0.25 * residual_score + 0.2 * rotation_score + 0.3 * spread_score + 0.25 * inlier_score
-    if abs(rotation) > 0.05:
-        score -= min(0.25, (abs(rotation) - 0.05) / 0.2)
-    return score
+    result = score - np.clip((abs(rotation) - 0.05) / 0.2, 0.0, 0.25)
+    return float(result) if np.ndim(result) == 0 else result
 
 
 def fit_similarity(pixel: np.ndarray, merc: np.ndarray) -> tuple[float, float, float, float] | None:

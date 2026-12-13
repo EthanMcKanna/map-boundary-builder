@@ -107,3 +107,32 @@ def test_extract_service_area_from_rgb_with_session_returns_extraction_result() 
     assert result.coverage_ratio > 0.1
     assert result.contour_count == 1
     assert result.diagnostics["model_threshold"] == 0.5
+
+
+def test_opencv_falls_back_permanently_on_unsupported_kernel(monkeypatch, tmp_path):
+    import cv2
+    from map_boundary_builder import model_extract
+
+    class UnavailableNet:
+        def setInput(self, _):
+            raise cv2.error("unsupported")
+
+    monkeypatch.setattr(cv2.dnn, "readNetFromONNX", lambda path: UnavailableNet())
+    output = np.ones((1, 1, 4, 4), np.float32)
+    monkeypatch.setattr(model_extract, "_ort_session", lambda path: FakeSession(output))
+    session = model_extract._OpenCVSession(tmp_path / "example.onnx")
+    assert session.run(None, {"image": output})[0] is output
+    assert session.net is None
+
+
+def test_packaged_dnn_agrees_with_onnx_runtime():
+    from map_boundary_builder import model_extract, segment
+
+    path = segment.default_model_path()
+    config = segment.load_model_config(path)
+    rgb = np.random.default_rng(12).integers(0, 220, (320, 560, 3), np.uint8)
+    rgb[45:200, 100:330] = (140, 100, 240)
+    expected = predict_mask_probabilities(rgb, model_extract._ort_session(path), config=config)
+    session = model_extract._OpenCVSession(path)
+    actual = predict_mask_probabilities(rgb, session, config=config)
+    np.testing.assert_allclose(actual, expected, atol=0.0001)

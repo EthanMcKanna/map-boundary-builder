@@ -1,7 +1,7 @@
 """Unified boundary pipeline.
 
-Linear stages — load → segment → read labels → georeference → export — with
-one typed result. Replaces the branching ``runner.build_boundary`` path.
+Decode once, run segmentation and OCR concurrently, then fit locally
+before requesting live map data.
 
 The pipeline never hard-fails just because the city could not be inferred:
 it returns ``status="needs_city"`` with the extracted pixel boundary intact
@@ -10,10 +10,13 @@ so callers can prompt the user and finish with ``complete_with_city``.
 
 from __future__ import annotations
 
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable, Literal
 
 import numpy as np
@@ -27,8 +30,10 @@ from .georeference import (
     georeference_from_labels,
     resolve_city_contexts,
 )
-from .image_io import normalize_image_for_processing
-from .ocr import OcrLabel, extract_ocr_labels_from_rgb
+from .image_io import is_svg_image, normalize_image_for_processing
+from .network_policy import live_lookups, local_lookups, network_blocked
+from .ocr import OcrLabel, extract_ocr_labels_from_rgb, supplement_sparse_labels
+from .runtime_config import LOOKUP_SECONDS, SVG_RASTER_MAX_DIMENSION
 from .segment import segment_image
 
 PipelineStatus = Literal["complete", "needs_city", "failed"]
@@ -95,84 +100,7 @@ def run_pipeline(
     options: PipelineOptions | None = None,
     progress: ProgressCallback | None = None,
 ) -> PipelineResult:
-    opts = options or PipelineOptions()
-    emit = progress or (lambda stage, percent, detail: None)
-    started = time.monotonic()
-    timings: dict[str, float] = {}
-
-    emit("load", 5, "Reading image")
-    stage_start = time.monotonic()
-    try:
-        normalized_path, rgb = _load(image_path, debug_dir=debug_dir)
-    except Exception as exc:
-        return _failed_result(
-            "invalid_image",
-            f"Could not read image: {exc}",
-            summary=_base_summary(image_path, city, started, timings),
-        )
-    height, width = rgb.shape[:2]
-    timings["load_s"] = round(time.monotonic() - stage_start, 3)
-
-    emit("extract", 20, "Extracting boundary and reading labels")
-    stage_start = time.monotonic()
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        extraction_future = executor.submit(
-            segment_image,
-            rgb,
-            model_path=opts.model_path,
-            simplify_px=opts.simplify_px,
-            threshold=opts.model_threshold,
-            hints=opts.extraction_hints(),
-        )
-        labels_future = executor.submit(
-            extract_ocr_labels_from_rgb,
-            str(normalized_path),
-            rgb,
-            allow_tesseract_fallback=opts.allow_tesseract_fallback,
-            cache=opts.ocr_cache,
-        )
-        extraction_error: Exception | None = None
-        try:
-            extraction = extraction_future.result()
-        except ValueError as exc:
-            extraction = None
-            extraction_error = exc
-        try:
-            labels = tuple(labels_future.result())
-        except Exception:
-            labels = ()
-    timings["extract_s"] = round(time.monotonic() - stage_start, 3)
-
-    summary = _base_summary(image_path, city, started, timings)
-    summary["image_width"] = width
-    summary["image_height"] = height
-    summary["ocr_label_count"] = len(labels)
-
-    if extraction is None:
-        return _failed_result(
-            "no_boundary_found",
-            str(extraction_error or "No service-area polygon could be extracted"),
-            summary=summary,
-            labels=labels,
-        )
-    summary["extraction"] = _extraction_summary(extraction)
-
-    emit("georeference", 55, "Inferring location and fitting georeference")
-    return _georeference_and_export(
-        normalized_path=normalized_path,
-        source_path=Path(image_path),
-        rgb=rgb,
-        extraction=extraction,
-        labels=labels,
-        city=city,
-        output_path=Path(output_path) if output_path is not None else None,
-        debug_dir=Path(debug_dir) if debug_dir is not None else None,
-        options=opts,
-        summary=summary,
-        timings=timings,
-        started=started,
-        emit=emit,
-    )
+    return _run(image_path, city, output_path, debug_dir, options, progress, prior=None)
 
 
 def complete_with_city(
@@ -192,40 +120,137 @@ def complete_with_city(
     """
     if prior.extraction is None:
         raise ValueError("prior result carries no extraction to reuse")
+    return _run(image_path, city, output_path, debug_dir, options, progress, prior=prior)
+
+
+def _run(
+    image_path: str | Path,
+    city: str | None,
+    output_path: str | Path | None,
+    debug_dir: str | Path | None,
+    options: PipelineOptions | None,
+    progress: ProgressCallback | None,
+    *,
+    prior: PipelineResult | None,
+) -> PipelineResult:
     opts = options or PipelineOptions()
     emit = progress or (lambda stage, percent, detail: None)
     started = time.monotonic()
     timings: dict[str, float] = {}
-    normalized_path, rgb = _load(image_path, debug_dir=debug_dir)
-    summary = _base_summary(image_path, city, started, timings)
-    summary["image_width"] = rgb.shape[1]
-    summary["image_height"] = rgb.shape[0]
-    summary["ocr_label_count"] = len(prior.labels or ())
-    summary["extraction"] = _extraction_summary(prior.extraction)
-    emit("georeference", 55, "Fitting georeference with provided city")
-    return _georeference_and_export(
-        normalized_path=normalized_path,
-        source_path=Path(image_path),
-        rgb=rgb,
-        extraction=prior.extraction,
-        labels=prior.labels or (),
-        city=city,
-        output_path=Path(output_path) if output_path is not None else None,
-        debug_dir=Path(debug_dir) if debug_dir is not None else None,
-        options=opts,
-        summary=summary,
-        timings=timings,
-        started=started,
-        emit=emit,
-    )
+    summary = _base_summary(image_path, city, timings)
+    path = Path(image_path)
+    debug = Path(debug_dir) if debug_dir is not None else None
+
+    with ExitStack() as stack:
+        emit("load", 5, "Reading image")
+        try:
+            normalized = path
+            if is_svg_image(path):
+                # Keep intermediates out of the input directory. Pixel hints
+                # use native coordinates, including when resuming a prior fit.
+                limit = 0 if opts.seed_point is not None else SVG_RASTER_MAX_DIMENSION
+                if prior is not None:
+                    limit = prior.summary.get("svg_max_dimension", limit)
+                summary["svg_max_dimension"] = limit
+                normalized = normalize_image_for_processing(
+                    path, output_dir=debug or stack.enter_context(TemporaryDirectory()),
+                    svg_max_dimension=limit,
+                )
+            # load_rgb composites alpha in memory, without a PNG round trip.
+            rgb = load_rgb(normalized)
+        except Exception as exc:
+            return _failed_result("invalid_image", f"Could not read image: {exc}", summary=summary)
+        timings["load_s"] = round(time.monotonic() - started, 3)
+        height, width = rgb.shape[:2]
+        summary.update(image_width=width, image_height=height)
+
+        if prior is None:
+            emit("extract", 20, "Extracting boundary and reading labels")
+            extraction, labels, error = _extract(normalized, rgb, opts, timings)
+            summary["ocr_label_count"] = len(labels)
+            if extraction is None:
+                return _failed_result("no_boundary_found", str(error), summary=summary, labels=labels)
+            # The probability cutoffs are specific to the packaged model.
+            if (
+                opts.seed_point is None and opts.target_rgb is None
+                and opts.model_path is None and opts.model_threshold is None
+                and _unsupported_map(extraction, labels)
+            ):
+                return _failed_result(
+                    "no_boundary_found",
+                    "No reliable service area found. Use a coverage map or select the region explicitly.",
+                    summary=summary, labels=labels,
+                )
+        else:
+            extraction, labels = prior.extraction, prior.labels or ()
+            if extraction is None or extraction.mask.shape != (height, width):
+                raise ValueError("prior extraction does not match the image dimensions")
+            summary["ocr_label_count"] = len(labels)
+
+        summary["extraction"] = _extraction_summary(extraction)
+        emit("georeference", 55, "Fitting georeference" if city else "Inferring location and fitting georeference")
+        return _georeference_and_export(
+            normalized_path=normalized, source_path=path, rgb=rgb,
+            extraction=extraction, labels=labels, city=city,
+            output_path=Path(output_path) if output_path is not None else None,
+            debug_dir=debug, options=opts, summary=summary, timings=timings,
+            started=started, emit=emit, retry_ocr=prior is None and opts.allow_tesseract_fallback,
+        )
 
 
-def _load(image_path: str | Path, *, debug_dir: str | Path | None) -> tuple[Path, np.ndarray]:
-    normalized_path = normalize_image_for_processing(
-        image_path,
-        output_dir=debug_dir,
-    )
-    return Path(normalized_path), load_rgb(normalized_path)
+def _extract(
+    normalized_path: Path, rgb: np.ndarray, opts: PipelineOptions, timings: dict[str, float],
+) -> tuple[ExtractionResult | None, tuple[OcrLabel, ...], Exception | None]:
+    stage_start = time.monotonic()
+
+    def segment() -> ExtractionResult:
+        start = time.monotonic()
+        try:
+            return segment_image(
+                rgb,
+                model_path=opts.model_path,
+                simplify_px=opts.simplify_px,
+                threshold=opts.model_threshold,
+                hints=opts.extraction_hints(),
+            )
+        finally:
+            timings["segment_s"] = round(time.monotonic() - start, 3)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        extraction_future = executor.submit(segment)
+        ocr_start = time.monotonic()
+        try:
+            labels = tuple(extract_ocr_labels_from_rgb(
+                str(normalized_path), rgb,
+                allow_tesseract_fallback=False,
+                cache=opts.ocr_cache,
+            ))
+        except Exception:
+            labels = ()
+        timings["ocr_s"] = round(time.monotonic() - ocr_start, 3)
+        extraction_error: Exception | None = None
+        try:
+            extraction = extraction_future.result()
+        except ValueError as exc:
+            extraction = None
+            extraction_error = exc
+    timings["extract_s"] = round(time.monotonic() - stage_start, 3)
+    return extraction, labels, extraction_error
+
+
+def _unsupported_map(extraction: ExtractionResult, labels: tuple[OcrLabel, ...]) -> bool:
+    """A trip itinerary or small, diffuse prediction isn't evidence of coverage."""
+    core = (extraction.diagnostics or {}).get("high_probability_fraction")
+    if core is None:
+        return False
+    if core < 0.05 and extraction.coverage_ratio < 0.04:
+        return True
+    if core >= 0.65:
+        return False
+    text = " ".join(label.text.casefold() for label in labels)
+    endpoint = re.search(r"\b(?:pick[ -]?up|drop[ -]?off)\b", text)
+    trip = re.search(r"\b(?:cancel (?:ride|trip)|trip fare|ride receipt|plate [a-z0-9]{4,})\b", text)
+    return bool(endpoint and trip)
 
 
 def _georeference_and_export(
@@ -243,19 +268,58 @@ def _georeference_and_export(
     timings: dict[str, float],
     started: float,
     emit: ProgressCallback,
+    retry_ocr: bool,
 ) -> PipelineResult:
     height, width = rgb.shape[:2]
     stage_start = time.monotonic()
-    try:
-        georeference = georeference_from_labels(
-            list(labels),
-            str(normalized_path),
-            city,
-            width,
-            height,
-            rgb=rgb,
-            min_control_points=options.min_control_points,
+
+    def fit() -> GeoreferenceResult | None:
+        return georeference_from_labels(
+            list(labels), str(normalized_path), city, width, height,
+            rgb=rgb, min_control_points=options.min_control_points,
         )
+
+    def local_fit() -> GeoreferenceResult | None:
+        result = fit()
+        if result is None and not city:
+            from .place_match import fit_place_labels
+
+            result = fit_place_labels(labels, width, height, options.min_control_points)
+        return result
+
+    cacheable = True
+    try:
+        # Complete the entire local fit before a single live request. A
+        # per-request policy also reaches nested place and geocode workers.
+        with local_lookups():
+            georeference = local_fit()
+            if georeference is None and options.min_control_points <= 3:
+                from .road_match import fit_roads
+
+                georeference = fit_roads(rgb, labels, city)
+            if georeference is None and retry_ocr:
+                retry_start = time.monotonic()
+                try:
+                    extra = supplement_sparse_labels(normalized_path, labels, (height, width))
+                except (OSError, ValueError):
+                    extra = labels
+                if extra != labels:
+                    labels = extra
+                    summary["ocr_label_count"] = len(labels)
+                    timings["ocr_retry_s"] = round(time.monotonic() - retry_start, 3)
+                    georeference = local_fit()
+        summary["live_lookups_enabled"] = False
+        if georeference is None:
+            if network_blocked() or LOOKUP_SECONDS == 0:
+                with local_lookups():
+                    georeference = _road_search_fallback(rgb, extraction, labels, city)
+            else:
+                summary["live_lookups_enabled"] = True
+                with live_lookups(LOOKUP_SECONDS) as budget:
+                    georeference = fit()
+                    if georeference is None:
+                        georeference = _road_search_fallback(rgb, extraction, labels, city)
+                cacheable = not budget.failed
     except Exception as exc:
         summary["georeference_error"] = str(exc)
         return _failed_result(
@@ -266,12 +330,6 @@ def _georeference_and_export(
             labels=labels,
             cacheable=False,
         )
-    if georeference is None:
-        # Label control points were insufficient (few distinct street names,
-        # garbled OCR). If a city is known — supplied or inferred from labels
-        # like "Tampa FL" — try matching detected road structure against
-        # public OSM road geometry around that city.
-        georeference = _road_search_fallback(rgb, extraction, labels, city)
     timings["georeference_s"] = round(time.monotonic() - stage_start, 3)
 
     if georeference is None:
@@ -283,8 +341,10 @@ def _georeference_and_export(
                 summary=summary,
                 extraction=extraction,
                 labels=labels,
+                cacheable=cacheable,
             )
-        detail = _needs_city_detail(labels, city)
+        with local_lookups():
+            detail = _needs_city_detail(labels, city)
         summary["needs_city"] = detail.to_dict()
         summary["status"] = "needs_city"
         mask_path = overlay_path = None
@@ -295,6 +355,7 @@ def _georeference_and_export(
             overlay_path = debug_dir / "overlay.png"
             write_mask_png(extraction.mask, mask_path)
             write_overlay_png(normalized_path, extraction.mask, overlay_path, rgb=rgb)
+        summary["total_s"] = round(time.monotonic() - started, 3)
         return PipelineResult(
             status="needs_city",
             reason=detail.reason,
@@ -302,6 +363,7 @@ def _georeference_and_export(
             extraction=extraction,
             labels=labels,
             needs_city=detail,
+            cacheable=cacheable,
             mask_path=mask_path,
             overlay_path=overlay_path,
         )
@@ -318,6 +380,10 @@ def _georeference_and_export(
         "meters_per_pixel": transform.meters_per_pixel,
         "rotation_degrees": round(transform.rotation_radians * 180.0 / np.pi, 3),
     }
+    if georeference.road_match is not None:
+        info = summary["georeference"]
+        info["road_score"] = round(georeference.road_match.score, 4)
+        info["road_tie_points"] = georeference.road_match.tie_points
     summary["combined_confidence"] = combined_confidence
     if options.min_confidence > 0 and combined_confidence < options.min_confidence:
         return _failed_result(
@@ -328,9 +394,11 @@ def _georeference_and_export(
             extraction=extraction,
             labels=labels,
             georeference=georeference,
+            cacheable=cacheable,
         )
 
     emit("export", 90, "Writing artifacts")
+    export_started = time.monotonic()
     geojson = feature_collection(
         extraction,
         width,
@@ -347,6 +415,7 @@ def _georeference_and_export(
         overlay_path = debug_dir / "overlay.png"
         write_mask_png(extraction.mask, mask_path)
         write_overlay_png(normalized_path, extraction.mask, overlay_path, rgb=rgb)
+    timings["export_s"] = round(time.monotonic() - export_started, 3)
     summary["status"] = "complete"
     summary["city"] = transform.city
     summary["target_selection_confidence"] = target_selection_confidence(extraction)
@@ -354,6 +423,7 @@ def _georeference_and_export(
     emit("complete", 100, "Boundary complete")
     return PipelineResult(
         status="complete",
+        cacheable=cacheable,
         reason=None,
         summary=summary,
         geojson=geojson,
@@ -497,7 +567,7 @@ def _mercator_to_pixel(
 
 def _rescue_fit_is_sane(
     result: GeoreferenceResult,
-    anchors: list[tuple[OcrLabel, tuple[float, float]]],
+    anchors: list[tuple[OcrLabel, tuple[float, float], bool]],
     width: int,
     height: int,
 ) -> bool:
@@ -528,19 +598,18 @@ def _road_search_fallback(
         contexts = resolve_city_contexts(list(labels), city)
     except Exception:
         return None
-    if not contexts:
+    candidates = [city] if city else [context.query for context in contexts[:2]]
+    if not candidates:
         return None
-    candidates = [context.query for context in contexts[:2]]
     height, width = rgb.shape[:2]
-    center_mercator = contexts[0].center.mercator
-    anchors = _label_anchors(labels, center_mercator, contexts[0].query)
+    anchors = _label_anchors(labels, contexts[0].center.mercator, candidates[0]) if contexts else []
 
     # A north-up anchor fit beats road matching whenever at least two solid
     # geocoded neighborhood labels exist (three is the standard fit's
     # minimum, which already declined). Rotation is locked to zero — these
     # screenshots are north-up — making the fit immune to the rotated
     # optima the road search can fall into.
-    north_up = _north_up_anchor_fit(anchors, width, height, contexts[0].query)
+    north_up = _north_up_anchor_fit(anchors, width, height, candidates[0])
     if north_up is not None and _rescue_fit_is_sane(north_up, anchors, width, height):
         return north_up
 
@@ -552,7 +621,6 @@ def _road_search_fallback(
 
     from shapely.affinity import scale as scale_geometry
 
-    height, width = rgb.shape[:2]
     factor = min(1.0, ROAD_SEARCH_MAX_DIMENSION / max(height, width))
     if factor < 1.0:
         small = cv2.resize(
@@ -626,7 +694,6 @@ def _extraction_summary(extraction: ExtractionResult) -> dict[str, Any]:
 def _base_summary(
     image_path: str | Path,
     city: str | None,
-    started: float,
     timings: dict[str, float],
 ) -> dict[str, Any]:
     return {

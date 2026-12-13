@@ -1003,19 +1003,20 @@ def write_overlay_image(
             (target_width, target_height),
             interpolation=cv2.INTER_AREA if max(rgb.shape[:2]) > max(target_height, target_width) else cv2.INTER_CUBIC,
         )
-    rgb = rgb.astype(np.float32)
-    overlay_color = np.array([255, 60, 0], dtype=np.float32)
-    outline_color = (23, 33, 29)
-    alpha = 0.38
-    out = rgb.copy()
-    out[mask] = out[mask] * (1.0 - alpha) + overlay_color * alpha
-    contours, _ = cv2.findContours(mask.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    # Alpha blending with a constant color is a 256-entry function per
+    # channel. Keep the source and output in bytes even for large uploads.
+    values = np.arange(256, dtype=np.float32)[:, None]
+    tint = np.array([255, 60, 0], dtype=np.float32)
+    table = (values * 0.62 + tint * 0.38).astype(np.uint8)
+    mask_u8 = mask.astype(np.uint8)
+    out = cv2.copyTo(cv2.LUT(rgb, table[:, None, :]), mask_u8, rgb.copy())
+    contours, _ = cv2.findContours(mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if contours:
         outline_width = max(2, min(6, round(min(mask.shape) / 360)))
-        cv2.drawContours(out, contours, -1, outline_color, thickness=outline_width, lineType=cv2.LINE_AA)
-    image = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), mode="RGB")
+        cv2.drawContours(out, contours, -1, (23, 33, 29), thickness=outline_width)
+    image = Image.fromarray(out)
     if Path(path).suffix.lower() == ".webp":
         image.save(path, format="WEBP", quality=82, method=0)
     else:
-        image.save(path)
+        image.save(path, compress_level=1)
 

@@ -1031,6 +1031,17 @@ def export_model(model: nn.Module, output: Path, *, image_size: int, input_chann
         output_names=["mask_logits"],
         opset_version=18,
     )
+    # OpenCV's ONNX importer requires explicit convolution kernel sizes.
+    # Torch may leave these implicit in the weight tensor shapes.
+    import onnx
+
+    graph = onnx.load(output)
+    shapes = {value.name: value.dims[2:] for value in graph.graph.initializer}
+    for node in graph.graph.node:
+        if node.op_type == "Conv" and not any(a.name == "kernel_shape" for a in node.attribute):
+            node.attribute.append(onnx.helper.make_attribute("kernel_shape", shapes[node.input[1]]))
+    onnx.checker.check_model(graph)
+    onnx.save(graph, output)
     print(f"wrote {output}", flush=True)
 
 

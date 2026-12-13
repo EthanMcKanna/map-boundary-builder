@@ -18,7 +18,7 @@ import numpy as np
 
 from .geocoder import GeocodeResult
 from .georef_transform import GeoreferenceTransform, lonlat_to_mercator, mercator_to_lonlat
-from .network_policy import network_blocked
+from .network_policy import lookup_cache, lookup_timeout, network_blocked, record_lookup_failure
 from .ocr import OcrLabel
 
 _CACHE_ROOT = Path(os.environ.get("MAP_BOUNDARY_CACHE_DIR", ".cache/map-boundary-builder"))
@@ -50,6 +50,7 @@ class RoadMatchResult:
     sampled_points: int
     anchor_label: OcrLabel | None = None
     base_score: float | None = None
+    tie_points: int = 0
 
 
 def refine_transform_with_osm_roads(
@@ -812,7 +813,7 @@ def load_road_points(
     return _load_road_points_cached(bbox, road_source_digest)
 
 
-@lru_cache(maxsize=256)
+@lookup_cache(maxsize=256)
 def _load_road_points_cached(bbox: tuple[float, float, float, float], road_source_digest: str) -> np.ndarray:
     seeded = seed_road_points(overpass_cache_file(bbox).stem)
     if seeded is not None:
@@ -862,7 +863,7 @@ def load_road_points_seed() -> dict[str, np.ndarray]:
     return _ROAD_POINTS_SEED
 
 
-@lru_cache(maxsize=256)
+@lookup_cache(maxsize=256)
 def load_road_segments(bbox: tuple[float, float, float, float]) -> np.ndarray:
     payload = load_overpass_roads(bbox)
     segments: list[tuple[float, float, float, float, float]] = []
@@ -905,7 +906,7 @@ def load_overpass_roads(
     return _load_overpass_roads_cached(bbox, road_source_digest)
 
 
-@lru_cache(maxsize=256)
+@lookup_cache(maxsize=256)
 def _load_overpass_roads_cached(
     bbox: tuple[float, float, float, float],
     road_source_digest: str,
@@ -929,9 +930,10 @@ out geom;
         headers={"User-Agent": "map-boundary-builder/0.1 local road matcher"},
     )
     try:
-        with urlopen(request, timeout=35) as response:
+        with urlopen(request, timeout=lookup_timeout(35)) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except Exception:
+        record_lookup_failure()
         return {"elements": []}
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_path.write_text(json.dumps(payload) + "\n")
