@@ -168,8 +168,14 @@
               <button class="image-mode" type="button" data-image-mode="overlay" disabled>Overlay</button>
             </div>
             <div class="image-preview-stack">
-              <img id="inputPreview" alt="Uploaded map screenshot preview" />
+              <img id="inputPreview" alt="Uploaded map screenshot preview" title="Tap a colored area to select it" />
+              <span id="seedDot" aria-hidden="true" hidden></span>
+              <button id="clearSeed" type="button" hidden>Clear selection ×</button>
               <img id="overlayPreview" alt="Extracted mask overlay preview" />
+              <svg id="tracePreview" aria-label="Preliminary boundary" role="img" hidden>
+                <path fill="#ff6939" fill-opacity=".44" stroke="#151515" stroke-width="1.7"
+                      vector-effect="non-scaling-stroke" fill-rule="evenodd" stroke-linejoin="round"></path>
+              </svg>
             </div>
           </div>
 
@@ -350,6 +356,12 @@
               <button data-mode="move">Move</button>
               <button data-mode="vertices">Vertices</button>
               <button data-mode="points">Pins</button>
+              <button data-mode="brush">Brush</button>
+            </div>
+            <div class="studio-buttons" id="brushTools" hidden>
+              <button id="addArea" aria-pressed="true">Add</button>
+              <button id="eraseArea" aria-pressed="false">Erase</button>
+              <label>Size <input type="range" id="brushSize" min="4" max="64" step="2" value="22"></label>
             </div>
             <p id="editHelp"></p>
             <div id="locationJump" hidden>

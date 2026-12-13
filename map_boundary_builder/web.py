@@ -17,7 +17,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .asset_response import web_asset_response
-from .extract import DEFAULT_SIMPLIFY_PX
+from .extract import DEFAULT_SIMPLIFY_PX, ExtractionResult
 from .github_reports import FailureReport, GithubReportError, create_failure_issue
 from .image_io import safe_image_extension
 from .pipeline_version import get_pipeline_version, pipeline_version_dependency_versions
@@ -53,6 +53,7 @@ class RunState:
     summary: dict[str, Any] | None = None
     profile: dict[str, Any] | None = None
     error: str | None = None
+    trace_event: bytes | None = field(default=None, repr=False)
     condition: threading.Condition = field(default_factory=threading.Condition, repr=False)
 
     def snapshot(self) -> dict[str, Any]:
@@ -386,15 +387,22 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
         index = 0
+        sent_trace = None
         while True:
             with state.condition:
-                if index >= len(state.events) and state.status not in TERMINAL_STATUSES:
+                if (index >= len(state.events) and state.status not in TERMINAL_STATUSES
+                        and state.trace_event is sent_trace):
                     state.condition.wait(timeout=15)
+                trace = state.trace_event
                 new_events = state.events[index:]
                 index = len(state.events)
                 terminal = state.status in TERMINAL_STATUSES
 
-            if not new_events:
+            if trace is not None and trace is not sent_trace:
+                self.wfile.write(trace)
+                self.wfile.flush()
+                sent_trace = trace
+            elif not new_events:
                 self.wfile.write(b": ping\n\n")
                 self.wfile.flush()
             for event in new_events:
@@ -446,6 +454,24 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+def publish_trace(state: RunState, extraction: ExtractionResult) -> None:
+    """Keep only a bounded, in-flight preview. Never put a draft in history or reports."""
+    from shapely import get_num_coordinates
+    from shapely.geometry import mapping
+
+    geometry = extraction.pixel_geometry
+    if get_num_coordinates(geometry) > 4096:
+        return
+    height, width = extraction.mask.shape
+    data = json.dumps({"width": width, "height": height, "geometry": mapping(geometry)}, separators=(",", ":"))
+    if len(data) > 65536:
+        return
+    with state.condition:
+        if state.status not in TERMINAL_STATUSES:
+            state.trace_event = f"event: trace\ndata: {data}\n\n".encode()
+            state.condition.notify_all()
+
+
 def run_worker(state: RunState, options: PipelineOptions, prior: PipelineResult | None = None) -> None:
     build_started = time.perf_counter()
 
@@ -467,6 +493,7 @@ def run_worker(state: RunState, options: PipelineOptions, prior: PipelineResult 
             result = run_pipeline(
                 state.image_path, city=state.city, output_path=state.output_path,
                 debug_dir=state.debug_dir, options=options, progress=progress,
+                trace=lambda extraction: publish_trace(state, extraction),
             )
         if result.status == "needs_city":
             result.summary["can_resume"] = remember_city_retry(state, options, result)
@@ -600,6 +627,8 @@ def record_event(state: RunState, event: dict[str, Any]) -> None:
         state.events.append(enriched)
         state.status = str(enriched.get("status", state.status))
         state.percent = int(enriched.get("percent", state.percent))
+        if state.status in TERMINAL_STATUSES:
+            state.trace_event = None
         if state.status in {"complete", "needs_city"}:
             state.summary = enriched.get("details") if isinstance(enriched.get("details"), dict) else state.summary
         elif state.status in {"error", "failed"}:

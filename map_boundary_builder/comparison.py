@@ -8,7 +8,7 @@ from http import HTTPStatus
 
 from shapely import STRtree, linestrings
 from shapely.errors import GEOSException
-from shapely.geometry import MultiPolygon, Polygon, mapping, shape
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon, mapping, shape
 from shapely.geometry.polygon import orient
 
 MAX_BYTES = 1_000_000
@@ -16,7 +16,7 @@ MAX_POINTS = 6000
 EARTH_RADIUS_KM = 6371.0088
 
 
-def read_polygon(data):
+def read_polygon(data, *, pixels=False):
     if not isinstance(data, dict) or data.get("type") not in ("Polygon", "MultiPolygon"):
         raise ValueError("Expected a Polygon or MultiPolygon.")
     polygons = data.get("coordinates")
@@ -40,14 +40,16 @@ def read_polygon(data):
                 if not isinstance(point, (tuple, list)) or len(point) != 2:
                     raise ValueError("Expected longitude and latitude.")
                 lon, lat = point
-                if (type(lon) not in (int, float) or type(lat) not in (int, float)
-                        or not (-180 <= lon <= 180 and -85.051129 <= lat <= 85.051129)):
+                if pixels:
+                    _check_pixel(point)
+                elif (type(lon) not in (int, float) or type(lat) not in (int, float)
+                      or not (-180 <= lon <= 180 and -85.051129 <= lat <= 85.051129)):
                     raise ValueError("Check the coordinates and map position.")
     # Only pass the checked coordinates to GEOS.
     result = shape({"type": data["type"], "coordinates": data["coordinates"]})
     if result.is_empty or not result.is_valid or result.area <= 0:
         raise ValueError("The boundary crosses itself or has no area. Undo the last edit and try again.")
-    if result.bounds[2] - result.bounds[0] >= 180:
+    if not pixels and result.bounds[2] - result.bounds[0] >= 180:
         raise ValueError("Boundaries crossing the antimeridian are not supported.")
     return result
 
@@ -104,6 +106,36 @@ def _check_complexity(before, after):
             raise ValueError("Too many overlapping edges. Simplify the boundaries and try again.")
 
 
+def _check_pixel(point):
+    if (not isinstance(point, (tuple, list)) or len(point) != 2
+            or not all(type(v) in (int, float) and -100000 <= v <= 100000 for v in point)):
+        raise ValueError("Invalid image position.")
+
+
+def brush_edit(payload: dict) -> dict:
+    """Apply a bounded stroke in image space without resampling other edges."""
+    before = read_polygon(payload["pixels"], pixels=True)
+    stroke = payload["stroke"]
+    radius = payload["radius"]
+    mode = payload["mode"]
+    if (mode not in ("add", "erase") or not isinstance(stroke, list) or not 1 <= len(stroke) <= 128
+            or type(radius) not in (int, float) or not .05 <= radius <= 10000):
+        raise ValueError("Check the brush settings.")
+    for point in stroke:
+        _check_pixel(point)
+    path = LineString(stroke) if len(stroke) > 1 else Point(stroke[0])
+    brush = path.buffer(radius, quad_segs=6)
+    _check_complexity(before, brush)
+    result = before.union(brush) if mode == "add" else before.difference(brush)
+    if result.is_empty:
+        raise ValueError("Keep at least one area in the boundary.")
+    if result.equals(before):
+        raise ValueError("The brush missed the edge. Try a different position.")
+    data = mapping(result)
+    read_polygon(data, pixels=True)
+    return {"pixels": data}
+
+
 def measure(payload: dict) -> dict:
     before = read_polygon(payload["before"])
     old = area_km2(before)
@@ -139,7 +171,7 @@ def geometry_request(handler) -> None:
         if not 0 < length <= MAX_BYTES:
             raise ValueError("Supply a geometry request up to 1 MB.")
         payload = json.loads(handler.rfile.read(length))
-        result = measure(payload)
+        result = brush_edit(payload) if "stroke" in payload else measure(payload)
     except (TypeError, KeyError, RecursionError, UnicodeError, json.JSONDecodeError, GEOSException, OverflowError):
         handler.send_json({"error": "Invalid polygon data."}, status=HTTPStatus.BAD_REQUEST)
     except ValueError as exc:

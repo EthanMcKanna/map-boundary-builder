@@ -3,7 +3,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextvars import copy_context
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from itertools import batched, combinations
 from math import atan2, cos, exp, log, sin, sqrt
 import os
@@ -364,52 +364,38 @@ class LineFeatureSet:
     midpoints: np.ndarray
     angles: np.ndarray
     weights: np.ndarray
-    tree: NearestPointIndex
 
+    @cached_property
+    def grid(self):
+        # Road-to-image matches reach at most 12px. Store each image point in
+        # its own cell and the eight neighbors so each query needs one lookup.
+        # The extra border also admits projected midpoints just off the map.
+        cells = np.floor(self.midpoints / 12).astype(np.intp) + 1
+        cols, rows = cells.max(axis=0) + 2
+        ids = cells[:, 0] + cols * cells[:, 1]
+        offsets = np.array([dx + cols * dy for dy in (-1, 0, 1) for dx in (-1, 0, 1)])
+        keys = (ids[:, None] + offsets).ravel()
+        starts = np.r_[0, np.bincount(keys, minlength=cols*rows).cumsum()]
+        return cols, rows, starts, keys.argsort(kind="stable") // 9
 
-@dataclass(frozen=True)
-class NearestPointIndex:
-    points: np.ndarray
-
-    def query(
-        self,
-        query_points: np.ndarray,
-        *,
-        k: int = 1,
-        distance_upper_bound: float = np.inf,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        query_array = np.asarray(query_points, dtype=float)
-        if query_array.ndim == 1:
-            query_array = query_array.reshape(1, -1)
-        target = np.asarray(self.points, dtype=float)
-        k = max(1, min(int(k), len(target))) if len(target) else 1
-        if len(query_array) == 0:
-            shape = (0,) if k == 1 else (0, k)
-            return np.full(shape, np.inf), np.full(shape, len(target), dtype=int)
-        if len(target) == 0:
-            shape = (len(query_array),) if k == 1 else (len(query_array), k)
-            return np.full(shape, np.inf), np.full(shape, 0, dtype=int)
-
-        distance_rows: list[np.ndarray] = []
-        index_rows: list[np.ndarray] = []
-        for start in range(0, len(query_array), 512):
-            chunk = query_array[start : start + 512]
-            squared = ((chunk[:, None, :] - target[None, :, :]) ** 2).sum(axis=2)
-            if k == 1:
-                indexes = np.argmin(squared, axis=1)
-                distances = np.sqrt(squared[np.arange(len(chunk)), indexes])
-            else:
-                nearest = np.argpartition(squared, kth=k - 1, axis=1)[:, :k]
-                nearest_distances = np.take_along_axis(squared, nearest, axis=1)
-                order = np.argsort(nearest_distances, axis=1)
-                indexes = np.take_along_axis(nearest, order, axis=1)
-                distances = np.sqrt(np.take_along_axis(nearest_distances, order, axis=1))
-            invalid = distances > distance_upper_bound
-            distances = np.where(invalid, np.inf, distances)
-            indexes = np.where(invalid, len(target), indexes)
-            distance_rows.append(distances)
-            index_rows.append(indexes)
-        return np.concatenate(distance_rows, axis=0), np.concatenate(index_rows, axis=0)
+    def nearby(self, points):
+        """Sparse pairs with exact distances, shared by both scoring directions."""
+        if not len(self.midpoints) or not len(points):
+            empty = np.empty(0, dtype=np.intp)
+            return empty, empty, np.empty(0)
+        cols, rows, starts, targets = self.grid
+        x, y = np.floor(points / 12).astype(np.intp).T + 1
+        keep = np.flatnonzero((x >= 0) & (y >= 0) & (x < cols) & (y < rows))
+        cells = x[keep] + cols * y[keep]
+        counts = starts[cells + 1] - starts[cells]
+        road = np.repeat(keep, counts)
+        offsets = np.repeat(starts[cells] - (counts.cumsum() - counts), counts)
+        image = targets[offsets + np.arange(road.size)]
+        dx = points[road, 0] - self.midpoints[image, 0]
+        dy = points[road, 1] - self.midpoints[image, 1]
+        squared = dx*dx + dy*dy
+        near = squared <= 144
+        return road[near], image[near], squared[near]
 
 
 @dataclass(frozen=True)
@@ -2474,7 +2460,6 @@ def city_context_line_features(rgb: np.ndarray, pixel_geometry) -> LineFeatureSe
         midpoints=midpoint_array,
         angles=np.array(angles, dtype=float),
         weights=np.array(weights, dtype=float),
-        tree=NearestPointIndex(midpoint_array),
     )
 
 
@@ -2785,53 +2770,34 @@ def directional_line_score(
     road_angles = np.arctan2(y2 - y1, x2 - x1) % np.pi
     road_weights = np.minimum(np.hypot(x2 - x1, y2 - y1), 25.0)
 
-    road_to_image = directional_nearest_score(
-        midpoints,
-        road_angles,
-        road_weights,
-        line_features.tree,
-        line_features.angles,
-        max_distance=12.0,
-    )
-    road_tree = NearestPointIndex(midpoints)
-    image_to_road = directional_nearest_score(
-        line_features.midpoints,
-        line_features.angles,
-        line_features.weights,
-        road_tree,
-        road_angles,
-        max_distance=10.0,
-    )
-    return float(0.45 * road_to_image + 0.55 * image_to_road)
+    return _line_agreement(line_features, midpoints, road_angles, road_weights)
 
 
-def directional_nearest_score(
-    query_midpoints: np.ndarray,
-    query_angles: np.ndarray,
-    query_weights: np.ndarray,
-    target_tree: NearestPointIndex,
-    target_angles: np.ndarray,
-    *,
-    max_distance: float,
-) -> float:
-    k = min(8, len(target_angles))
-    if k == 0:
+def _best_neighbors(ids, squared, values, weights):
+    """Best directional match among the eight closest points for each feature."""
+    if not len(ids):
         return 0.0
-    if len(query_midpoints) == 0:
+    if np.bincount(ids).max() > 8:
+        order = np.lexsort((squared, ids))
+        # In a sorted run, skip a pair iff eight earlier pairs share its id.
+        chosen = order[np.r_[np.ones(8, bool), ids[order[8:]] != ids[order[:-8]]]]
+        ids = ids[chosen]
+        values = values[chosen]
+    best = np.zeros(len(weights))
+    np.maximum.at(best, ids, values)
+    return float(best @ weights / weights.sum())
+
+
+def _line_agreement(features, midpoints, angles, weights):
+    road, image, squared = features.nearby(midpoints)
+    if not len(road):
         return 0.0
-    distances, indexes = target_tree.query(query_midpoints, k=k, distance_upper_bound=max_distance)
-    distances = np.atleast_2d(distances)
-    indexes = np.atleast_2d(indexes)
-    if distances.shape[0] != len(query_midpoints):
-        distances = distances.T
-        indexes = indexes.T
-    valid = indexes < len(target_angles)
-    safe_indexes = np.where(valid, indexes, 0).astype(int)
-    angle_delta = np.abs((query_angles[:, None] - target_angles[safe_indexes] + np.pi / 2.0) % np.pi - np.pi / 2.0)
-    values = np.exp(-((distances / 5.0) ** 2)) * np.exp(-((angle_delta / np.deg2rad(12.0)) ** 2))
-    values = np.where(valid, values, 0.0)
-    best = values.max(axis=1)
-    return float(np.average(best, weights=query_weights.astype(float)))
+    delta = (angles[road] - features.angles[image] + np.pi/2) % np.pi - np.pi/2
+    scores = np.exp(-squared/25 - (delta/np.deg2rad(12.0))**2)
+    forward = _best_neighbors(road, squared, scores, weights)
+    close = squared <= 100
+    reverse = _best_neighbors(image[close], squared[close], scores[close], features.weights)
+    return .45 * forward + .55 * reverse
 
 
 def build_control_points(

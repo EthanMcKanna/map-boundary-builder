@@ -42,6 +42,7 @@ from .segment import bordered_extraction, segment_image
 PipelineStatus = Literal["complete", "needs_city", "failed"]
 
 ProgressCallback = Callable[[str, int, str], None]
+TraceCallback = Callable[[ExtractionResult], None]
 
 NEEDS_CITY_SAMPLE_LABELS = 8
 
@@ -104,8 +105,10 @@ def run_pipeline(
     debug_dir: str | Path | None = None,
     options: PipelineOptions | None = None,
     progress: ProgressCallback | None = None,
+    trace: TraceCallback | None = None,
 ) -> PipelineResult:
-    return _run(image_path, city, output_path, debug_dir, options, progress, prior=None)
+    """An optional trace callback receives a provisional outline during OCR."""
+    return _run(image_path, city, output_path, debug_dir, options, progress, prior=None, trace=trace)
 
 
 def complete_with_city(
@@ -137,6 +140,7 @@ def _run(
     progress: ProgressCallback | None,
     *,
     prior: PipelineResult | None,
+    trace: TraceCallback | None = None,
 ) -> PipelineResult:
     opts = options or PipelineOptions()
     emit = progress or (lambda stage, percent, detail: None)
@@ -190,6 +194,8 @@ def _run(
                 from .road_match import fit_region
 
                 timings["segment_s"] = round(time.monotonic() - start, 3)
+                if trace:
+                    trace(extraction)
                 search_start = time.monotonic()
                 candidate = fit_region(rgb, extraction.mask, city)
                 if candidate and candidate.transform.confidence * extraction.confidence >= opts.min_confidence:
@@ -199,11 +205,13 @@ def _run(
                 card = _fit_card(rgb, opts, city)
                 if card:
                     extraction, road_fit = card
+                    if trace:
+                        trace(extraction)
                     timings["card_s"] = round(time.monotonic() - start, 3)
             if road_fit is None:
                 border = extraction
                 extraction, labels, error = _extract(
-                    normalized, rgb, opts, timings, preview=preview or early_overview,
+                    normalized, rgb, opts, timings, preview=preview or early_overview, trace=trace,
                 )
                 # A filled mask often stops at the inside of the ink. Use
                 # the measured pen center if both traces describe one zone.
@@ -218,9 +226,18 @@ def _run(
             else:
                 labels, error = (), None
                 timings["extract_s"] = round(time.monotonic() - start, 3)
+            # Thumbnail OCR can lose small symbols and names on printed maps.
+            # Get full-size labels before trying a street grid on those pages.
+            paper = extraction is not None and _paper_zone(rgb, extraction)
+            if paper and (preview or early_overview):
+                start = time.monotonic()
+                labels = _read_labels(normalized, rgb, opts, preview=False)
+                timings["ocr_retry_s"] = round(time.monotonic() - start, 3)
+                preview = early_overview = False
+                overview_crop = None
             if (
                 extraction is not None and road_fit is None and _can_preview(opts)
-                and max(width, height) < 960 and len(labels) <= 8
+                and max(width, height) < 960 and not paper and len(labels) <= 8
                 and extraction.style == "overlay"
             ):
                 from .street_consensus import fit_consensus
@@ -332,6 +349,12 @@ def _fit_card(rgb, opts, city):
         return None
     x, y, w, h = rect
     frame = rgb[y:y + h, x:x + w]
+    # A large white print panel surrounded by app chrome is a poor road
+    # template. Trace the full page first instead of delaying its preview.
+    sample = frame[::5, ::5]
+    if (np.mean(np.min(sample, axis=2) >= 248) > .30
+            and np.mean(np.ptp(sample, axis=2) > 32) > .06):
+        return None
     fit = fit_consensus(frame, (), city)
     if fit is None:
         return None
@@ -423,14 +446,14 @@ def _read_labels(path: Path, rgb: np.ndarray, opts: PipelineOptions, *, preview:
 
 def _extract(
     normalized_path: Path, rgb: np.ndarray, opts: PipelineOptions, timings: dict[str, float],
-    *, preview: bool = False,
+    *, preview: bool = False, trace: TraceCallback | None = None,
 ) -> tuple[ExtractionResult | None, tuple[OcrLabel, ...], Exception | None]:
     stage_start = time.monotonic()
 
     def segment() -> ExtractionResult:
         start = time.monotonic()
         try:
-            return segment_image(
+            result = segment_image(
                 rgb,
                 model_path=opts.model_path,
                 simplify_px=opts.simplify_px,
@@ -439,6 +462,9 @@ def _extract(
             )
         finally:
             timings["segment_s"] = round(time.monotonic() - start, 3)
+        if trace:
+            trace(result)
+        return result
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         extraction_future = executor.submit(segment)
@@ -585,12 +611,25 @@ def _georeference_and_export(
                     summary["ocr_label_count"] = len(labels)
         return georeference
 
+    unscaled = _unscaled(labels)
+    diagram = unscaled or _printed_transit_diagram(rgb, extraction, labels)
+    if unscaled:
+        summary["not_to_scale"] = True
+        road_fit = None
     cacheable = True
     try:
         # Complete the entire local fit before a single live request. A
         # per-request policy also reaches nested place and geocode workers.
         with local_lookups():
-            georeference = road_fit or local_fit()
+            georeference = None if unscaled else road_fit or local_fit()
+            if georeference is None and not unscaled and _paper_zone(rgb, extraction):
+                from .civic import fit_landmarks
+
+                start = time.monotonic()
+                candidate = fit_landmarks(rgb, labels, city, options.min_control_points)
+                if candidate and candidate.transform.confidence * extraction.confidence >= options.min_confidence:
+                    georeference = candidate
+                timings["landmarks_s"] = round(time.monotonic() - start, 3)
             if road_fit and "street_field_s" in timings and len(labels) >= 3:
                 from .road_match import corroborate
 
@@ -602,7 +641,7 @@ def _georeference_and_export(
             # A local road refinement can inherit a bad rotation from a
             # sparse label fit. Verify it independently just like a raw
             # label fit. Preserve strong fits and pure road registrations.
-            if road_fit is None and overview_crop is not None and extraction.style == "overlay" and (
+            if not diagram and road_fit is None and overview_crop is not None and extraction.style == "overlay" and (
                 georeference is None or (
                     (georeference.road_match is None or georeference.control_points) and (
                         len(georeference.control_points) < 6 or georeference.transform.confidence < 0.84
@@ -618,7 +657,7 @@ def _georeference_and_export(
                     georeference = candidate
                 timings["street_field_s"] = round(time.monotonic() - start, 3)
             if (
-                georeference is not None and georeference.road_match is None
+                not diagram and georeference is not None and georeference.road_match is None
                 and options.min_control_points <= 3 and len(georeference.control_points) <= 4
                 and abs(georeference.transform.rotation_radians) > 0.07
             ):
@@ -632,11 +671,11 @@ def _georeference_and_export(
                     and check.road_match.tie_points >= 10 and check.road_match.score >= 0.55
                 ):
                     georeference = check
-            if georeference is None and options.min_control_points <= 3:
+            if georeference is None and not diagram and options.min_control_points <= 3:
                 from .road_match import fit_roads
 
                 georeference = fit_roads(rgb, labels, city)
-            if georeference is None and _can_preview(options) and "consensus_s" not in timings:
+            if georeference is None and not diagram and _can_preview(options) and "consensus_s" not in timings:
                 from .street_consensus import fit_consensus
 
                 start = time.monotonic()
@@ -644,7 +683,7 @@ def _georeference_and_export(
                 if candidate and candidate.transform.confidence * extraction.confidence >= options.min_confidence:
                     georeference = candidate
                 timings["consensus_s"] = round(time.monotonic() - start, 3)
-            if georeference is None and _can_preview(options):
+            if georeference is None and not diagram and _can_preview(options):
                 from .street_consensus import fit_inset
 
                 start = time.monotonic()
@@ -652,7 +691,7 @@ def _georeference_and_export(
                 if candidate and candidate.transform.confidence * extraction.confidence >= options.min_confidence:
                     georeference = candidate
                 timings["street_inset_s"] = round(time.monotonic() - start, 3)
-            if georeference is None and retry_ocr:
+            if georeference is None and not unscaled and retry_ocr:
                 retry_start = time.monotonic()
                 try:
                     extra = supplement_sparse_labels(normalized_path, labels, (height, width))
@@ -664,8 +703,10 @@ def _georeference_and_export(
                     timings["ocr_retry_s"] = round(time.monotonic() - retry_start, 3)
                     georeference = local_fit()
         summary["live_lookups_enabled"] = False
-        if georeference is None:
-            if network_blocked() or LOOKUP_SECONDS == 0:
+        if georeference is None and not unscaled:
+            # Route destinations and service legends frequently name another
+            # city. Avoid sending diagram labels through open-ended live search.
+            if network_blocked() or LOOKUP_SECONDS == 0 or (diagram and not city):
                 with local_lookups():
                     georeference = rescue()
             else:
@@ -731,7 +772,7 @@ def _georeference_and_export(
         name = inferred_area_name(georeference.control_points)
         if name:
             georeference = georeference_result_with_city(georeference, name)
-    if georeference.control_points and (
+    if georeference.control_points and georeference.transform.source != "ocr-georeference:civic-markers" and (
         extraction.style == "overlay" or (extraction.style == "model-mask" and _can_preview(options))
     ):
         from .road_match import refine_label_fit
@@ -974,18 +1015,37 @@ def _rescue_fit_is_sane(
     return True
 
 
+def _paper_zone(rgb: np.ndarray, extraction: ExtractionResult, minimum: float = 1/3) -> bool:
+    # White borders around a street map are common. Require substantial
+    # paper inside the non-black page unless a legend corroborates it.
+    if (extraction.diagnostics or {}).get("segmentation_engine") not in {"zone-fill", "tap-fill"}:
+        return False
+    sample = rgb[::4, ::4]
+    bright = np.min(sample, axis=2) >= 248
+    return bool(bright.sum() >= minimum * max(1, np.sum(np.max(sample, axis=2) > 60)))
+
+
+def _unscaled(labels):
+    return any(label.confidence >= 70 and re.search(
+        r"\bnot\s*to\s*scale\b", label.text, re.IGNORECASE
+    ) for label in labels)
+
+
 def _printed_transit_diagram(rgb: np.ndarray, extraction: ExtractionResult, labels: tuple[OcrLabel, ...]) -> bool:
-    if (extraction.diagnostics or {}).get("segmentation_engine") != "zone-fill":
+    if (extraction.diagnostics or {}).get("segmentation_engine") not in {"zone-fill", "tap-fill"}:
         return False
     # On printed service maps a large white page, route keys and callouts can
     # dominate a correlation against a city-wide road grid.
     text = " ".join(label.text for label in labels)
+    # A transit legend can also sit over a gray basemap with almost no paper.
+    if re.search(r"\b(?:transit\s*cent(?:er|re)|on\s*demand|go\s*link|via\s*link)\b", text, re.I):
+        return True
     if not re.search(
-        r"\b(?:route\s*\d+|service\s*(?:area|zone)|transit|metro\s*rail|bus\s*stop|on\s*demand|go\s*link)\b",
+        r"\b(?:route\s*\d+|service\s*(?:area|zone)|transit|metro\s*rail|bus\s*stop|pick\s*up)\b",
         text, re.IGNORECASE,
     ):
         return False
-    return bool(np.mean(np.min(rgb[::4, ::4], axis=2) >= 248) >= 0.2)
+    return _paper_zone(rgb, extraction, minimum=.14)
 
 
 def _road_search_fallback(
@@ -1016,7 +1076,9 @@ def _road_search_fallback(
 
     # Preserve label anchors, but don't search for a road-only placement on
     # a schematic. Dense OCR can still supply better anchors on the next pass.
-    if _printed_transit_diagram(rgb, extraction, labels):
+    if _printed_transit_diagram(rgb, extraction, labels) or (
+        not city and (extraction.diagnostics or {}).get("segmentation_engine") in {"zone-fill", "tap-fill"} and not anchors
+    ):
         return None
 
     # The road-structure search works on low-resolution street grids (its

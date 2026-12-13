@@ -49,6 +49,9 @@ def feature_collection(
     city_input: str,
 ) -> dict[str, Any]:
     geom = geometry_to_geojson(result.pixel_geometry, width, height, geo_transform)
+    attribution = "© OpenStreetMap contributors, https://www.openstreetmap.org/copyright"
+    if geo_transform.source == "ocr-georeference:civic-markers":
+        attribution += ", NCES EDGE Public Schools 2024–25, IMLS Public Libraries Survey FY2024"
     feature = {
         "type": "Feature",
         "properties": {
@@ -76,7 +79,7 @@ def feature_collection(
         "features": [feature],
         "metadata": {
             "generator": "map-boundary-builder",
-            "attribution": "© OpenStreetMap contributors, https://www.openstreetmap.org/copyright",
+            "attribution": attribution,
             "image_width": width,
             "image_height": height,
             "pixel_geometry": mapping(result.pixel_geometry),

@@ -42,6 +42,10 @@ const needsCityInput = document.querySelector("#needsCityInput");
 const needsCityButton = document.querySelector("#needsCityButton");
 const seedXInput = document.querySelector("#seedXInput");
 const seedYInput = document.querySelector("#seedYInput");
+const seedDot = document.querySelector("#seedDot");
+const clearSeed = document.querySelector("#clearSeed");
+
+const tracePreview = document.querySelector("#tracePreview");
 const overlayPreview = document.querySelector("#overlayPreview");
 const boundaryPane = document.querySelector("#boundaryPane");
 const boundaryMapEl = document.querySelector("#boundaryMap");
@@ -331,14 +335,41 @@ imageInput.addEventListener("change", () => {
   setSelectedFile(file);
 });
 
-inputPreview.addEventListener("click", (event) => {
-  if (!inputPreview.naturalWidth || !inputPreview.naturalHeight) return;
-  const rect = inputPreview.getBoundingClientRect();
-  const x = Math.round((event.clientX - rect.left) * inputPreview.naturalWidth / rect.width);
-  const y = Math.round((event.clientY - rect.top) * inputPreview.naturalHeight / rect.height);
-  seedXInput.value = String(Math.max(0, Math.min(inputPreview.naturalWidth - 1, x)));
-  seedYInput.value = String(Math.max(0, Math.min(inputPreview.naturalHeight - 1, y)));
-  inputPreview.title = `Guidance seed: ${seedXInput.value}, ${seedYInput.value}`;
+function imageFrame() {
+  const {left, top, width, height} = inputPreview.getBoundingClientRect();
+  const scale = Math.min(width / inputPreview.naturalWidth, height / inputPreview.naturalHeight);
+  const dx = (width - inputPreview.naturalWidth * scale) / 2;
+  const dy = (height - inputPreview.naturalHeight * scale) / 2;
+  return {left, top, scale, dx, dy};
+}
+
+function updateSeed() {
+  const visible = selectedFile && inputPreview.naturalWidth && activeImageMode === "original"
+    && seedXInput.value && seedYInput.value && !isRunButtonRunning();
+  seedDot.hidden = clearSeed.hidden = !visible;
+  if (!visible) return;
+  const {dx, dy, scale} = imageFrame();
+  seedDot.style.left = (dx + (Number(seedXInput.value) + .5) * scale) + "px";
+  seedDot.style.top = (dy + (Number(seedYInput.value) + .5) * scale) + "px";
+}
+
+function resetSeed() {
+  seedXInput.value = seedYInput.value = "";
+  updateSeed();
+}
+
+clearSeed.addEventListener("click", resetSeed);
+for (const field of [seedXInput, seedYInput]) field.addEventListener("input", updateSeed);
+new ResizeObserver(updateSeed).observe(inputPreview);
+inputPreview.addEventListener("click", event => {
+  if (!selectedFile || isRunButtonRunning() || !inputPreview.naturalWidth) return;
+  const {left, top, scale, dx, dy} = imageFrame();
+  const x = Math.floor((event.clientX - left - dx) / scale);
+  const y = Math.floor((event.clientY - top - dy) / scale);
+  if (x < 0 || y < 0 || x >= inputPreview.naturalWidth || y >= inputPreview.naturalHeight) return;
+  seedXInput.value = String(x);
+  seedYInput.value = String(y);
+  updateSeed();
 });
 
 document.addEventListener("paste", handleClipboardPaste);
@@ -386,6 +417,12 @@ form.addEventListener("submit", async (event) => {
     const uploadFile = await fitUploadSizeLimit(preparedFile);
     const formData = new FormData(form);
     formData.set("image", uploadFile, uploadFile.name);
+    if (uploadFile !== selectedFile && seedXInput.value && seedYInput.value && inputPreview.naturalWidth) {
+      const encoded = await createImageBitmap(uploadFile);
+      formData.set("seed_x", String(Math.floor(+seedXInput.value * encoded.width / inputPreview.naturalWidth)));
+      formData.set("seed_y", String(Math.floor(+seedYInput.value * encoded.height / inputPreview.naturalHeight)));
+      encoded.close();
+    }
     const cityValue = cityInput?.value.trim() || "";
     if (cityValue) {
       formData.set("city", cityValue);
@@ -723,6 +760,7 @@ function updateFileInput(file) {
 }
 
 function setSelectedFile(file) {
+  if (selectedFile && selectedFile !== file) resetSeed();
   selectedFile = file;
   if (!file) return;
   activeHistoryId = null;
@@ -1575,7 +1613,17 @@ function connectEvents(runId) {
   if (eventSource) eventSource.close();
   latestRunId = runId;
   eventSource = new EventSource(`/api/runs/${runId}/events`);
-  eventSource.addEventListener("update", async (message) => {
+  const stream = eventSource;
+  stream.addEventListener("trace", (message) => {
+    if (eventSource !== stream || latestRunId !== runId || latestRunStatus !== "running") return;
+    const {geometry, width, height} = JSON.parse(message.data);
+    const first = !tracePreview.hasAttribute("viewBox");
+    showTrace(geometry, width, height);
+    imageToggle.querySelector('[data-image-mode="overlay"]').textContent = "Draft";
+    setImageMode(first ? "overlay" : activeImageMode);
+  });
+  stream.addEventListener("update", async (message) => {
+    if (eventSource !== stream || latestRunId !== runId) return;
     const event = JSON.parse(message.data);
     applyEvent(event);
     if (event.status === "complete") {
@@ -1692,6 +1740,8 @@ function applyEvent(event) {
     note: humanProgressNote(event),
   });
   if (failed) {
+    clearDraft();
+    updateImagePane();
     showFailureReport();
     updateRunButton();
   }
@@ -1921,10 +1971,12 @@ async function loadArtifacts(runId, result) {
     inputPreview.classList.add("ready");
     updateImagePane();
   }
+  const keepOriginal = tracePreview.hasAttribute("viewBox") && activeImageMode === "original";
+  clearDraft();
   if (artifacts.overlay) {
     overlayPreview.src = artifacts.overlay;
     overlayPreview.classList.add("ready");
-    setImageMode("overlay");
+    setImageMode(keepOriginal ? "original" : "overlay");
     updateImagePane();
   }
   if (artifacts.geojson) {
@@ -1999,11 +2051,13 @@ function applyNeedsCityStatus(status, runId = null) {
     inputPreview.src = artifacts.input;
     inputPreview.classList.add("ready");
   }
+  const keepOriginal = tracePreview.hasAttribute("viewBox") && activeImageMode === "original";
+  clearDraft();
   const overlaySrc = artifacts.overlay || artifacts.overlay_data_url;
   if (overlaySrc) {
     overlayPreview.src = overlaySrc;
     overlayPreview.classList.add("ready");
-    setImageMode("overlay");
+    setImageMode(keepOriginal ? "original" : "overlay");
   }
   updateImagePane();
   hideFailureReport();
@@ -2011,6 +2065,14 @@ function applyNeedsCityStatus(status, runId = null) {
   markProgressStep("georeference", "pending", "Waiting for a city name.");
   showNeedsCityPanel(latestRunSummary?.needs_city || null);
   document.querySelector("#manualButton").hidden = !latestRunSummary?.pixel_geometry;
+  if (latestRunSummary?.not_to_scale) {
+    setStatus("Boundary traced, map not to scale", 100, "needs_city", {
+      note: "Manual placement will be approximate.",
+    });
+    updateRunButton();
+    updateReportTrigger();
+    return;
+  }
   const attempted = Boolean(latestRunSummary?.city_input);
   setStatus(attempted ? "Boundary traced, placement uncertain" : "Boundary extracted, city needed", 100, "needs_city", {
     note: attempted ? "Try a different city or place the outline manually."
@@ -2027,13 +2089,17 @@ function showNeedsCityPanel(needsCity) {
     : [];
   needsCityLabels.hidden = labels.length === 0;
   needsCityLabels.textContent = labels.length ? `Labels read from the map: ${labels.join(", ")}` : "";
-  needsCityPanel.querySelector("p").textContent = latestRunSummary?.city_input
+  const unscaled = Boolean(latestRunSummary?.not_to_scale);
+  needsCityPanel.querySelector("label").hidden = needsCityButton.hidden = unscaled;
+  needsCityPanel.querySelector("p").textContent = unscaled
+    ? "This diagram is marked as not to scale. Use landmarks to position it and check the result."
+    : latestRunSummary?.city_input
     ? "The map labels didn't give a reliable match for this city. Your outline is still available."
     : "Boundary extracted, but the city couldn't be determined.";
   needsCityInput.value = cityInput.value.trim();
   needsCityButton.disabled = !selectedFile;
   needsCityPanel.hidden = false;
-  window.setTimeout(() => needsCityInput.focus(), 0);
+  if (!unscaled) window.setTimeout(() => needsCityInput.focus(), 0);
 }
 
 function hideNeedsCityPanel() {
@@ -2505,6 +2571,7 @@ function restoreHistoryEntry(entry) {
   renamingHistoryId = null;
   activeHistoryId = entry.id;
   selectedFile = null;
+  resetSeed();
   selectedImageHashTask = null;
   pendingRunCacheKey = null;
   pendingRunCacheKeys = [];
@@ -2542,7 +2609,12 @@ function restoreHistoryEntry(entry) {
     overlayPreview.src = entry.overlayImage;
     overlayPreview.classList.add("ready");
   }
-  setImageMode(entry.overlayImage ? "overlay" : "original");
+  const meta = latestGeojson.metadata;
+  if (!entry.overlayImage && entry.inputImage && meta?.pixel_geometry && meta.image_width && meta.image_height) {
+    tracePreview.setAttribute("aria-label", "Saved boundary");
+    showTrace(meta.pixel_geometry, meta.image_width, meta.image_height);
+  }
+  setImageMode(entry.overlayImage || tracePreview.hasAttribute("viewBox") ? "overlay" : "original");
   updateImagePane();
 
   dropTitle.textContent = EMPTY_DROP_TITLE;
@@ -2937,8 +3009,10 @@ function setImageMode(mode) {
 }
 
 function updateImagePane() {
+  updateSeed();
   const hasOriginal = inputPreview.classList.contains("ready");
-  const hasOverlay = overlayPreview.classList.contains("ready");
+  const draft = tracePreview.hasAttribute("viewBox") && !overlayPreview.classList.contains("ready");
+  const hasOverlay = draft || overlayPreview.classList.contains("ready");
   if (activeImageMode === "overlay" && !hasOverlay) activeImageMode = "original";
   if (activeImageMode === "original" && !hasOriginal && hasOverlay) activeImageMode = "overlay";
   inputPane.classList.toggle("has-content", hasOriginal || hasOverlay);
@@ -2948,12 +3022,14 @@ function updateImagePane() {
     button.classList.toggle("active", mode === activeImageMode);
     button.disabled = mode === "overlay" && !hasOverlay;
   });
-  inputPreview.classList.toggle("preview-visible", hasOriginal && activeImageMode === "original");
-  overlayPreview.classList.toggle("preview-visible", hasOverlay && activeImageMode === "overlay");
+  tracePreview.toggleAttribute("hidden", !draft || activeImageMode !== "overlay");
+  inputPreview.classList.toggle("preview-visible", hasOriginal && (activeImageMode === "original" || draft));
+  overlayPreview.classList.toggle("preview-visible", !draft && hasOverlay && activeImageMode === "overlay");
 }
 
 function startNewRun() {
   if (isRunButtonRunning()) return;
+  resetSeed();
   if (eventSource) {
     eventSource.close();
     eventSource = null;
@@ -3017,7 +3093,22 @@ function resetRun() {
   });
 }
 
+function showTrace(geometry, width, height) {
+  const rings = geometry.type === "Polygon" ? geometry.coordinates : geometry.coordinates.flat();
+  tracePreview.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  tracePreview.firstElementChild.setAttribute("d", rings.map(r => "M" + r.join("L") + "Z").join(""));
+}
+
+function clearDraft() {
+  tracePreview.setAttribute("aria-label", "Preliminary boundary");
+  tracePreview.removeAttribute("viewBox");
+  tracePreview.firstElementChild.removeAttribute("d");
+  tracePreview.setAttribute("hidden", "");
+  imageToggle.querySelector('[data-image-mode="overlay"]').textContent = "Overlay";
+}
+
 function clearGeneratedArtifacts() {
+  clearDraft();
   latestGeojson = null;
   overlayPreview.removeAttribute("src");
   overlayPreview.classList.remove("ready");
@@ -3042,7 +3133,9 @@ function updateGeojsonPane(geojson) {
     tools.hidden = !geojson;
     document.querySelector("#alignButton").disabled = !geojson?.metadata?.pixel_geometry;
     const fit = latestRunSummary?.georeference;
-    const evidence = fit?.road_tie_points ? fit.road_tie_points + " road matches"
+    const evidence = fit?.source === "ocr-georeference:civic-markers"
+      ? fit.control_points + " landmarks · Approximate"
+      : fit?.road_tie_points ? fit.road_tie_points + " road matches"
       : fit?.control_points ? fit.control_points + " labels" : "";
     const city = geojson?.features?.[0]?.properties?.city;
     document.querySelector("#resultEvidence").textContent = [city, evidence].filter(Boolean).join(" · ");
@@ -3052,6 +3145,8 @@ function updateGeojsonPane(geojson) {
 }
 
 function finishWithError(message, options = {}) {
+  clearDraft();
+  updateImagePane();
   stopEstimatedProgress();
   pendingRunCacheKey = null;
   pendingRunCacheKeys = [];
@@ -3327,6 +3422,7 @@ function updateRunButton() {
 function setRunButtonState(state) {
   const nextState = Object.prototype.hasOwnProperty.call(RUN_BUTTON_LABELS, state) ? state : "empty";
   runButton.dataset.state = nextState;
+  updateSeed();
   runButton.disabled = nextState === "running";
   replaceButton.disabled = runButton.disabled;
   runButtonLabel.textContent = RUN_BUTTON_LABELS[nextState];
