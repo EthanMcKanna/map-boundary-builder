@@ -81,6 +81,24 @@ def load_model_config(
     )
 
 
+def _overlay_result(mask: np.ndarray | None, simplify_px: float, engine: str) -> ExtractionResult | None:
+    if mask is None:
+        return None
+    try:
+        geometry, count = mask_to_geometry(mask, simplify_px)
+    except ValueError:
+        return None
+    return ExtractionResult(
+        mask=mask,
+        style="overlay",
+        pixel_geometry=geometry,
+        coverage_ratio=float(mask.mean()),
+        contour_count=count,
+        confidence=extraction_confidence(mask, "overlay", count),
+        diagnostics={"segmentation_engine": engine},
+    )
+
+
 def segment_image(
     rgb: np.ndarray,
     *,
@@ -94,23 +112,14 @@ def segment_image(
     Raises ValueError when neither producer yields a usable boundary.
     """
     extraction_hints = resolve_extraction_hints(hints)
-    if model_path is None and threshold is None and not (extraction_hints.seed_point or extraction_hints.target_rgb):
-        mask = overlay_mask(rgb)
-        if mask is not None:
-            try:
-                geometry, count = mask_to_geometry(mask, simplify_px)
-            except ValueError:
-                pass
-            else:
-                return ExtractionResult(
-                    mask=mask,
-                    style="overlay",
-                    pixel_geometry=geometry,
-                    coverage_ratio=float(mask.mean()),
-                    contour_count=count,
-                    confidence=extraction_confidence(mask, "overlay", count),
-                    diagnostics={"segmentation_engine": "overlay"},
-                )
+    automatic = (
+        model_path is None and threshold is None
+        and extraction_hints.seed_point is None and extraction_hints.target_rgb is None
+    )
+    if automatic:
+        result = _overlay_result(overlay_mask(rgb), simplify_px, "overlay")
+        if result is not None:
+            return result
     model_result = _model_segmentation(
         rgb,
         model_path=model_path,
@@ -120,6 +129,10 @@ def segment_image(
     )
     if model_result is not None:
         return model_result
+    if automatic:
+        result = _overlay_result(_trace_outline(rgb, None), simplify_px, "outline")
+        if result is not None:
+            return result
     fallback = auto_fill_extraction_result(rgb, simplify_px=simplify_px, hints=extraction_hints)
     if fallback is not None:
         diagnostics = dict(fallback.diagnostics or {})
@@ -185,6 +198,14 @@ def _model_segmentation(
     mask = fill_binary_holes(mask)
     if hints.seed_point is None and hints.target_rgb is None and diagnostics["high_probability_fraction"] < 0.5:
         mask = _recover_outline(mask, rgb)
+    if (
+        hints.seed_point is None and hints.target_rgb is None
+        and model_path is None and threshold is None and diagnostics["high_probability_fraction"] < 0.80
+    ):
+        traced = _trace_outline(rgb, mask)
+        if traced is not None:
+            mask = traced
+            diagnostics["outline_refined"] = True
     mask = refine_fill_components(mask, rgb)
     try:
         pixel_geometry, contour_count = mask_to_geometry(mask, simplify_px)
@@ -203,6 +224,93 @@ def _model_segmentation(
         confidence=round(confidence, 3),
         diagnostics=diagnostics,
     )
+
+
+def _stroke_candidates(rgb: np.ndarray, mask: np.ndarray | None):
+    """Rank thin, uncommon ink colors using a thumbnail before scanning the full raster."""
+    step = max(1, round(max(rgb.shape[:2]) / 256))
+    sample = rgb[::step, ::step].astype(np.uint32)
+    packed = (sample[:, :, 0] << 16) | (sample[:, :, 1] << 8) | sample[:, :, 2]
+    colors, counts = np.unique(packed, return_counts=True)
+    ids = np.flatnonzero((counts > packed.size * 0.0015) & (counts < packed.size * 0.042))
+    band = None
+    if mask is not None:
+        band = cv2.morphologyEx(
+            mask[::step, ::step].astype(np.uint8), cv2.MORPH_GRADIENT, np.ones((19, 19), np.uint8),
+        )
+    for index in ids[np.argsort(counts[ids])[::-1][:14]]:
+        value = int(colors[index])
+        ink = (packed == value).astype(np.uint8)
+        if band is not None and cv2.countNonZero(ink & band) < 0.40 * counts[index]:
+            continue
+        if cv2.countNonZero(cv2.erode(ink, np.ones((3, 3), np.uint8))) > 0.25 * counts[index]:
+            continue
+        # Reject scattered labels, tiny symbols and nearly solid fills.
+        spread = cv2.dilate(ink, np.ones((11, 11), np.uint8))
+        if not 0.035 < cv2.countNonZero(spread) / spread.size < 0.55:
+            continue
+        yield (value >> 16, (value >> 8) & 255, value & 255)
+
+
+def _trace_outline(rgb: np.ndarray, mask: np.ndarray | None) -> np.ndarray | None:
+    """Bridge dashed or obscured outlines only with evidence around the whole loop."""
+    h, w = rgb.shape[:2]
+    if min(h, w) < 240 or max(h, w) > 2400:
+        return None
+    for color in _stroke_candidates(rgb, mask):
+        ink = cv2.inRange(rgb, color, color)
+        count = cv2.countNonZero(ink)
+        if count < min(h, w) * 1.6:
+            continue
+        for radius in (3, 16):
+            kernel = np.ones((2 * radius + 1,) * 2, np.uint8)
+            expanded = cv2.dilate(ink, kernel)
+            loops, _ = cv2.findContours(expanded, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            loop = max(loops, key=cv2.contourArea)
+            area = cv2.contourArea(loop)
+            _, _, width, height = cv2.boundingRect(loop)
+            if not 0.044 * h * w < area < 0.86 * h * w or min(width, height) < min(h, w) * 0.2:
+                continue
+            if not 0.24 < area / (width * height) < 0.91:
+                continue
+            body = cv2.drawContours(np.zeros_like(ink), [loop], 0, 255, -1)
+            region = cv2.erode(body, kernel)
+            contours, _ = cv2.findContours(region, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            if len(contours) != 1 or cv2.contourArea(contours[0]) < 0.04 * h * w:
+                continue
+            points = contours[0][:, 0]
+            if not 1.1 < count / len(points) < 10:
+                continue
+            # Check both directions. Most of the ink must belong to this
+            # outline, and the outline must follow the original ink.
+            edge = cv2.morphologyEx(region, cv2.MORPH_GRADIENT, np.ones((21, 21), np.uint8))
+            fraction = cv2.countNonZero(ink & edge) / count
+            near = cv2.dilate(ink, np.ones((5, 5), np.uint8))
+            support = np.mean(near[points[:, 1], points[:, 0]] > 0)
+            if fraction < 0.54 or support < 0.62:
+                continue
+            # Shift the outer edge toward the center of the pen stroke.
+            inset = round(0.45 * fraction * count / len(points))
+            proposal = cv2.erode(region, np.ones((2 * inset + 1,) * 2, np.uint8)).astype(bool)
+            if not proposal.any():
+                continue
+            if mask is not None:
+                overlap = np.count_nonzero(proposal & mask) / np.count_nonzero(proposal | mask)
+                if overlap < 0.60 and not (overlap > 0.45 and fraction > 0.8 and support > 0.9):
+                    continue
+            else:
+                # With no model support, reject frames, circular viewports,
+                # sprawling road networks, and loops closed by the image edge.
+                area = cv2.contourArea(contours[0])
+                border = ((points == 0) | (points == [w - 1, h - 1])).any(axis=1)
+                if (
+                    fraction < 0.90 or support < 0.90 or border.mean() > 0.10
+                    or area < max(0.10 * h * w, 0.012 * len(points) ** 2)
+                    or area > 0.86 * cv2.contourArea(cv2.convexHull(contours[0]))
+                ):
+                    continue
+            return proposal
+    return None
 
 
 def _recover_outline(mask: np.ndarray, rgb: np.ndarray) -> np.ndarray:

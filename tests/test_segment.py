@@ -287,3 +287,34 @@ def test_refine_fill_components_leaves_outline_only_maps_alone():
     mask[100:200, 150:260] = True
     mask[40:120, 20:100] = True
     assert np.array_equal(refine_fill_components(mask, rgb), mask)
+
+
+def test_faint_stroke_recovers_after_empty_prediction(monkeypatch):
+    import cv2
+
+    rgb = np.full((480, 640, 3), 239, np.uint8)
+    rgb[:, ::27] = 248
+    rgb[::31, :] = 248
+    ring = np.array([(95, 90), (235, 90), (235, 255), (545, 255), (545, 396), (95, 396)])
+    cv2.polylines(rgb, [ring], True, (243, 243, 241), 3)
+    rgb[80:100, 163:186] = 239
+    monkeypatch.setattr(segment_module, "_model_segmentation", lambda *a, **kw: None)
+    result = segment_image(rgb)
+    assert result.diagnostics["segmentation_engine"] == "outline"
+    truth = cv2.fillPoly(np.zeros((480, 640), np.uint8), [ring], 1).astype(bool)
+    assert np.count_nonzero(result.mask & truth) / np.count_nonzero(result.mask | truth) > 0.97
+    rgb[80:100, 110:218] = 239
+    assert segment_module._trace_outline(rgb, None) is None
+
+
+def test_outline_rejects_ui_frames_and_disjoint_evidence():
+    import cv2
+
+    rgb = np.full((480, 640, 3), 245, np.uint8)
+    cv2.rectangle(rgb, (60, 60), (560, 390), (211, 211, 211), 4)
+    assert segment_module._trace_outline(rgb, None) is None
+    cv2.circle(rgb, (310, 240), 150, (163, 163, 163), 3)
+    assert segment_module._trace_outline(rgb, None) is None
+    elsewhere = np.zeros((480, 640), bool)
+    elsewhere[30:140, 40:140] = True
+    assert segment_module._trace_outline(rgb, elsewhere) is None

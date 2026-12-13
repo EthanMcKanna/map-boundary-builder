@@ -168,6 +168,24 @@ Retraining:
     --baseline benchmarks/baselines/real-hard-gate.json --out out/real.json
   ```
 
+- `tools.evaluate_reliability` generates a fresh, reproducible set of label-free
+  crops, mirrored controls, stroke-only maps, varied fills and non-map scenes.
+  Run both revisions with the same seed. Choose a new seed for a final check.
+
+  ```bash
+  .venv/bin/python -m tools.evaluate_reliability --seed 618743 \
+    --per-city 10 --per-kind 80 --out out/reliability.json
+  ```
+
+  Positive mask scores count a missing prediction as zero IoU. On negative
+  scenes a prediction means the extractor produced a mask, even if geocoding
+  would later reject it. For road matches, compare the number accepted, wrong
+  cities, and center and worst-corner errors in projected meters. Errors cover
+  accepted placements only. Mirrored crops should have zero accepted matches.
+  These crops reuse the atlas and measure registration under zoom, rotation,
+  compression and partial obstruction. Use real screenshots to evaluate
+  provider differences and the full pipeline.
+
 - `tools/check_promotion.py` is the single gate: a fresh synthetic report
   must meet the committed pre-revamp v12 baseline, and the real manifest may
   not regress any previously-complete case to failure. Baselines live in
@@ -177,7 +195,7 @@ Retraining:
 
 The label fitter uses OpenStreetMap place names and public geocoding
 services. Road geometry can refine a label fit. The pipeline also supports
-north-up maps with few or no readable labels. A supplied city restricts
+near-north-up maps with few or no readable labels. A supplied city restricts
 the road search. Otherwise a visible city name narrows the candidates.
 For at most eight labels with no matching name, all atlas cities are
 searched. Larger minimum OCR control counts disable this additional path.
@@ -192,7 +210,10 @@ contains all the supporting places.
 
 The road matcher compares thin bright or dark strokes at multiple zoom
 levels, rejects competing placements, and verifies translation and scale
-with at least five spatially distributed patches. It reports
+with at least five spatially distributed patches. It estimates subpixel
+offsets around local correlation peaks. A small rotation requires at least
+seven patches and a substantial reduction in residual error. A weak global
+match also requires a second successful alignment after rotation. It reports
 `osm-road-correlation`, `road_score`, and `road_tie_points` separately
 from OCR controls. Residuals on these fits measure agreement between
 patches in projected meters. They do not measure absolute geographic

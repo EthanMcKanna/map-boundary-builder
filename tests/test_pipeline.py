@@ -456,3 +456,14 @@ def test_compact_preview_preserves_original_mask(tmp_path, monkeypatch, webp):
     with Image.open(preview) as stored:
         assert stored.size == (1600, 800)
         assert stored.format == ("WEBP" if webp else "PNG")
+
+
+def test_risk_legend_requires_multiple_levels_and_regions():
+    from dataclasses import replace
+
+    extraction = replace(fake_extraction(), contour_count=4, diagnostics={"high_probability_fraction": 0.82})
+    labels = tuple(OcrLabel(text, 20, 20, 30, 10, 95) for text in ("Hazard", "High", "High", "Moderate", "Low"))
+    assert pipeline_module._unsupported_map(extraction, labels)
+    assert not pipeline_module._unsupported_map(extraction, labels[1:])
+    assert not pipeline_module._unsupported_map(extraction, labels[:-1])
+    assert not pipeline_module._unsupported_map(replace(extraction, contour_count=1), labels)

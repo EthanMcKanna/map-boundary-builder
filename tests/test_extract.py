@@ -138,3 +138,14 @@ def test_load_rgb_and_artifact_writers(tmp_path):
     write_overlay_png(source, mask, overlay_path, rgb=loaded)
     assert mask_path.is_file()
     assert overlay_path.is_file()
+
+
+def test_color_fallback_rejects_grain_without_coherent_edges():
+    # A grainy color band can pass a per-pixel texture check without
+    # containing any of the roads or labels visible through a real fill.
+    image = np.full((320, 480, 3), 232, np.uint8)
+    noise = np.random.default_rng(4).integers(-5, 6, size=(180, 270, 1))
+    image[60:240, 100:370] = np.array([54, 117, 213]) + noise
+    assert auto_fill_extraction_result(image, simplify_px=6.0) is None
+    selected = auto_fill_extraction_result(image, simplify_px=6.0, hints=ExtractionHints(seed_point=(130, 150)))
+    assert selected is not None and selected.mask[150, 130]

@@ -153,3 +153,39 @@ def test_frequency_search_agrees_with_spatial_match_including_edges(h, w):
         road_match._mask_empty_windows(expected, name, w, h)
         road_match._mask_empty_windows(actual, name, w, h)
         np.testing.assert_allclose(actual, expected, atol=2e-5)
+
+
+@pytest.mark.parametrize("angle", [-1.4, 1.4])
+def test_road_fit_recovers_small_rotation(angle):
+    rgb = _map("Phoenix")
+    h, w = rgb.shape[:2]
+    matrix = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1)
+    rotated = cv2.warpAffine(rgb, matrix, (w, h), borderMode=cv2.BORDER_REPLICATE)
+    result = road_match.fit_roads(rotated, (), None)
+    assert result is not None
+    transform = result.transform
+    assert transform.city == "Phoenix"
+    assert np.degrees(transform.rotation_radians) == pytest.approx(-angle, abs=0.15)
+    resolution, entries = road_match._metadata()
+    center = lonlat_to_mercator(*entries["Phoenix"]["center"])
+    position = lonlat_to_mercator(transform.lon, transform.lat)
+    np.testing.assert_allclose(np.subtract(position, center), np.array([-120, -39.5]) * resolution, atol=55)
+    assert transform.meters_per_pixel == pytest.approx(655 * resolution / w, rel=0.004)
+
+
+def test_flat_correlation_has_no_subpixel_correction():
+    assert road_match._peak_offset(0.75, 0.75, 0.75) == 0
+    assert road_match._peak_offset(0.25, 1.0, 0.75) == pytest.approx(0.25)
+
+
+def test_registration_uses_the_center_of_the_pixel_grid():
+    from map_boundary_builder.georef_transform import pixel_to_lonlat
+
+    resolution, entries = road_match._metadata()
+    factor = len(road_match._tile("Dallas")) / road_match.GRID
+    center = road_match.GRID / 2 + 0.5 / factor
+    peak = road_match.Peak("Dallas", 0.9, center, center, 640 / factor)
+    fit = road_match._registration(peak, np.zeros(10), 100, 640, 480)
+    corner = lonlat_to_mercator(*pixel_to_lonlat(0, 0, 640, 480, fit.transform))
+    origin = lonlat_to_mercator(*entries["Dallas"]["center"])
+    np.testing.assert_allclose(np.subtract(corner, origin), np.array([-319.5, 239.5]) * resolution)

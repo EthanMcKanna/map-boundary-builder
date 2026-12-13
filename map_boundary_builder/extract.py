@@ -420,7 +420,21 @@ def auto_fill_service_mask(
     )
     if selected_groups is not None:
         selected = sorted(selected_groups)
-        return np.isin(group_image, selected), {
+        selected_mask = np.isin(group_image, selected)
+        if analysis_hints.seed_point is None and analysis_hints.target_rgb is None:
+            # Noise and gradients can pass the texture test without any
+            # streets. Require coherent interior edges away from the rim.
+            selected_u8 = selected_mask.astype(np.uint8)
+            _, _, span_x, span_y = cv2.boundingRect(selected_u8)
+            if (span_x == analysis.shape[1] or span_y == analysis.shape[0]) and (
+                cv2.countNonZero(selected_u8) < 0.30 * span_x * span_y
+            ):
+                return None
+            interior = cv2.erode(selected_u8, np.ones((9, 9), np.uint8))
+            edges = cv2.Canny(cv2.GaussianBlur(lab[:, :, 0], (3, 3), 0), 18, 35)
+            if cv2.countNonZero(edges & interior) <= 0.01 * cv2.countNonZero(interior):
+                return None
+        return selected_mask, {
             "profile": extraction_profile.name,
             "method": "cluster-fill",
             "selected_groups": selected,
