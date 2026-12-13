@@ -406,6 +406,9 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
         mime = mimetypes.guess_type(str(artifact_path))[0] or "application/octet-stream"
         if artifact_path.suffix == ".geojson":
             mime = "application/geo+json"
+        elif artifact_path.suffix.lower() == ".webp":
+            # Minimal Linux images may not include a system MIME database.
+            mime = "image/webp"
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(artifact_path.stat().st_size))
