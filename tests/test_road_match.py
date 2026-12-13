@@ -58,6 +58,8 @@ def test_indistinguishable_tiles_are_ambiguous(monkeypatch):
     coarse = road_match._coarse("Phoenix")
     monkeypatch.setattr(road_match, "_candidates", lambda *_: ["Phoenix", "Dallas"])
     monkeypatch.setattr(road_match, "_tile", lambda _: tile)
+    stats = road_match._atlas_statistics("Phoenix")
+    monkeypatch.setattr(road_match, "_atlas_statistics", lambda _: stats)
     monkeypatch.setattr(road_match, "_coarse", lambda _: coarse)
     assert road_match.fit_roads(rgb, (), None) is None
 
@@ -138,3 +140,16 @@ def test_preview_retries_at_full_resolution_without_road_support(tmp_path, monke
     assert result.status == "needs_city"
     assert calls[:2] == [352, None]
     assert not pipeline._use_road_preview(rgb, pipeline.PipelineOptions(min_control_points=5))
+
+
+@pytest.mark.parametrize("h,w", [(18, 22), (53, 39), (86, 103), (144, 143)])
+def test_frequency_search_agrees_with_spatial_match_including_edges(h, w):
+    template = np.random.default_rng(7).uniform(0, 18, size=(h, w)).astype(np.float32)
+    spectrum = road_match._query_spectrum(template)
+    for name in ("Dallas", "Phoenix"):
+        reference = road_match._coarse(name)
+        expected = cv2.matchTemplate(reference, template, cv2.TM_CCOEFF_NORMED)
+        actual = road_match._correlate(name, spectrum, w, h)
+        road_match._mask_empty_windows(expected, name, w, h)
+        road_match._mask_empty_windows(actual, name, w, h)
+        np.testing.assert_allclose(actual, expected, atol=2e-5)
