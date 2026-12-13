@@ -179,6 +179,14 @@ the road search. Otherwise a visible city name narrows the candidates.
 For at most eight labels with no matching name, all atlas cities are
 searched. Larger minimum OCR control counts disable this additional path.
 
+Large near-monochrome maps first use a smaller OCR preview. A verified road
+fit can finish the run directly. Otherwise OCR retries at normal resolution.
+On clear overlays with a nearly north-up label fit, the atlas can also refine
+scale and position. The correction requires at least ten spatially distributed
+patches and agreement with the original labels. A fitted area without a name
+can use a unique nearby city or region from the bundled geocoder when it
+contains all the supporting places.
+
 The road matcher compares thin bright or dark strokes at multiple zoom
 levels, rejects competing placements, and verifies translation and scale
 with at least five spatially distributed patches. It reports

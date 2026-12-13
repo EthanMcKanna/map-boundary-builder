@@ -266,8 +266,10 @@ def capped_svg_output_size(svg_bytes: bytes, *, max_dimension: int) -> tuple[int
 
 def svg_intrinsic_size(svg_bytes: bytes) -> tuple[float, float] | None:
     try:
-        root = ElementTree.fromstring(svg_bytes)
-    except ElementTree.ParseError:
+        # Only the root attributes determine the viewport. Leave the actual
+        # document parse to the rasterizer, especially for large road layers.
+        _, root = next(ElementTree.iterparse(BytesIO(svg_bytes), events=("start",)))
+    except (ElementTree.ParseError, StopIteration):
         return None
     view_box = root.attrib.get("viewBox") or root.attrib.get("viewbox")
     if view_box:

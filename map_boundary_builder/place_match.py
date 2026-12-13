@@ -10,7 +10,7 @@ import unicodedata
 import numpy as np
 
 from .geocoder import GeocodeResult
-from .georef_transform import GeoreferenceTransform, mercator_to_lonlat
+from .georef_transform import GeoreferenceTransform, lonlat_to_mercator, mercator_to_lonlat
 from .georeference import (
     ControlPoint, GeoreferenceResult, confidence_from_fit, dedupe_control_points,
     residual_median_p90, robust_similarity_fit,
@@ -112,3 +112,48 @@ def fit_place_labels(
         source="ocr-georeference:place-consensus",
     )
     return GeoreferenceResult(transform, support, median, p90)
+
+
+@lru_cache(maxsize=1)
+def _named_areas():
+    """Use only bundled administrative names with coordinates and bounds."""
+    from .geocoder import load_geocoder_seed
+
+    areas = set()
+    for results in load_geocoder_seed().get("nominatim", {}).values():
+        for item in results:
+            kind = item.get("addresstype")
+            name = item.get("name")
+            if kind not in ("city", "region") or not name or not item.get("boundingbox"):
+                continue
+            south, north, west, east = map(float, item["boundingbox"])
+            areas.add((kind, name, float(item["lon"]), float(item["lat"]), west, south, east, north))
+    return tuple(areas)
+
+
+def inferred_area_name(controls: list[ControlPoint]) -> str | None:
+    """Name an anonymous fit only when its supporting places share one area."""
+    if len(controls) < 5:
+        return None
+    x, y = np.array([point.mercator for point in controls]).T
+    span = max(np.ptp(x), np.ptp(y))
+    regional = span >= 30_000
+    if regional and len(controls) < 8:
+        return None
+    kind = "region" if regional else "city"
+    names = set()
+    for area, name, lon, lat, west, south, east, north in _named_areas():
+        if area != kind:
+            continue
+        if not all(west <= c.geocode.lon <= east and south <= c.geocode.lat <= north for c in controls):
+            continue
+        # Generous administrative boxes alone can label a distant suburb as a
+        # major city. Require an observed place near the area's own center.
+        cx, cy = lonlat_to_mercator(lon, lat)
+        distances = np.hypot(x - cx, y - cy)
+        if np.min(distances) > (min(12_000, span * 0.25) if regional else 4_000):
+            continue
+        if np.max(distances) > (100_000 if regional else 18_000):
+            continue
+        names.add(name)
+    return names.pop() if len(names) == 1 else None
