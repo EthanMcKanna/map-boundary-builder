@@ -21,6 +21,8 @@ PIPELINE_VERSION_PACKAGES = (
     "shapely",
 )
 PIPELINE_VERSION_FILES = (
+    "civic.py",
+    "civic.tsv.gz",
     "extract.py",
     "geocoder.py",
     "geocoder_seed.json",

@@ -28,6 +28,7 @@
   }
   let map, session, mode, draft, initial, drag, image, manual, undo, pins, suggestion, worker;
   let pair, changes, metric = false, busy, pendingFile;
+  let brushMode = "add";
   const message = text => { $("studioMessage").textContent = text; };
   const notice = text => { $("mapNotice").textContent = text; $("mapNotice").hidden = !text; };
   const center = () => [initial.width / 2, initial.height / 2];
@@ -127,6 +128,18 @@
       path(draft.pixels, toWorld, ink === "#fafafa" ? "#151515" : "#fff", 0, 4);
       path(draft.pixels, toWorld, ink, 0.06, 2);
     }
+    if (drag?.stroke) {
+      ctx.save();
+      ctx.strokeStyle = brushMode === "add" ? colors.added : colors.removed;
+      ctx.lineWidth = drag.size;
+      ctx.lineCap = ctx.lineJoin = "round";
+      ctx.globalAlpha = 0.75;
+      ctx.beginPath();
+      ctx.moveTo(...drag.stroke[0]);
+      for (const p of drag.stroke) ctx.lineTo(...p);
+      ctx.stroke();
+      ctx.restore();
+    }
     if (mode === "vertices") for (const ring of rings(draft.pixels)) {
       for (const p of ring.slice(1)) dot(screen(toWorld(p)));
     }
@@ -167,11 +180,13 @@
       button.setAttribute("aria-pressed", button.dataset.mode === mode);
       button.disabled = placing || (button.dataset.mode === "points" && !image);
     }
+    $("brushTools").hidden = placing || mode !== "brush";
     canvas.classList.toggle("editing", mode !== "pan");
     canvas.classList.toggle("moving", mode === "move");
     $("editHelp").textContent = placing ? "Pan and zoom to the approximate area, then place the screenshot." : {
       pan: "Pan and zoom the basemap to inspect the fit.",
       move: "Drag the screenshot and boundary together. Use Pan to move the map.",
+      brush: "Tap or drag to add areas or erase holes. Undo reverses a stroke.",
       vertices: "Drag a corner to adjust the boundary without moving the image.",
       points: ["Pick a landmark on the screenshot.", "Pick the same landmark on the basemap.",
         "Pick a second, distant landmark on the screenshot.", "Pick its match on the basemap."][pins.length],
@@ -215,9 +230,48 @@
     }
     refresh();
   }
+  function setBrush(value) {
+    brushMode = value;
+    $("addArea").setAttribute("aria-pressed", value === "add");
+    $("eraseArea").setAttribute("aria-pressed", value === "erase");
+  }
+  $("addArea").onclick = () => setBrush("add");
+  $("eraseArea").onclick = () => setBrush("erase");
+  async function paint({stroke, size}) {
+    const run = session;
+    const pixel = p => toPixel(world(p));
+    const radius = length(minus(pixel([size / 2, 0]), pixel([0, 0])));
+    const stride = Math.ceil((stroke.length - 1) / 127) || 1;
+    const samples = stroke.filter((_, i) => i % stride === 0 || i === stroke.length - 1);
+    $("alignment").inert = canvas.inert = $("saveEdit").disabled = true;
+    message("Applying stroke…");
+    try {
+      const response = await fetch("/api/geometry", {
+        method: "POST", signal: run.signal, headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({pixels: draft.pixels, mode: brushMode, stroke: samples.map(pixel), radius}),
+      });
+      const result = await response.json();
+      if (session !== run) return;
+      if (!response.ok || !result.pixels) throw new Error(result.error || "Stroke failed.");
+      remember();
+      draft.pixels = result.pixels;
+    } catch (error) {
+      if (!run.signal.aborted) message(error.message);
+    } finally {
+      if (session === run) {
+        $("alignment").inert = canvas.inert = false;
+        refresh();
+      }
+    }
+  }
   canvas.onpointerdown = e => {
     if (!draft || !draft.placed || !e.isPrimary || e.button !== 0) return;
     const pos = position(e);
+    if (mode === "brush") {
+      canvas.setPointerCapture(e.pointerId);
+      drag = {stroke: [pos], size: Number($("brushSize").value)};
+      return draw();
+    }
     if (mode === "points") return addPin(world(pos));
     if (mode === "pan") return;
     let vertex;
@@ -236,6 +290,11 @@
   };
   canvas.onpointermove = e => {
     if (!drag || !canvas.hasPointerCapture(e.pointerId)) return;
+    if (drag.stroke) {
+      const pt = position(e);
+      if (length(minus(pt, drag.stroke.at(-1))) > 1.5) drag.stroke.push(pt);
+      return draw();
+    }
     const p = world(position(e));
     if (drag.vertex) {
       const {ring, i} = drag.vertex;
@@ -244,7 +303,10 @@
     } else draft.origin = plus(drag.origin, minus(p, drag.start));
     draw();
   };
-  canvas.onlostpointercapture = () => { drag = null; };
+  canvas.onpointerup = e => {
+    if (drag?.stroke && canvas.hasPointerCapture(e.pointerId)) void paint(drag);
+  };
+  canvas.onlostpointercapture = () => { drag = null; draw(); };
   $("editMode").onclick = e => { if (e.target.dataset.mode) chooseMode(e.target.dataset.mode); };
   for (const id of ["angle", "scale", "opacity"]) {
     const slider = $(id);
@@ -261,7 +323,7 @@
   $("undoEdit").onclick = () => {
     draft = undo.pop();
     invalidate();
-    chooseMode(draft.placed ? "move" : "pan");
+    chooseMode(draft.placed ? (mode === "brush" ? "brush" : "move") : "pan");
   };
   $("resetEdit").onclick = () => {
     remember();
@@ -319,6 +381,8 @@
     busy = false;
     $("comparison").hidden = !compare;
     $("alignment").hidden = compare;
+    $("alignment").inert = canvas.inert = false;
+    setBrush("add");
     $("studioTitle").textContent = compare ? "Compare maps" : "Align boundary";
     $("peek").hidden = true;
     $("saveEdit").disabled = true;
@@ -417,8 +481,13 @@
       origin_y_ratio: 0.5, rotation_degrees: -draft.angle, meters_per_pixel: draft.mpp,
       georeference_source: "manual", source_image: selectedFile?.name || "screenshot"};
     delete properties.georeference_confidence;
+    // The original mask's area, contour count and confidence no longer
+    // describe a hand-edited shape.
+    for (const key of ["coverage_ratio", "contour_count", "extraction_confidence", "target_selection_confidence"]) {
+      delete properties[key];
+    }
     const geojson = {type: "FeatureCollection", features: [{type: "Feature", properties, geometry: shape}],
-      metadata: {generator: "map-boundary-builder", attribution: "© OpenStreetMap contributors",
+      metadata: {generator: "map-boundary-builder", attribution: latestGeojson?.metadata?.attribution || "© OpenStreetMap contributors",
         image_width: initial.width, image_height: initial.height, pixel_geometry: structuredClone(draft.pixels)}};
     $("saveEdit").disabled = true;
     $("alignment").inert = canvas.inert = true;

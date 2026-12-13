@@ -14,14 +14,17 @@ decode ───┤                        ├─ locate → georeference → ex
 
 1. **Segment.** The extractor traces distinct overlays at native resolution.
    It checks color consistency, coverage, stroke closure and perimeter support
-   before accepting a region. Ambiguous images and explicit guidance use
+   before accepting a region. A tap selects the connected patch of similar
+   color around that point. Ambiguous images and explicit model settings use
    the packaged ONNX model (`boundary_v1`, ~24.6 MB). LAB clustering covers
    degenerate predictions.
 2. **Locate.** OCR reads map labels (RapidOCR/ONNX, with local Tesseract as a
    CLI fallback). The first fit uses local OpenStreetMap data. When there
    is no city hint and the fit fails, an index of bundled place names
    looks for at least five distinct, geographically consistent labels.
-   Ambiguous clusters are rejected. If those fits fail, a separate matcher
+   Ambiguous clusters are rejected. Printed maps can also use at least four
+   [school and library markers](benchmarks/landmarks.md) in one town.
+   If those fits fail, a separate matcher
    checks the visible street network against a local road atlas. Tesseract
    and live lookups can fill remaining gaps.
 3. **Georeference.** A rotation-aware Web Mercator transform is fitted from
@@ -113,9 +116,15 @@ expired prompt, or restarted container triggers a fresh run.
 
 ### Align, verify and compare
 
+* Tap a colored zone in **Original** before running to guide selection.
+  In streaming mode, **Draft** shows the preliminary trace during placement.
+  A finished outline can differ from the draft. For maps explicitly marked
+  as unscaled, use manual placement and treat distances as approximate.
 * Choose **Align & edit** to inspect the screenshot over the basemap. Adjust
   opacity, move, scale or rotate the overlay, or use **Vertices** to drag a
-  corner. **Pins** lets you pair two well-separated screenshot landmarks with
+  corner. **Brush** adds or erases areas, including islands and holes.
+  Each stroke can be undone. **Save a copy** preserves the original.
+  **Pins** lets you pair two well-separated screenshot landmarks with
   their basemap locations. Check a third landmark before saving. If the app
   needs a city, choose **Place manually**, pan or enter latitude and longitude,
   and choose **Place on this view** to start.

@@ -516,3 +516,26 @@ def test_photo_rejection_requires_weak_mask_and_no_label_support():
     assert not pipeline_module._unsupported_map(extraction, (), np.full_like(rgb, 95))
     strong = replace(extraction, diagnostics={"high_probability_fraction": 0.94})
     assert not pipeline_module._unsupported_map(strong, (), rgb)
+
+
+def test_unscaled_diagram_preserves_trace_without_guessing_city(image_path, patched_stages):
+    message = OcrLabel("Map not to scale", 80, 40, 95, 12, 98)
+    patched_stages.setattr(pipeline_module, "_read_labels", lambda *a, **kw: (message,))
+    patched_stages.setattr(pipeline_module, "georeference_from_labels", lambda *a, **kw: fake_georeference())
+    result = run_pipeline(image_path, city="Austin", options=PipelineOptions(allow_manual_placement=True))
+    assert result.status == "needs_city" and result.summary["not_to_scale"]
+    assert result.summary["pixel_geometry"]["type"] == "Polygon"
+    assert result.geojson is None
+
+
+def test_road_label_is_not_a_city_anchor_on_transit_diagram(monkeypatch):
+    from dataclasses import replace
+
+    extraction = replace(fake_extraction(), diagnostics={"segmentation_engine": "zone-fill"})
+    rgb = np.full((120, 160, 3), 190, dtype=np.uint8)
+    labels = (replace(fake_labels()[0], text="E Houston"), replace(fake_labels()[1], text="Transit Center"))
+    monkeypatch.setattr(pipeline_module, "_label_anchors", lambda *a: [])
+    monkeypatch.setattr(pipeline_module, "resolve_city_contexts", lambda *a: [])
+    monkeypatch.setattr(pipeline_module, "georeference_from_city_context", lambda *a: pytest.fail("guessed city"))
+    assert pipeline_module._printed_transit_diagram(rgb, extraction, labels)
+    assert pipeline_module._road_search_fallback(rgb, extraction, labels, None) is None

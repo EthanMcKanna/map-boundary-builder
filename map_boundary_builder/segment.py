@@ -1,6 +1,6 @@
 """Trace clear overlays directly and use the packaged model for ambiguous maps.
 
-Explicit model settings and guidance always use the model path. LAB clustering
+Explicit model settings always use the model path. LAB clustering
 provides a final fallback for degenerate predictions.
 """
 
@@ -110,6 +110,56 @@ def bordered_extraction(rgb: np.ndarray, simplify_px: float) -> ExtractionResult
     return _overlay_result(border, tolerance, "bordered")
 
 
+def _tapped_zone(rgb, point, simplify_px):
+    """Isolate a colored patch at a user-selected pixel, including interior gaps."""
+    h, w = rgb.shape[:2]
+    x, y = (round(value) for value in point)
+    if not 0 <= x < w or not 0 <= y < h:
+        return None
+    short = min(h, w)
+    radius = max(2, min(10, round(short / 160)))
+    sample = rgb[max(0, y-radius):y+radius+1, max(0, x-radius):x+radius+1]
+    # Chroma is stable beneath gray basemap roads. In LAB space adjacent
+    # zones of similar brightness can still be separated by hue.
+    color = np.median(sample.reshape(-1, 3), axis=0).astype(np.uint8)
+    if np.ptp(color) < 24:
+        return None
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+    target = cv2.cvtColor(color.reshape(1, 1, 3), cv2.COLOR_RGB2LAB)[0, 0].astype(int)
+    l, a, b = cv2.split(lab)
+    spread = int(np.clip(.42 * np.hypot(target[1]-128, target[2]-128), 6, 19))
+    delta_a = cv2.absdiff(a, int(target[1]))
+    delta_b = cv2.absdiff(b, int(target[2]))
+    chroma = cv2.magnitude(delta_a.astype(np.float32), delta_b.astype(np.float32))
+    raw = ((chroma < spread) & (cv2.absdiff(l, int(target[0])) < 59)).astype(np.uint8)
+    # Remove color fringes, bridge text and streets, then follow only the
+    # connected area under the tap. Never jump to a distant same-color zone.
+    core = cv2.morphologyEx(raw, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*radius+1,)*2)
+    joined = cv2.morphologyEx(core, cv2.MORPH_CLOSE, kernel)
+    if not joined[y, x]:
+        return None
+    count = cv2.floodFill(joined, None, (x, y), 2, flags=4)[0]
+    if count < max(180, .001*h*w) or count > .89*h*w:
+        return None
+    mask = (joined == 2).astype(np.uint8)
+    if cv2.countNonZero(mask & raw) < .48*count:
+        return None
+    # Very small holes are commonly speckles from a label or route shield.
+    contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    for i, contour in enumerate(contours):
+        if hierarchy[0, i, 3] >= 0 and cv2.contourArea(contour) < max(48, .001*count):
+            cv2.drawContours(mask, contours, i, 1, -1)
+    # For a complete printed zone, keep the cartographic trace if the
+    # tap selected that same area. It reconstructs occluded edges better.
+    printed = printed_zone(rgb)
+    if printed is not None and printed[y, x]:
+        overlap = np.count_nonzero(printed & mask)
+        if overlap > .85 * np.count_nonzero(printed | mask):
+            mask = printed
+    return _overlay_result(mask.astype(bool), min(1.5, simplify_px), "tap-fill")
+
+
 def segment_image(
     rgb: np.ndarray,
     *,
@@ -127,6 +177,11 @@ def segment_image(
         model_path is None and threshold is None
         and extraction_hints.seed_point is None and extraction_hints.target_rgb is None
     )
+    if (model_path is None and threshold is None and extraction_hints.seed_point is not None
+            and extraction_hints.target_rgb is None):
+        guided = _tapped_zone(rgb, extraction_hints.seed_point, simplify_px)
+        if guided is not None:
+            return guided
     if automatic:
         mask = printed_zone(rgb)
         if mask is not None:
