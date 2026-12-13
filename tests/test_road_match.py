@@ -241,3 +241,41 @@ def test_third_competitor_still_blocks_a_duplicate_peak(monkeypatch):
     monkeypatch.setattr(road_match, "_refine", lambda _, p: (p, None, None, None, None, 100))
     monkeypatch.setattr(road_match, "_align_patches", lambda *a: pytest.fail("ambiguous solution"))
     assert road_match.fit_roads(image, (), None) is None
+
+
+@pytest.mark.parametrize("city", ["Dallas", "Miami"])
+def test_unlabeled_ink_boundary_registers_only_the_visible_streets(city, tmp_path, monkeypatch):
+    from map_boundary_builder.georef_transform import pixel_to_lonlat
+
+    # Build an off-center map from real road data with a pin interrupting
+    # the left edge. Neither the phone panel nor the outline is in the atlas.
+    tile = road_match._tile(city)
+    x, y = len(tile) // 2 - 120, len(tile) // 2 + 40
+    streets = cv2.dilate(tile[y - 512:y + 512, x - 420:x + 420], np.ones((6, 6), np.uint8))
+    gray = cv2.resize(226 - streets // 5, (420, 512), interpolation=cv2.INTER_AREA)
+    screen = np.full((860, 420, 3), 224, np.uint8)
+    screen[50:562] = gray[:, :, None]
+    cv2.rectangle(screen, (104, 12), (316, 42), (10, 10, 10), -1)
+    cv2.rectangle(screen, (16, 591), (400, 780), (250, 250, 250), -1)
+    ring = np.array([(40, 121), (211, 80), (310, 112), (308, 153), (381, 170), (355, 365),
+                     (259, 396), (240, 508), (110, 446), (123, 374), (40, 331)])
+    cv2.polylines(screen, [ring], True, (88, 88, 89), 2, cv2.LINE_AA)
+    cv2.circle(screen, (40, 234), 18, (246, 246, 246), -1)
+    cv2.circle(screen, (40, 234), 13, (35, 130, 235), -1)
+    path = tmp_path / "phone.jpg"
+    Image.fromarray(screen).save(path, quality=76)
+    monkeypatch.setattr(pipeline, "extract_ocr_labels_from_rgb", lambda *a, **kw: [])
+    monkeypatch.setattr(pipeline, "live_lookups", lambda *a: pytest.fail("unexpected network"))
+    result = pipeline.run_pipeline(path)
+    assert result.status == "complete"
+    assert result.summary["extraction"]["engine"] == "stroke"
+    assert result.summary["georeference"]["road_tie_points"] >= 9
+    fit = result.georeference
+    assert fit.transform.city == city and fit.road_match.transform == fit.transform
+    resolution, entries = road_match._metadata()
+    assert fit.transform.meters_per_pixel == pytest.approx(2 * resolution, rel=0.01)
+    center = lonlat_to_mercator(*entries[city]["center"])
+    lonlat = pixel_to_lonlat(209.5, 305.5, 420, 860, fit.transform)
+    np.testing.assert_allclose(
+        np.subtract(lonlat_to_mercator(*lonlat), center), np.array([-120.5, -39.5]) * resolution, atol=95,
+    )

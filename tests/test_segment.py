@@ -318,3 +318,51 @@ def test_outline_rejects_ui_frames_and_disjoint_evidence():
     elsewhere = np.zeros((480, 640), bool)
     elsewhere[30:140, 40:140] = True
     assert segment_module._trace_outline(rgb, elsewhere) is None
+
+
+@pytest.mark.parametrize("dark", [False, True])
+@pytest.mark.parametrize("tight", [False, True])
+def test_compressed_outline_with_pin_and_phone_chrome(dark, tight, monkeypatch):
+    import cv2
+
+    rgb = np.full((960, 464, 3), 226, np.uint8)
+    rgb[:, ::21] = 195
+    rgb[::27, :] = 182
+    cv2.rectangle(rgb, (80, 15), (380, 60), (8, 8, 8), -1)
+    cv2.rectangle(rgb, (20, 652), (440, 930), (248, 248, 248), -1)
+    ring = np.array([(70, 174), (294, 117), (396, 239), (301, 272), (365, 505),
+                     (244, 580), (190, 496), (70, 523)])
+    truth = cv2.fillPoly(np.zeros(rgb.shape[:2], np.uint8), [ring], 1).astype(bool)
+    cv2.polylines(rgb, [ring], True, (88, 88, 91), 2, cv2.LINE_AA)
+    cv2.circle(rgb, (70, 365), 18, (250, 250, 250), -1)
+    cv2.circle(rgb, (70, 365), 14, (45, 140, 240), -1)
+    if tight:
+        rgb, truth = rgb[117:581, 70:397], truth[117:581, 70:397]
+    if dark:
+        rgb = 255 - rgb
+    encoded = cv2.imencode(".jpg", rgb, [cv2.IMWRITE_JPEG_QUALITY, 65])[1]
+    monkeypatch.setattr(segment_module, "_model_segmentation", lambda *a, **kw: pytest.fail("unexpected model"))
+    result = segment_image(cv2.imdecode(encoded, cv2.IMREAD_COLOR))
+    assert result.diagnostics["segmentation_engine"] == "stroke"
+    assert result.contour_count == 1 and result.pixel_geometry.is_valid
+    assert np.count_nonzero(result.mask & truth) / np.count_nonzero(result.mask | truth) > 0.975
+
+
+@pytest.mark.parametrize("shape", ["frame", "badge", "route", "branches", "blank"])
+def test_isolated_outline_rejects_non_zones(shape):
+    import cv2
+
+    rgb = np.full((500, 480, 3), 235, np.uint8)
+    if shape != "blank":
+        rgb[:, ::23] = 205
+    ink = (79, 79, 79)
+    if shape == "frame":
+        cv2.rectangle(rgb, (20, 20), (460, 460), ink, 3)
+    elif shape == "badge":
+        cv2.circle(rgb, (240, 250), 188, ink, 2)
+    else:
+        ring = np.array([(36, 90), (337, 48), (315, 244), (441, 300), (274, 448), (36, 390)])
+        cv2.polylines(rgb, [ring], shape != "route", ink, 2, cv2.LINE_AA)
+        if shape == "branches":
+            cv2.line(rgb, (36, 230), (249, 230), ink, 2)
+    assert segment_module._isolated_outline(rgb) is None

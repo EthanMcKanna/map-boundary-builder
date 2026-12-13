@@ -174,7 +174,23 @@ def _run(
             window = _road_window(rgb, opts)
             preview = window is not None or _use_road_preview(rgb, opts)
             extraction, labels, error = _extract(normalized, rgb, opts, timings, preview=preview)
-            if preview and extraction is not None:
+            if (
+                extraction is not None and _can_preview(opts)
+                and (extraction.diagnostics or {}).get("segmentation_engine") == "stroke"
+            ):
+                # On outlined maps the outside is often dimmed. Search the
+                # visible streets inside the rim before trying displaced labels.
+                from .road_match import fit_window
+
+                start = time.monotonic()
+                x, y, w, h = cv2.boundingRect(extraction.mask.view(np.uint8))
+                dx, dy = w // 6, h // 6
+                inner = (x + dx, y + dy, w - 2 * dx, h - 2 * dy)
+                candidate = fit_window(rgb, labels, city, inner, outline=True)
+                if candidate and candidate.transform.confidence * extraction.confidence >= opts.min_confidence:
+                    road_fit = candidate
+                timings["road_window_s"] = round(time.monotonic() - start, 3)
+            if preview and extraction is not None and road_fit is None:
                 # Overview thumbnails that retain multiple labels are
                 # promising candidates for a full-resolution label fit.
                 overview = window is not None and window[2] < width
