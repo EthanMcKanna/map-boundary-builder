@@ -63,9 +63,7 @@ def _mask_empty_windows(scores, city, w, h):
     # On x86, normalized correlation can round to 1 on nearly constant
     # windows. Count actual road support before choosing either peak.
     integral = _road_integral(city)
-    counts = integral[h:, w:] - integral[:-h, w:]
-    counts -= integral[h:, :-w]
-    counts += integral[:-h, :-w]
+    counts = _window_sums(integral, w, h)
     scores[counts < w * h * 0.01] = -1
 
 
@@ -86,6 +84,50 @@ def _size(shape, span):
     return round(w * ratio), round(h * ratio)
 
 
+@lru_cache(maxsize=16)
+def _atlas_statistics(city: str):
+    # The atlas is immutable. Reuse its frequency representation and window
+    # statistics across scales and requests. Keep squared sums in float64
+    # to avoid catastrophic cancellation in low-contrast neighborhoods.
+    tile = _coarse(city)
+    total, squares = cv2.integral2(tile, sdepth=cv2.CV_64F, sqdepth=cv2.CV_64F)
+    return cv2.dft(tile), total, squares
+
+
+def _window_sums(integral, w, h):
+    result = integral[h:, w:] - integral[:-h, w:]
+    result -= integral[h:, :-w]
+    result += integral[:-h, :-w]
+    return result
+
+
+def _query_spectrum(template):
+    # Subtract the query mean once. The dot product then cancels the
+    # reference window's mean without centering each window separately.
+    h, w = template.shape
+    side = GRID + 2 * PAD
+    query = np.zeros((side, side), dtype=np.float32)
+    query[:h, :w] = template - template.mean(dtype=np.float64)
+    query[:h, :w] /= cv2.norm(query)
+    return cv2.dft(query)
+
+
+def _correlate(city, spectrum, w, h):
+    reference, total, squares = _atlas_statistics(city)
+    product = cv2.mulSpectrums(reference, spectrum, 0, conjB=True)
+    correlation = cv2.idft(product, flags=cv2.DFT_SCALE)
+    # Only take windows fully inside the atlas so the circular transform
+    # never wraps a road from one edge of the tile to the opposite edge.
+    scores = correlation[:reference.shape[0] - h + 1, :reference.shape[1] - w + 1]
+    energy = _window_sums(squares, w, h)
+    sums = _window_sums(total, w, h)
+    sums *= sums
+    energy -= sums * (1.0 / (w * h))
+    np.maximum(energy, 1.0, out=energy)
+    scores /= np.sqrt(energy, out=energy)
+    return scores
+
+
 def _search(features, cities):
     # Compare all translations in one correlation map per scale. Penalize
     # small templates where an accidental agreement is more likely.
@@ -96,8 +138,14 @@ def _search(features, cities):
         template = _smooth(reduced, (w, h), 0.65)
         if template.std() < 0.1:
             continue
+        # For one known city the native matcher avoids transforming a
+        # full atlas-sized query. Share the transform across global lookups.
+        spectrum = _query_spectrum(template) if len(cities) > 1 else None
         for city in cities:
-            scores = cv2.matchTemplate(_coarse(city), template, cv2.TM_CCOEFF_NORMED)
+            if spectrum is None:
+                scores = cv2.matchTemplate(_coarse(city), template, cv2.TM_CCOEFF_NORMED)
+            else:
+                scores = _correlate(city, spectrum, w, h)
             if scores.max() <= 0.38:
                 continue
             _mask_empty_windows(scores, city, w, h)
