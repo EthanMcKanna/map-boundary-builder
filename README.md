@@ -183,7 +183,10 @@ Retraining:
   cities, and center and worst-corner errors in projected meters. Errors cover
   accepted placements only. Mirrored crops should have zero accepted matches.
   These crops reuse the atlas and measure registration under zoom, rotation,
-  compression and partial obstruction. Use real screenshots to evaluate
+  compression and partial obstruction. Add `--windowed` to exercise phone
+  panels and page margins with contrast-changing streets. Errors in this
+  mode are measured at the original visible map center and corners after
+  mapping back through the full screenshot. Use real screenshots to evaluate
   provider differences and the full pipeline.
 
 - `tools/check_promotion.py` is the single gate: a fresh synthetic report
@@ -200,8 +203,13 @@ the road search. Otherwise a visible city name narrows the candidates.
 For at most eight labels with no matching name, all atlas cities are
 searched. Larger minimum OCR control counts disable this additional path.
 
-Large near-monochrome maps first use a smaller OCR preview. A verified road
-fit can finish the run directly. Otherwise OCR retries at normal resolution.
+Large near-monochrome maps and colorful overviews on pale backgrounds
+first use a smaller OCR preview. On wide maps the matcher can search the
+center where streets remain visible at higher detail. For tall phone
+screenshots it can exclude a dark bottom panel. Both paths preserve the
+original image coordinates and require at least seven matching patches
+when using a cropped window. A verified road fit can finish the run
+directly. Otherwise OCR retries at normal resolution.
 On clear overlays with a nearly north-up label fit, the atlas can also refine
 scale and position. The correction requires at least ten spatially distributed
 patches and agreement with the original labels. A fitted area without a name
@@ -209,7 +217,8 @@ can use a unique nearby city or region from the bundled geocoder when it
 contains all the supporting places.
 
 The road matcher compares thin bright or dark strokes at multiple zoom
-levels, rejects competing placements, and verifies translation and scale
+levels. Adjacent zooms that refine to the same location count as one
+solution. It rejects competing placements and verifies translation and scale
 with at least five spatially distributed patches. It estimates subpixel
 offsets around local correlation peaks. A small rotation requires at least
 seven patches and a substantial reduction in residual error. A weak global
@@ -222,7 +231,7 @@ accuracy. A weak match leaves the other fallbacks available.
 ### Offline road data
 
 `map_boundary_builder/road_atlas.npz` contains projected major roads at
-32 Web Mercator meters per pixel. Coverage varies by city. The 12 city
+32 Web Mercator meters per pixel. Coverage varies by city. The 15 city
 centers and query bounds are listed in `tools/road_atlas_cities.json`.
 Each tile records its Overpass cache key and OSM timestamp. The atlas
 contains no service polygons, screenshot coordinates or provider rules.

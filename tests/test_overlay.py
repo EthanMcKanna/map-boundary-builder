@@ -137,3 +137,52 @@ def test_printed_zone_can_be_paler_than_the_page_header():
     mask = contrast_overlay(rgb)
     assert mask is not None and not mask[:44].any()
     assert np.count_nonzero(mask & truth) / np.count_nonzero(mask | truth) > 0.98
+    dimmed = cv2.convertScaleAbs(rgb, alpha=0.7, beta=35)
+    dim_mask = contrast_overlay(dimmed)
+    assert dim_mask is not None
+    assert np.count_nonzero(dim_mask & truth) / np.count_nonzero(dim_mask | truth) > 0.98
+
+
+@pytest.mark.parametrize("light", [True, False])
+def test_compressed_outline_recovers_a_missing_lobe(light):
+    points = np.array([
+        (65, 60), (510, 60), (510, 190), (295, 190),
+        (295, 355), (65, 355),
+    ])
+    shape = (430, 600)
+    truth = cv2.fillPoly(np.zeros(shape, np.uint8), [points], 255) > 0
+    image = np.full((*shape, 3), 42, np.uint8)
+    image[::24, :] = 68
+    image[:, ::24] = 63
+    cv2.polylines(image, [points], True, (205, 212, 216), 4, cv2.LINE_AA)
+    rng = np.random.default_rng(43)
+    image += rng.integers(0, 18, size=image.shape, dtype=np.uint8)
+    if light:
+        image = 255 - image
+    image = cv2.imdecode(cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 72])[1], 1)
+    partial = truth.copy()
+    partial[:, 201:] = False
+    mask = segment._trace_outline(image, partial)
+    assert mask is not None
+    assert np.sum(mask & truth) / np.sum(mask | truth) > 0.96
+    assert segment._trace_outline(image, np.roll(partial, 330, axis=1)) is None
+
+
+def test_tinted_mobile_zone_ignores_bottom_controls_and_compression():
+    rgb = np.full((920, 440, 3), (50, 66, 68), np.uint8)
+    vertices = np.array([(22, 240), (140, 240), (140, 110), (320, 110),
+                         (320, 310), (414, 310), (414, 490), (22, 490)])
+    truth = cv2.fillPoly(np.zeros(rgb.shape[:2], np.uint8), [vertices], 1).astype(bool)
+    rgb[truth] = (34, 77, 70)
+    for y in range(70, 630, 21):
+        rgb[y:y + 2] += 25
+    rgb[650:] = 0
+    cv2.putText(rgb, "Book a ride", (28, 720), 0, 0.7, (61, 211, 143), 2)
+    rgb = cv2.imdecode(cv2.imencode(".jpg", rgb, [cv2.IMWRITE_JPEG_QUALITY, 68])[1], 1)
+    from map_boundary_builder.overlay import contrast_overlay
+
+    mask = contrast_overlay(rgb)
+    assert mask is not None
+    assert np.sum(mask & truth) / np.sum(mask | truth) > 0.92
+    assert not mask[650:].any()
+    assert contrast_overlay(rgb[:640]) is None

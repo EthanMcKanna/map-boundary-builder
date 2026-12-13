@@ -171,16 +171,27 @@ def _run(
         road_fit = None
         if prior is None:
             emit("extract", 20, "Extracting boundary and reading labels")
-            preview = _use_road_preview(rgb, opts)
+            window = _road_window(rgb, opts)
+            preview = window is not None or _use_road_preview(rgb, opts)
             extraction, labels, error = _extract(normalized, rgb, opts, timings, preview=preview)
             if preview and extraction is not None:
-                # A small image often retains a title but loses neighborhood
-                # labels. Only trust it with an independent road registration.
-                if extraction.style == "overlay":
-                    from .road_match import fit_roads
+                # Overview thumbnails that retain multiple labels are
+                # promising candidates for a full-resolution label fit.
+                overview = window is not None and window[2] < width
+                if extraction.style == "overlay" and not (overview and len(labels) >= 2):
+                    from .road_match import fit_roads, fit_window
 
                     start = time.monotonic()
-                    road_fit = fit_roads(rgb, labels, city)
+                    road_fit = fit_window(rgb, labels, city, window) if window else fit_roads(rgb, labels, city)
+                    if window and not overview and not window[1] and (
+                        road_fit is None or road_fit.transform.confidence < 0.74
+                    ):
+                        # A status bar or buttons may obscure the top of the map.
+                        top = round(0.12 * window[3])
+                        inner = (0, top, width, window[3] - top)
+                        retry = fit_window(rgb, labels, city, inner)
+                        if retry and (road_fit is None or retry.transform.confidence > road_fit.transform.confidence):
+                            road_fit = retry
                     timings["road_preview_s"] = round(time.monotonic() - start, 3)
                 if (
                     road_fit is None or road_fit.transform.confidence < 0.74
@@ -221,12 +232,58 @@ def _run(
         )
 
 
+def _can_preview(opts: PipelineOptions) -> bool:
+    return (
+        opts.min_control_points <= 3 and opts.min_confidence <= 0.80
+        and opts.seed_point is None and opts.target_rgb is None
+        and opts.model_path is None and opts.model_threshold is None
+    )
+
+
+def _road_window(rgb: np.ndarray, opts: PipelineOptions) -> tuple[int, int, int, int] | None:
+    """Choose a registration window without cropping segmentation or OCR."""
+    h, w = rgb.shape[:2]
+    if max(w, h) < 440 or min(w, h) < 0.35 * max(w, h) or not _can_preview(opts):
+        return None
+    sample = rgb[::max(1, h // 240), ::max(1, w // 180)]
+    if h > 1.4 * w:
+        # A tall screenshot can include a solid bottom sheet with a few
+        # rows of controls. Look for runs of nearly uniform, dark rows.
+        value = sample.max(axis=2)
+        background = min(52, int(np.median(value[-24:])) + 7)
+        dark = np.mean(value < background, axis=1) > 0.85
+        middle = len(dark) // 2
+        if dark[-30:].mean() > 0.60 and dark[middle // 2:middle].mean() < 0.10:
+            # Text and small rotations interrupt solid rows. Find the
+            # first dark row of a sustained run, allowing gaps.
+            runs = np.convolve(dark.astype(int), np.ones(16), "valid")
+            bars = dark[:len(runs)] & (runs >= 8)
+            start = np.flatnonzero(bars[middle:])
+            if start.size:
+                step = max(1, h // 240)
+                end = int(start[0] + middle) * step
+                # Exclude headers, including a white inset in a dark map.
+                header = np.mean(value[:middle // 2] > 235, axis=1) > 0.28
+                if header[:5].all():
+                    top = step * int(np.argmax(~header)) if not header.all() else 0
+                else:
+                    top = round(h * 0.09) if bars[0] else 0
+                if end < 0.9 * h:
+                    return 0, top, w, end - top
+    # Wide overview maps can extend beyond the road atlas. Use a centered
+    # sample to retain road detail and exclude legends around the edges.
+    if max(w, h) >= 720 and min(h, w) >= 400 and w >= 0.9 * h and np.mean(sample.min(axis=2) > 220) > 0.38:
+        if 0.12 < np.mean(np.ptp(sample, axis=2) > 115) < 0.45:
+            x, y = round(0.22 * w), round(0.22 * h)
+            return x, y, w - 2 * x, h - 2 * y
+    return None
+
+
 def _use_road_preview(rgb: np.ndarray, opts: PipelineOptions) -> bool:
     height, width = rgb.shape[:2]
     if (
         max(width, height) < 720 or min(height, width) < 0.65 * max(width, height)
-        or opts.min_control_points > 3 or opts.min_confidence > 0.80
-        or opts.seed_point or opts.target_rgb or opts.model_path or opts.model_threshold
+        or not _can_preview(opts)
     ):
         return False
     sample = rgb[::max(1, height // 96), ::max(1, width // 96)]
@@ -415,6 +472,21 @@ def _georeference_and_export(
         # per-request policy also reaches nested place and geocode workers.
         with local_lookups():
             georeference = road_fit or local_fit()
+            if (
+                georeference is not None and georeference.road_match is None
+                and options.min_control_points <= 3 and len(georeference.control_points) <= 4
+                and abs(georeference.transform.rotation_radians) > 0.07
+            ):
+                # A few displaced labels can imply a large artificial rotation.
+                # Only override it with a well distributed independent match.
+                from .road_match import fit_roads
+
+                check = fit_roads(rgb, labels, city or georeference.transform.city)
+                if (
+                    check is not None and check.road_match is not None
+                    and check.road_match.tie_points >= 10 and check.road_match.score >= 0.55
+                ):
+                    georeference = check
             if georeference is None and options.min_control_points <= 3:
                 from .road_match import fit_roads
 

@@ -195,6 +195,54 @@ def overlay_mask(rgb: np.ndarray) -> np.ndarray | None:
     return region.astype(bool)
 
 
+def _shaded_phone_zone(rgb, sample):
+    """Recover a faint tint when compression breaks a thin boundary.
+
+    Black controls below a dark map can dominate the palette. Estimate the
+    colorful end of the distribution on the visible basemap alone.
+    """
+    h, w = rgb.shape[:2]
+    if h < 1.5 * w:
+        return None
+    hue, sat, value = cv2.split(sample)
+    if np.mean(value[-len(value) // 6:] < 52) < 0.70:
+        return None
+    ground = (value >= 56) & (value <= 165)
+    if np.mean(ground) < 0.40:
+        return None
+    chroma = (sat.astype(np.uint16) * value) // 255
+    typical, rich = np.quantile(chroma[ground], [0.4, 0.87])
+    if not (8 <= typical <= 36 and typical + 12 < rich < 78):
+        return None
+    vivid = ground & (chroma >= rich)
+    center = _single_hue(hue[vivid])
+    if center is None:
+        return None
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    r, g, b = cv2.split(rgb)
+    spread = cv2.subtract(cv2.max(cv2.max(r, g), b), cv2.min(cv2.min(r, g), b))
+    evidence = _hue_band(hsv, center, 7, 36, 45)
+    evidence[spread < (rich + typical) / 2] = 0
+    opened = cv2.morphologyEx(evidence, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    radius = max(2, round(w / 110))
+    fill = cv2.morphologyEx(opened, cv2.MORPH_CLOSE, np.ones((2 * radius + 1,) * 2, np.uint8))
+    contours, _ = cv2.findContours(fill, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    zone = max(contours, key=cv2.contourArea)
+    x, y, width, height = cv2.boundingRect(zone)
+    area = cv2.contourArea(zone)
+    if not 0.07 < area / (w * h) < 0.43 or area > 0.93 * width * height:
+        return None
+    if y < h * 0.05 or y + height > h * 0.85 or width < 0.35 * w:
+        return None
+    region = cv2.drawContours(np.zeros_like(evidence), [zone], 0, 255, -1)
+    support = cv2.countNonZero(region & evidence)
+    if support < 0.80 * cv2.countNonZero(region) or support < 0.84 * cv2.countNonZero(evidence):
+        return None
+    return _textured_fill(rgb, region)
+
+
 def contrast_overlay(rgb: np.ndarray) -> np.ndarray | None:
     """Isolate a dominant fill on a white sheet or a tinted dark basemap.
 
@@ -203,12 +251,31 @@ def contrast_overlay(rgb: np.ndarray) -> np.ndarray | None:
     Estimate the ink from a thumbnail and verify its extent at full size.
     """
     h, w = rgb.shape[:2]
-    if min(h, w) < 192 or max(h, w) > 2.3 * min(h, w):
+    if min(h, w) < 192 or w > 2.3 * h or h > 2.85 * w:
         return None
     step = max(1, max(w, h) // 320)
     sample = cv2.cvtColor(rgb[::step, ::step], cv2.COLOR_RGB2HSV)
     hue, sat, value = cv2.split(sample)
+    if h > 1.5 * w and np.mean(value < 125) > 0.65:
+        phone = _shaded_phone_zone(rgb, sample)
+        if phone is not None:
+            return phone
+    if h > 2.3 * w:
+        return None
     paper = np.mean((value >= 248) & (sat < 12)) > 0.40
+    levels = None
+    if not paper and np.mean((value >= 180) & (sat < 12)) > 0.45:
+        # Scans and dimmed screenshots often have off-white paper and
+        # raised black levels. Require a broad, nearly constant page color.
+        neutral = np.bincount(value[sat < 12], minlength=256)
+        white = int(neutral.argmax())
+        if 180 <= white < 248 and neutral[white] > 0.40 * value.size:
+            black = int(np.percentile(rgb[::step, ::step].min(axis=2), 0.05))
+            if white - black >= 110 and np.mean(value > white + 8) < 0.02:
+                levels = np.clip((np.arange(256) - black) * 255 / (white - black), 0, 255).astype(np.uint8)
+                sample = cv2.cvtColor(cv2.LUT(rgb[::step, ::step], levels), cv2.COLOR_RGB2HSV)
+                hue, sat, value = cv2.split(sample)
+                paper = True
     if paper:
         vivid = (sat >= 63) & (value >= 183)
         minimum = 0.064
@@ -263,6 +330,8 @@ def contrast_overlay(rgb: np.ndarray) -> np.ndarray | None:
             return None
         min_sat, min_value = max(55, saturation - 48), max(90, brightness - 50)
 
+    if levels is not None:
+        rgb = cv2.LUT(rgb, levels)
     image = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
     evidence = _hue_band(image, peak, 9, min_sat, min_value)
     radius = max(2, round(min(h, w) / 220))
@@ -290,6 +359,10 @@ def contrast_overlay(rgb: np.ndarray) -> np.ndarray | None:
     support = cv2.countNonZero(region & evidence)
     if support < 0.79 * cv2.countNonZero(region) or support < 0.86 * cv2.countNonZero(evidence):
         return None
+    return _textured_fill(rgb, region)
+
+
+def _textured_fill(rgb, region):
     # A line, plot or solid-colored badge can also be contiguous.
     # Probe away from the outline for streets crossing the interior.
     interior = cv2.erode(region, np.ones((11, 11), np.uint8))
