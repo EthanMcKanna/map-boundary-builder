@@ -74,3 +74,18 @@ def test_single_city_title_finishes_before_tesseract_or_network(monkeypatch, tmp
     assert result.summary["georeference"]["road_tie_points"] >= 5
     assert result.summary["georeference"]["control_points"] == 0
     assert result.geojson["features"][0]["properties"]["georeference_source"] == "osm-road-correlation"
+
+
+def test_empty_atlas_windows_cannot_outrank_roads(monkeypatch):
+    # Simulate the spurious perfect peaks seen on x86, including a window
+    # touching only the faint outer edge of a blurred road.
+    atlas = np.zeros((12, 16), np.float32)
+    atlas[4:8, 6:10] = 12
+    atlas[11, 15] = 0.0001
+    monkeypatch.setattr(road_match, "_coarse", lambda _: atlas)
+    scores = np.zeros((9, 13), np.float32)
+    scores[0, 0] = scores[-1, -1] = 1.0
+    scores[4, 6] = 0.81
+    road_match._mask_empty_windows(scores, "test", 4, 4)
+    assert scores[0, 0] == scores[-1, -1] == -1
+    assert cv2.minMaxLoc(scores)[3] == (6, 4)

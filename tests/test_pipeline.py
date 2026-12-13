@@ -123,6 +123,8 @@ def test_needs_city_when_no_georeference(image_path, patched_stages):
 
 
 def test_failed_when_city_supplied_but_unfittable(image_path, patched_stages):
+    # A live lookup failure would make this a transient, uncacheable miss.
+    patched_stages.setattr(pipeline_module, "_road_search_fallback", lambda *args: None)
     patched_stages.setattr(
         pipeline_module,
         "georeference_from_labels",

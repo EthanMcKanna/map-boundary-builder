@@ -54,6 +54,21 @@ def _coarse(city: str) -> np.ndarray:
     return np.pad(_smooth(_tile(city), (GRID, GRID), 0.65), PAD)
 
 
+@lru_cache(maxsize=16)
+def _road_integral(city: str) -> np.ndarray:
+    return cv2.integral((_coarse(city) >= 1).astype(np.uint8))
+
+
+def _mask_empty_windows(scores, city, w, h):
+    # On x86, normalized correlation can round to 1 on nearly constant
+    # windows. Count actual road support before choosing either peak.
+    integral = _road_integral(city)
+    counts = integral[h:, w:] - integral[:-h, w:]
+    counts -= integral[h:, :-w]
+    counts += integral[:-h, :-w]
+    scores[counts < w * h * 0.01] = -1
+
+
 def _features(rgb: np.ndarray) -> np.ndarray:
     scale = min(1.0, 512 / max(rgb.shape[:2]))
     small = cv2.resize(rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
@@ -83,6 +98,9 @@ def _search(features, cities):
             continue
         for city in cities:
             scores = cv2.matchTemplate(_coarse(city), template, cv2.TM_CCOEFF_NORMED)
+            if scores.max() <= 0.38:
+                continue
+            _mask_empty_windows(scores, city, w, h)
             _, score, _, (x, y) = cv2.minMaxLoc(scores)
             if score > 0.38:
                 # Keep a competing location even at the very same zoom.
