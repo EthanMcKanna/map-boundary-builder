@@ -2,7 +2,7 @@
 
 `map-boundary-builder` turns a service-map screenshot into a georeferenced
 GeoJSON polygon. It ships as a CLI, a local browser workspace, and a hosted
-Vercel app.
+Cloudflare app.
 
 The CLI and both web servers share the same pipeline.
 
@@ -109,12 +109,15 @@ a map, and offers the GeoJSON for download. An optional **City** field
 overrides auto-detection; when a run ends in *city needed*, the app shows
 what it extracted and asks inline.
 
-The hosted app at `https://map-boundary-builder.vercel.app` runs the same
-pipeline as a serverless function. Results are cached by image content (raw
-bytes and decoded pixels): re-uploads and format re-encodes of the same
-screenshot return instantly. Transient failures (geocoder timeouts) are
-never cached; a `needs_city` retry with a city is a fresh, separately cached
-run.
+The production app at [mapboundary.app](https://mapboundary.app) serves
+static assets from a Cloudflare Worker. It forwards API requests to a
+Cloudflare Container running the Python web server. The Worker configuration
+in `wrangler.jsonc` covers both the apex and www domains. The container is
+configured to sleep after two idle minutes and keeps generated artifacts on
+ephemeral storage. Download the GeoJSON before leaving the session.
+
+The repository also includes the Vercel serverless entry point in
+`api/index.py`, which caches successful results by image content.
 
 When a web generation fails or looks wrong, the UI can create a GitHub debug
 report (`GITHUB_REPORT_TOKEN` in the deployment environment; the reported
