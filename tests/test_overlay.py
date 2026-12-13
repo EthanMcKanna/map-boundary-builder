@@ -66,3 +66,30 @@ def test_no_angle_retry_without_detected_boxes(monkeypatch):
     monkeypatch.setattr(ocr, "rapidocr_engine", lambda *args: NoBoxes())
     monkeypatch.setattr(ocr, "rapidocr_classifier_engine", lambda *args: pytest.fail("no crops"))
     assert ocr.run_rapidocr_words("unused.png", prepared_bgr=np.zeros((64, 64, 3), np.uint8)) == []
+
+
+def test_gray_outline_enclosing_an_unfilled_lobe_defers_to_model():
+    vertices, truth = _region()
+    rgb = np.full((*truth.shape, 3), 17, np.uint8)
+    rgb[truth] = 70
+    cv2.polylines(rgb, [vertices], True, (155, 155, 155), 2)
+    cv2.rectangle(rgb, (56, 110), (110, 270), (155, 155, 155), 2)
+    assert overlay_mask(rgb) is None
+
+
+def test_solid_fill_with_distinct_thick_rim_follows_stroke_center():
+    vertices, truth = _region()
+    rgb = np.full((*truth.shape, 3), 235, np.uint8)
+    rgb[truth] = (40, 110, 250)
+    cv2.polylines(rgb, [vertices], True, (16, 61, 185), 6)
+    recovered = overlay_mask(rgb)
+    assert recovered is not None
+    assert np.sum(recovered & truth) / np.sum(recovered | truth) > 0.985
+
+
+def test_large_clear_interior_is_not_automatically_filled():
+    _, truth = _region()
+    rgb = np.full((*truth.shape, 3), 240, np.uint8)
+    rgb[truth] = (36, 95, 240)
+    rgb[120:210, 170:270] = 240
+    assert overlay_mask(rgb) is None
