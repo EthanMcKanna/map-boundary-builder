@@ -366,3 +366,18 @@ def test_isolated_outline_rejects_non_zones(shape):
         if shape == "branches":
             cv2.line(rgb, (36, 230), (249, 230), ink, 2)
     assert segment_module._isolated_outline(rgb) is None
+
+
+def test_low_contrast_outline_on_small_map_card():
+    import cv2
+
+    image = np.full((158, 250, 3), 210, np.uint8)
+    image[:, ::19] = 189
+    image[::17] = 235
+    ring = np.array([(10, 21), (152, 22), (159, 42), (232, 20), (220, 111),
+                     (176, 80), (152, 137), (19, 135)])
+    cv2.polylines(image, [ring], True, (155, 155, 155), 2, cv2.LINE_AA)
+    mask = segment_module._isolated_outline(image)
+    assert mask is not None
+    truth = cv2.fillPoly(np.zeros(image.shape[:2], np.uint8), [ring], 1).astype(bool)
+    assert np.count_nonzero(mask & truth) / np.count_nonzero(mask | truth) > 0.96

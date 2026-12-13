@@ -279,3 +279,48 @@ def test_unlabeled_ink_boundary_registers_only_the_visible_streets(city, tmp_pat
     np.testing.assert_allclose(
         np.subtract(lonlat_to_mercator(*lonlat), center), np.array([-120.5, -39.5]) * resolution, atol=95,
     )
+
+
+@pytest.mark.parametrize("city", ["Miami", "Nashville"])
+def test_small_card_with_light_and_dark_roads_preserves_native_coordinates(city):
+    from map_boundary_builder.georef_transform import pixel_to_lonlat
+
+    # A landscape card inside a much taller support screen. Simulate
+    # white local streets and dark highways beneath the map text.
+    tile = road_match._tile(city)
+    x, y = len(tile) // 2 - 260, len(tile) // 2 + 44
+    part = tile[y - 480:y + 480, x - 600:x + 600]
+    roads = cv2.dilate(part, np.ones((6, 6), np.uint8))
+    gray = np.full(roads.shape, 224, np.uint8)
+    gray[roads > 0] = 250
+    gray[roads > 205] = 186
+    screen = np.full((920, 536, 3), 218, np.uint8)
+    screen[250:634, 28:508] = cv2.resize(gray, (480, 384), interpolation=cv2.INTER_AREA)[:, :, None]
+    cv2.putText(screen, "Downtown", (249, 467), 0, 0.65, (133, 133, 133), 2)
+    ring = np.array([(67, 368), (236, 331), (292, 367), (334, 349), (412, 357), (471, 438),
+                     (363, 475), (405, 528), (324, 548), (128, 540), (109, 483), (77, 473)])
+    cv2.polylines(screen, [ring], True, (90, 90, 90), 2, cv2.LINE_AA)
+    encoded = cv2.imencode(".jpg", screen, [cv2.IMWRITE_JPEG_QUALITY, 76])[1]
+    image = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+    window = (134, 367, 270, 146)
+    fit = road_match.fit_window(image, (), None, window, outline=True)
+    assert fit is not None and fit.transform.city == city
+    assert fit.road_match.tie_points >= 9
+    resolution, entries = road_match._metadata()
+    assert fit.transform.meters_per_pixel == pytest.approx(2.5 * resolution, rel=0.01)
+    center = lonlat_to_mercator(*entries[city]["center"])
+    actual = pixel_to_lonlat(267.5, 441.5, 536, 920, fit.transform)
+    np.testing.assert_allclose(
+        np.subtract(lonlat_to_mercator(*actual), center), np.array([-260.5, -43.5]) * resolution, atol=95,
+    )
+    assert road_match.fit_window(image, (), "Denver", window, outline=True) is None
+    assert road_match.fit_window(cv2.flip(image, 1), (), None, window, outline=True) is None
+
+
+def test_miami_atlas_includes_streets_west_of_the_city_center():
+    # Check continuity of the road data beyond the central city. A crop
+    # resampled from the atlas alone cannot reveal missing coverage.
+    streets = road_match._tile("Miami")
+    side = len(streets)
+    western = streets[side // 3:2 * side // 3, side // 6:side // 4]
+    assert np.count_nonzero(western) > 0.01 * western.size
