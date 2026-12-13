@@ -10,12 +10,23 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+import platform
+from threading import Lock
 from typing import Any, Literal, Protocol
 
 import cv2
 import numpy as np
 
+from .runtime_config import MODEL_THREADS, env_choice
 from .extract import DEFAULT_SIMPLIFY_PX, ExtractionResult, extraction_confidence, load_rgb, mask_to_geometry
+
+
+_BACKEND = env_choice("MAP_BOUNDARY_MODEL_BACKEND", "auto", {"auto", "opencv", "ort"})
+if _BACKEND == "auto":
+    _BACKEND = "opencv" if platform.system() == "Darwin" and platform.machine() == "arm64" else "ort"
+if _BACKEND == "opencv":
+    # OpenCV has one process-wide thread pool. Bound it before workers start.
+    cv2.setNumThreads(min(MODEL_THREADS, cv2.getNumThreads()))
 
 
 class InferenceSessionLike(Protocol):
@@ -56,18 +67,50 @@ def extract_service_area_with_model(
     return extract_service_area_from_rgb_with_session(rgb, session, config=config)
 
 
+class _OpenCVSession:
+    """The packaged graph has one input. OpenCV mutates its net on each run."""
+
+    name = "image"
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.net = cv2.dnn.readNetFromONNX(str(path))
+        self.lock = Lock()
+
+    def get_inputs(self):
+        return [self]
+
+    def run(self, output_names, input_feed):
+        with self.lock:
+            if self.net is not None:
+                try:
+                    self.net.setInput(input_feed[self.name])
+                    return [self.net.forward()]
+                except cv2.error:
+                    # Some builds import the graph but lack a required kernel.
+                    self.net = None
+        return _ort_session(self.path).run(output_names, input_feed)
+
+
 @lru_cache(maxsize=4)
 def load_onnx_session(model_path: str | Path) -> InferenceSessionLike:
+    path = Path(model_path)
+    if _BACKEND == "opencv" and path.resolve() == Path(__file__).with_name("models") / "boundary_v1.onnx":
+        try:
+            return _OpenCVSession(path)
+        except cv2.error:
+            pass
+    return _ort_session(path)
+
+
+@lru_cache(maxsize=4)
+def _ort_session(model_path: Path) -> InferenceSessionLike:
     try:
         import onnxruntime as ort
     except ImportError as exc:
         raise RuntimeError("onnxruntime is required for model-backed extraction") from exc
-    # Serverless workers may execute multiple requests in the same process.
-    # ORT's default per-session thread pools oversubscribe a one-vCPU runtime
-    # and make contour-local inference slower than the work itself. Keep every
-    # cached model session sequential and let the process own concurrency.
     options = ort.SessionOptions()
-    options.intra_op_num_threads = 1
+    options.intra_op_num_threads = MODEL_THREADS
     options.inter_op_num_threads = 1
     options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL

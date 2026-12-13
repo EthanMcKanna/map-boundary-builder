@@ -39,7 +39,8 @@ from map_boundary_builder.request_options import (
     float_field,
     int_field,
 )
-from map_boundary_builder.runtime_config import ocr_runtime_config
+from map_boundary_builder.network_policy import network_blocked
+from map_boundary_builder.runtime_config import LOOKUP_SECONDS, SVG_RASTER_MAX_DIMENSION, ocr_runtime_config
 from map_boundary_builder.runtime_warmup import (
     prewarm_generation_runtime,
     should_prewarm_generation_runtime,
@@ -483,6 +484,8 @@ def cache_identity(city: str | None, options: Any) -> dict[str, Any]:
         "version": RUN_RESULT_CACHE_VERSION,
         "pipeline_version": get_pipeline_version(),
         "city": (city or "").strip().lower(),
+        "lookup_seconds": 0 if network_blocked() else LOOKUP_SECONDS,
+        "svg_max_dimension": SVG_RASTER_MAX_DIMENSION,
         "simplify_px": options.simplify_px,
         "min_confidence": options.min_confidence,
         "min_control_points": options.min_control_points,

@@ -58,6 +58,7 @@ def load_model_config(
     threshold: float | None = None,
 ) -> ModelExtractionConfig:
     """Build the inference config from the model's JSON sidecar, if present."""
+    production = {}
     input_size = DEFAULT_MODEL_INPUT_SIZE
     sidecar_threshold = DEFAULT_MODEL_THRESHOLD
     activation = "logits"
@@ -72,7 +73,7 @@ def load_model_config(
         activation = str(production.get("output_activation", activation))
     return ModelExtractionConfig(
         input_width=input_size,
-        input_height=input_size,
+        input_height=int(production.get("input_height", input_size)),
         threshold=float(threshold) if threshold is not None else sidecar_threshold,
         simplify_px=simplify_px,
         style=MODEL_STYLE,
@@ -154,13 +155,20 @@ def _model_segmentation(
     if degenerate is not None:
         diagnostics["degenerate_reason"] = degenerate
         return None
+    diagnostics["high_probability_fraction"] = float(
+        np.count_nonzero(probabilities >= 0.95) / np.count_nonzero(raw_mask)
+    )
     mask = select_primary_zone(raw_mask, rgb, probabilities, hints)
     mask = select_hinted_components(mask, rgb, hints)
     # Zone selection already enforces color consistency, so allow more
     # disconnected same-color islands than the legacy cap of three — real
     # service areas (Tesla Orlando, Miami) ship with four or more.
+    if hints.seed_point is None and hints.target_rgb is None:
+        mask = _trim_background(mask, rgb)
     mask = keep_main_components(mask, max_components=6)
     mask = fill_binary_holes(mask)
+    if hints.seed_point is None and hints.target_rgb is None and diagnostics["high_probability_fraction"] < 0.5:
+        mask = _recover_outline(mask, rgb)
     mask = refine_fill_components(mask, rgb)
     try:
         pixel_geometry, contour_count = mask_to_geometry(mask, simplify_px)
@@ -179,6 +187,72 @@ def _model_segmentation(
         confidence=round(confidence, 3),
         diagnostics=diagnostics,
     )
+
+
+def _recover_outline(mask: np.ndarray, rgb: np.ndarray) -> np.ndarray:
+    """On diffuse predictions, look for a continuous stroke along the edge."""
+    contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if len(contours) != 1 or len(contours[0]) < 100:
+        return mask
+    points = contours[0][:, 0]
+    colors = rgb[points[:, 1], points[:, 0]]
+    values, counts = np.unique(colors, axis=0, return_counts=True)
+    area = np.count_nonzero(mask)
+    for i in np.argsort(counts)[::-1][:4]:
+        if counts[i] < len(points) * 0.1:
+            break
+        color = values[i].astype(float)
+        strokes = cv2.inRange(rgb, color, color)
+        if cv2.countNonZero(strokes) > mask.size * 0.05:
+            continue
+        closed = cv2.morphologyEx(strokes, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        loops, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for loop in loops:
+            if not 0.65 * area < cv2.contourArea(loop) < 1.5 * area:
+                continue
+            proposal = cv2.drawContours(np.zeros_like(strokes), [loop], 0, 1, -1).astype(bool)
+            if np.count_nonzero(proposal & mask) > 0.65 * np.count_nonzero(proposal | mask):
+                return proposal
+    return mask
+
+
+def _trim_background(mask: np.ndarray, rgb: np.ndarray) -> np.ndarray:
+    """Discard distant predictions unsupported by a consistent overlay.
+
+    A monochrome overlay and the underlying map can have identical chroma.
+    Only trim when the interior is uniform and clearly separated from the
+    background. Keep a margin around the fill for labels, strokes and roads.
+    """
+    h, w = mask.shape
+    scale = min(1.0, 384 / max(w, h))
+    size = max(1, round(w * scale)), max(1, round(h * scale))
+    region = cv2.resize(mask.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST)
+    image = cv2.resize(rgb, size, interpolation=cv2.INTER_AREA)
+    sampled = region[::3, ::3].astype(bool)
+    if sampled.all() or not sampled.any():
+        return mask
+    pixels = image[::3, ::3]
+    inside = np.median(pixels[sampled], axis=0)
+    outside = np.median(pixels[~sampled], axis=0)
+    contrast = np.max(np.abs(inside - outside))
+    if contrast < 16:
+        return mask
+    # Use the direction of the color change. Perpendicular variation
+    # (e.g. light streets under a colored overlay) carries little evidence.
+    direction = inside - outside
+    axis = direction / (direction @ direction)
+    projection = cv2.transform(image.astype(np.float32), axis.reshape(1, 3))
+    support = (projection > outside @ axis + 0.5).astype(np.uint8) & region
+    area = cv2.countNonZero(region)
+    if cv2.countNonZero(support) < 0.72 * area:
+        return mask
+    # Isolated matching pixels (e.g. road shields) are weak evidence.
+    support = cv2.morphologyEx(support, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    support = cv2.dilate(support, np.ones((23, 23), np.uint8))
+    retained = cv2.countNonZero(support & region)
+    if retained == area or retained < 0.80 * area:
+        return mask
+    return mask & cv2.resize(support, (w, h), interpolation=cv2.INTER_NEAREST).astype(bool)
 
 
 def _degenerate_reason(mask: np.ndarray, uncertainty_fraction: float) -> str | None:
@@ -221,21 +295,17 @@ def select_hinted_components(
         y = int(np.clip(round(hints.seed_point[1]), 0, mask.shape[0] - 1))
         label = int(labels[y, x])
         if label == 0:
-            label = _nearest_component_label(labels, count, x, y)
+            label = _nearest_component_label(labels, x, y)
         return labels == label
     target = np.asarray(hints.target_rgb, dtype=np.float64)
-    best_label = 0
-    best_distance = np.inf
-    for label in range(1, count):
-        component = labels == label
-        mean_color = rgb[component].reshape(-1, 3).mean(axis=0)
-        distance = float(np.linalg.norm(mean_color - target))
-        if distance < best_distance:
-            best_distance = distance
-            best_label = label
-    if best_label == 0:
-        return mask
-    return labels == best_label
+    # One pass per channel, independent of the number of islands.
+    ids = labels.ravel()
+    areas = np.bincount(ids, minlength=count)[1:]
+    means = np.column_stack([
+        np.bincount(ids, weights=channel.ravel(), minlength=count)[1:] / areas
+        for channel in np.moveaxis(rgb, 2, 0)
+    ])
+    return labels == 1 + np.argmin(np.sum((means - target) ** 2, axis=1))
 
 
 # Fill-contrast refinement. A component whose interior is clearly a fill
@@ -254,7 +324,7 @@ def refine_fill_components(mask: np.ndarray, rgb: np.ndarray) -> np.ndarray:
         return mask
     mask_u8 = mask.astype(np.uint8)
     count, labels = cv2.connectedComponents(mask_u8)
-    if count <= 1:
+    if count <= 2:
         return mask
     lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
     radius = max(3, int(FILL_RING_FRACTION * max(mask.shape)))
@@ -328,7 +398,19 @@ def select_primary_zone(
         winner = max(zones, key=lambda zone: _zone_salience(zone, probabilities))
     if winner is None:
         return mask
-    return _components_for_zone(mask, winner)
+    selected = _components_for_zone(mask, winner)
+    if hints.seed_point is None and hints.target_rgb is None:
+        # A cluster centered on a few saturated roads can absorb pale fill
+        # over water. Check the actual excluded pixels before cutting it out.
+        removed = mask & ~selected
+        if removed.any():
+            def median_color(region):
+                indices = np.flatnonzero(region)[::max(1, np.count_nonzero(region) // 2048)]
+                return np.median(rgb.reshape(-1, 3)[indices], axis=0)
+
+            if np.max(np.abs(median_color(removed) - median_color(selected))) < 12:
+                return mask
+    return selected
 
 
 def _components_for_zone(mask: np.ndarray, winner: np.ndarray) -> np.ndarray:
@@ -341,18 +423,15 @@ def _components_for_zone(mask: np.ndarray, winner: np.ndarray) -> np.ndarray:
     color zones — touching zones merged into one component — keep only
     their winner-colored pixels.
     """
-    count, labels = cv2.connectedComponents(mask.astype(np.uint8))
-    keep = np.zeros_like(mask)
-    for label in range(1, count):
-        component = labels == label
-        component_area = float(component.sum())
-        if component_area == 0:
-            continue
-        overlap = float((component & winner).sum()) / component_area
-        if overlap >= 0.8:
-            keep |= component
-        elif overlap >= 0.2:
-            keep |= component & winner
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
+    overlap = np.bincount(labels[winner], minlength=count)
+    area = stats[:, cv2.CC_STAT_AREA]
+    # Classification by integer counts avoids one full-frame scan per
+    # component. Zero is always the background, including after closing.
+    whole = 5 * overlap >= 4 * area
+    partial = 5 * overlap >= area
+    whole[0] = partial[0] = False
+    keep = whole[labels] | (partial[labels] & winner)
     if not keep.any():
         return mask
     return keep
@@ -369,20 +448,37 @@ def _color_zones(mask: np.ndarray, rgb: np.ndarray) -> list[np.ndarray]:
     translucent fill interleaves and dissolves under morphological opening,
     whereas real zones survive it.
     """
-    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-    ab = lab[:, :, 1:] - 128.0
-    ys, xs = np.nonzero(mask)
-    samples = ab[ys, xs]
-    if len(samples) > ZONE_KMEANS_MAX_SAMPLES:
-        step = len(samples) // ZONE_KMEANS_MAX_SAMPLES + 1
-        fit_samples = np.ascontiguousarray(samples[::step])
-    else:
-        fit_samples = samples
-    if len(fit_samples) < 8:
+    # Fit only the sampled mask pixels. Most images have one overlay and
+    # never need a full-frame LAB conversion or assignment.
+    pixels = np.flatnonzero(mask)
+    step = pixels.size // ZONE_KMEANS_MAX_SAMPLES + 1 if pixels.size > ZONE_KMEANS_MAX_SAMPLES else 1
+    sampled_rgb = rgb.reshape(-1, 3)[pixels[::step]]
+    if len(sampled_rgb) < 8:
+        return [mask]
+    fit_samples = cv2.cvtColor(sampled_rgb[:, None, :], cv2.COLOR_RGB2LAB)[:, 0, 1:].astype(np.float32)
+    fit_samples -= 128.0
+    # Near-neutral regions do not have a stable hue. Leave faint overlays
+    # intact when the only saturated pixels are a few labels or roads.
+    if np.count_nonzero(np.sum(fit_samples ** 2, axis=1) > ZONE_MERGE_MAX_GRAY_CHROMA ** 2) < (
+        ZONE_MIN_COVERAGE_OF_MASK * len(fit_samples)
+    ):
         return [mask]
     criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 0.5)
+    # Seed the largest color group near its mean, then add the farthest
+    # uncovered colors. Random k-means++ can split the same island differently
+    # depending on which other maps a worker has already processed.
+    center = fit_samples.mean(axis=0)
+    distance = np.sum((fit_samples - center) ** 2, axis=1)
+    assignment = np.zeros(len(fit_samples), np.int32)
+    for index in (1, 2):
+        farthest = fit_samples[distance.argmax()]
+        candidate = np.sum((fit_samples - farthest) ** 2, axis=1)
+        assignment[candidate < distance] = index
+        np.minimum(distance, candidate, out=distance)
+    if not assignment.any():
+        return [mask]
     _compactness, _labels, centers = cv2.kmeans(
-        fit_samples, min(3, len(fit_samples)), None, criteria, 3, cv2.KMEANS_PP_CENTERS
+        fit_samples, 3, assignment, criteria, 1, cv2.KMEANS_USE_INITIAL_LABELS
     )
 
     # Merge centers that read as the same overlay color. A fill drawn over
@@ -413,28 +509,29 @@ def _color_zones(mask: np.ndarray, rgb: np.ndarray) -> list[np.ndarray]:
     if len(merged) <= 1:
         return [mask]
 
-    centers_array = np.stack(merged)
-    assignments = np.argmin(
-        np.linalg.norm(samples[:, None, :].astype(np.float64) - centers_array[None, :, :], axis=2),
-        axis=1,
-    )
+    # OpenCV LAB chroma has only 256² possible pairs. Classify that
+    # fixed grid once instead of building a pixels × centers × 2 tensor.
+    a, b = np.ogrid[-128:128, -128:128]
+    distances = [(a - ca) ** 2 + (b - cb) ** 2 for ca, cb in merged]
+    lookup = np.argmin(distances, axis=0).astype(np.uint8)
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+    assignments = lookup[lab[:, :, 1], lab[:, :, 2]]
     zones = []
-    minimum = max(64, int(ZONE_MIN_COVERAGE_OF_MASK * len(samples)))
+    minimum = max(64, int(ZONE_MIN_COVERAGE_OF_MASK * pixels.size))
     kernel = np.ones((5, 5), np.uint8)
     for index in range(len(merged)):
-        selected = assignments == index
-        if int(selected.sum()) < minimum:
+        zone = ((assignments == index) & mask).astype(np.uint8)
+        area = cv2.countNonZero(zone)
+        if area < minimum:
             continue
-        zone = np.zeros_like(mask)
-        zone[ys[selected], xs[selected]] = True
-        opened = cv2.morphologyEx(zone.astype(np.uint8), cv2.MORPH_OPEN, kernel).astype(bool)
-        retention = float(opened.sum()) / max(1.0, float(zone.sum()))
+        opened = cv2.morphologyEx(zone, cv2.MORPH_OPEN, kernel)
+        retention = cv2.countNonZero(opened) / area
         if retention < ZONE_MIN_OPENING_RETENTION:
             # Interleaved speckle (roads, labels, texture inside another
             # zone's fill) is not a zone candidate; its pixels stay with
             # whatever component they sit in via the majority mapping.
             continue
-        zone = cv2.morphologyEx(zone.astype(np.uint8), cv2.MORPH_CLOSE, kernel).astype(bool)
+        zone = cv2.morphologyEx(zone, cv2.MORPH_CLOSE, kernel).astype(bool)
         zones.append(zone & mask)
     if len(zones) <= 1:
         return [mask]
@@ -462,15 +559,8 @@ def _zone_salience(zone: np.ndarray, probabilities: np.ndarray) -> float:
     )
 
 
-def _nearest_component_label(labels: np.ndarray, count: int, x: int, y: int) -> int:
-    best_label = 1
-    best_distance = np.inf
-    for label in range(1, count):
-        ys, xs = np.nonzero(labels == label)
-        if ys.size == 0:
-            continue
-        distance = float(np.min((xs - x) ** 2 + (ys - y) ** 2))
-        if distance < best_distance:
-            best_distance = distance
-            best_label = label
-    return best_label
+def _nearest_component_label(labels: np.ndarray, x: int, y: int) -> int:
+    ys, xs = np.nonzero(labels)
+    squared = (xs - x) ** 2 + (ys - y) ** 2
+    nearest = squared == squared.min()
+    return int(labels[ys[nearest], xs[nearest]].min())

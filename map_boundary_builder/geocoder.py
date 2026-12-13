@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
 import hashlib
 import json
 import os
@@ -11,7 +10,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from .georef_transform import lonlat_to_mercator
-from .network_policy import network_blocked
+from .network_policy import lookup_cache, lookup_timeout, network_blocked, record_lookup_failure
 
 _CACHE_ROOT = Path(os.environ.get("MAP_BOUNDARY_CACHE_DIR", ".cache/map-boundary-builder"))
 CACHE_DIR = _CACHE_ROOT / "geocoder"
@@ -61,7 +60,7 @@ def geocode_with_network(
     return list(_geocode_cached(query, cache_limit, country_codes, allow_network))[:requested_limit]
 
 
-@lru_cache(maxsize=4096)
+@lookup_cache(maxsize=4096)
 def _geocode_cached(query: str, limit: int, country_codes: str, allow_network: bool = True) -> tuple[GeocodeResult, ...]:
     cache_path = cache_file(query, limit, country_codes)
     if cache_path.exists():
@@ -88,9 +87,10 @@ def _geocode_cached(query: str, limit: int, country_codes: str, allow_network: b
                 },
             )
             try:
-                with urlopen(request, timeout=NOMINATIM_TIMEOUT_SECONDS) as response:
+                with urlopen(request, timeout=lookup_timeout(NOMINATIM_TIMEOUT_SECONDS)) as response:
                     payload = json.loads(response.read().decode("utf-8"))
             except Exception:
+                record_lookup_failure()
                 payload = []
             else:
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -153,9 +153,10 @@ def geocode_photon(query: str, *, limit: int, country_codes: str, allow_network:
                 },
             )
             try:
-                with urlopen(request, timeout=5) as response:
+                with urlopen(request, timeout=lookup_timeout(5)) as response:
                     payload = json.loads(response.read().decode("utf-8"))
             except Exception:
+                record_lookup_failure()
                 return []
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             cache_path.write_text(json.dumps(payload, indent=2) + "\n")

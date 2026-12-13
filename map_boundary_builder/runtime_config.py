@@ -11,6 +11,8 @@ from .pipeline_version import PIPELINE_VERSION_ENV
 
 GENERATION_ENV_DEFAULTS = {
     "MAP_BOUNDARY_BLOCK_NETWORK": "",
+    "MAP_BOUNDARY_MODEL_BACKEND": "auto",
+    "MAP_BOUNDARY_LOOKUP_SECONDS": "12.0",
     "MAP_BOUNDARY_CACHE_DIR": ".cache/map-boundary-builder",
     "MAP_BOUNDARY_CATALOG_EXTRACT_MAX_DIMENSION": "240",
     "MAP_BOUNDARY_CATALOG_MISS_REFINE_MAX_DIMENSION": "",
@@ -96,6 +98,31 @@ def env_choice(name: str, default: str, choices: set[str]) -> str:
     return default
 
 
+def inference_cpu_count() -> int:
+    """Respect CPU affinity and Linux container quotas, including fractional CPUs."""
+    count = os.cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            count = min(count, len(os.sched_getaffinity(0)))
+        except OSError:
+            pass
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        if quota != "max":
+            count = min(count, int(quota) // int(period))
+    except (OSError, ValueError, ZeroDivisionError):
+        pass
+    return max(1, count)
+
+
+# Both inference graphs run at once. Keep parallelism inside each graph
+# bounded even on hosts with large thread pools.
+_CPU_COUNT = inference_cpu_count()
+MODEL_THREADS = env_int("MAP_BOUNDARY_MODEL_THREADS", min(4, max(1, _CPU_COUNT * 2 // 3)), minimum=1)
+OCR_THREADS = env_int("MAP_BOUNDARY_OCR_THREADS", min(6, max(1, _CPU_COUNT - MODEL_THREADS)), minimum=1)
+
+
+LOOKUP_SECONDS = env_float("MAP_BOUNDARY_LOOKUP_SECONDS", 12.0)
 RAPIDOCR_MAX_DIMENSION = env_int("MAP_BOUNDARY_RAPIDOCR_MAX_DIMENSION", 1600)
 RAPIDOCR_PURPLE_FILL_MAX_DIMENSION = env_int("MAP_BOUNDARY_RAPIDOCR_PURPLE_FILL_MAX_DIMENSION", 800)
 RAPIDOCR_GRAY_FILL_MAX_DIMENSION = env_int("MAP_BOUNDARY_RAPIDOCR_GRAY_FILL_MAX_DIMENSION", 800)

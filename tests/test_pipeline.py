@@ -274,6 +274,102 @@ def test_progress_callback_stages(image_path, patched_stages):
     assert stages == ["load", "extract", "georeference", "export", "complete"]
 
 
+def test_svg_private_raster_and_native_seed_coordinates(tmp_path, monkeypatch):
+    path = tmp_path / "wide.png"
+    path.write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 240"><rect width="100%" height="100%"/></svg>')
+    sentinel = tmp_path / "wide.raster.png"
+    sentinel.write_bytes(b"unrelated")
+    monkeypatch.setattr(pipeline_module, "SVG_RASTER_MAX_DIMENSION", 160)
+    monkeypatch.setattr(pipeline_module, "georeference_from_labels", lambda *a, **k: fake_georeference())
+    monkeypatch.setattr(pipeline_module, "extract_ocr_labels_from_rgb", lambda *a, **k: [])
+    shapes = []
+
+    def segment(rgb, **kwargs):
+        shapes.append(rgb.shape[:2])
+        return fake_extraction()
+
+    monkeypatch.setattr(pipeline_module, "segment_image", segment)
+    assert run_pipeline(path).status == "complete"
+    assert run_pipeline(path, options=PipelineOptions(seed_point=(300, 200))).status == "complete"
+    assert shapes == [(120, 160), (240, 320)]
+    assert sentinel.read_bytes() == b"unrelated"
+
+
+def test_local_success_does_not_enter_live_lookup_mode(image_path, patched_stages):
+    patched_stages.delenv("MAP_BOUNDARY_BLOCK_NETWORK", raising=False)
+    calls = []
+
+    def fit(*args, **kwargs):
+        calls.append(pipeline_module.network_blocked())
+        return fake_georeference()
+
+    patched_stages.setattr(pipeline_module, "georeference_from_labels", fit)
+    result = run_pipeline(image_path)
+    assert result.status == "complete"
+    assert calls == [True]
+    assert {"load_s", "segment_s", "ocr_s", "extract_s", "georeference_s", "export_s"} <= result.summary["timings"].keys()
+
+
+def test_failed_live_lookup_does_not_cache_result(image_path, patched_stages):
+    from map_boundary_builder.network_policy import record_lookup_failure
+
+    patched_stages.delenv("MAP_BOUNDARY_BLOCK_NETWORK", raising=False)
+    patched_stages.setattr(pipeline_module, "LOOKUP_SECONDS", 1)
+    patched_stages.setattr(pipeline_module, "_road_search_fallback", lambda *args: None)
+    modes = []
+
+    def fit(*args, **kwargs):
+        modes.append(pipeline_module.network_blocked())
+        if not modes[-1]:
+            record_lookup_failure()
+        return None
+
+    patched_stages.setattr(pipeline_module, "georeference_from_labels", fit)
+    result = run_pipeline(image_path, city="Nowhere")
+    assert modes == [True, False]
+    assert result.status == "failed"
+    assert not result.cacheable
+
+
+def test_itinerary_rejection_requires_weak_mask_and_trip_context(image_path, patched_stages):
+    extraction = fake_extraction()
+    extraction.diagnostics["high_probability_fraction"] = 0.3
+    patched_stages.setattr(pipeline_module, "segment_image", lambda *a, **kw: extraction)
+    patched_stages.setattr(pipeline_module, "georeference_from_labels", lambda *a, **kw: fake_georeference())
+    labels = [OcrLabel("Pick-up", 80, 50, 25, 10, 99)]
+    patched_stages.setattr(pipeline_module, "extract_ocr_labels_from_rgb", lambda *a, **kw: labels)
+    assert run_pipeline(image_path).status == "complete"
+    labels.append(OcrLabel("Cancel ride", 80, 100, 30, 10, 99))
+    assert run_pipeline(image_path).reason == "no_boundary_found"
+    assert run_pipeline(image_path, options=PipelineOptions(seed_point=(60, 55))).status == "complete"
+    extraction.diagnostics["high_probability_fraction"] = 0.9
+    assert run_pipeline(image_path).status == "complete"
+
+
+def test_deferred_ocr_retries_local_fit_before_using_network(image_path, patched_stages):
+    extra = OcrLabel("Broadway", 70, 50, 45, 10, 97)
+    patched_stages.setattr(pipeline_module, "supplement_sparse_labels", lambda path, labels, shape: labels + (extra,))
+    patched_stages.setattr(
+        pipeline_module, "georeference_from_labels",
+        lambda labels, *args, **kwargs: fake_georeference() if extra in labels else None,
+    )
+    patched_stages.setattr(pipeline_module, "live_lookups", lambda *args: pytest.fail("unexpected live request"))
+    result = run_pipeline(image_path)
+    assert result.status == "complete"
+    assert result.labels[-1] == extra
+    assert not result.summary["live_lookups_enabled"]
+    assert result.summary["ocr_label_count"] == 3
+
+
+def test_disabled_tesseract_skips_deferred_ocr(image_path, patched_stages):
+    patched_stages.setattr(pipeline_module, "georeference_from_labels", lambda *a, **k: None)
+    patched_stages.setattr(pipeline_module, "_road_search_fallback", lambda *args: None)
+    patched_stages.setattr(pipeline_module, "resolve_city_contexts", lambda *args: [])
+    patched_stages.setattr(pipeline_module, "supplement_sparse_labels", lambda *args: pytest.fail("OCR disabled"))
+    result = run_pipeline(image_path, options=PipelineOptions(allow_tesseract_fallback=False))
+    assert result.status == "needs_city"
+
+
 @pytest.fixture
 def large_image_path(tmp_path):
     rgb = np.full((900, 1600, 3), 245, dtype=np.uint8)

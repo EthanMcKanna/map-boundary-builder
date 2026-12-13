@@ -2,26 +2,35 @@
 
 `map-boundary-builder` turns a service-map screenshot into a georeferenced
 GeoJSON polygon. It ships as a CLI, a local browser workspace, and a hosted
-Vercel app.
+Cloudflare app.
 
-The pipeline is one linear path for every input:
+The CLI and both web servers share the same pipeline.
 
 ```
-load → segment → polygonize → read labels → locate → georeference → export
+          ┌─ segment → polygonize ─┐
+decode ───┤                        ├─ locate → georeference → export
+          └─ read labels ──────────┘
 ```
 
-1. **Segment.** A single packaged ONNX model (`boundary_v1`, ~9 MB, trained on
+1. **Segment.** A single packaged ONNX model (`boundary_v1`, ~24.6 MB, trained on
    domain-randomized synthetic maps) predicts the service-area mask for any
    color, style, or provider — fills, translucent overlays, outline-only
    boundaries, dashed strokes, dark and light basemaps. A color-agnostic LAB
    clustering fallback covers the rare degenerate model output. There are no
    per-provider color rules.
 2. **Locate.** OCR reads map labels (RapidOCR/ONNX, with local Tesseract as a
-   CLI fallback), public OpenStreetMap-backed geocoders resolve them, and
-   label clusters infer the city — no filename tricks, no provider presets.
+   CLI fallback). The first fit uses local OpenStreetMap data. When there
+   is no city hint and the fit fails, an index of bundled place names
+   looks for at least five distinct, geographically consistent labels.
+   Ambiguous clusters are rejected. If those fits fail, a separate matcher
+   checks the visible street network against a local road atlas. Tesseract
+   and live lookups can fill remaining gaps.
 3. **Georeference.** A rotation-aware Web Mercator transform is fitted from
    label control points with residual gates, optionally refined against OSM
-   road geometry.
+   road geometry. The fitter scores batches of point pairs and uses
+   triples for small sets of up to 32 controls. Rotations beyond 20°
+   require at least five well-distributed inliers, support from two thirds
+   of the controls and a 90th-percentile error of at most 20 pixels.
 
 When the city cannot be inferred, the pipeline does not fail: it returns a
 `needs_city` result carrying the extracted boundary and the labels it could
@@ -58,6 +67,36 @@ steer which region is selected when a screenshot contains several candidates.
   forces seed-only operation)
 - Optional: local Tesseract (`brew install tesseract`) as a CLI OCR fallback
 
+## Runtime settings
+
+The model and OCR run concurrently. The default thread counts share the
+available CPUs, accounting for affinity and Linux cgroup v2 quotas. Set
+`MAP_BOUNDARY_MODEL_THREADS` or `MAP_BOUNDARY_OCR_THREADS` to tune them for a
+specific deployment. The summary reports `segment_s` and `ocr_s` separately.
+They overlap, so use `extract_s` for elapsed extraction time. Deferred
+Tesseract work is included in georeferencing time.
+
+On Apple Silicon, the packaged model defaults to OpenCV DNN. The model
+weights are unchanged. Its ONNX graph includes explicit convolution kernel
+sizes so either runtime can read it. OpenCV uses a shared thread pool,
+capped at the model thread count at import. Other platforms and custom
+models default to ONNX Runtime. Set `MAP_BOUNDARY_MODEL_BACKEND=ort` to
+force ONNX Runtime or `opencv` to try DNN for the packaged model. The
+latter falls back to ONNX Runtime if the graph or a kernel is unsupported.
+
+The longest side of a large SVG defaults to 1600 pixels. Set
+`MAP_BOUNDARY_SVG_RASTER_MAX_DIMENSION=0` to retain native resolution.
+Supplying a seed point also preserves native SVG coordinates. Raster inputs
+keep their source dimensions. Low-support predictions on trip itineraries
+and very small diffuse masks are rejected unless a seed or color is supplied.
+
+`MAP_BOUNDARY_LOOKUP_SECONDS` defaults to 12. Live geocoder and Overpass
+calls share this budget. Each new socket timeout is capped by the remaining
+time, so this is not a hard deadline for the entire request. Setting it to
+zero or setting `MAP_BOUNDARY_BLOCK_NETWORK=1` disables live lookups.
+The packaged place data has limited geographic coverage and live geocoding
+defaults to the US.
+
 ## Interactive Web Tool
 
 ```bash
@@ -70,12 +109,15 @@ a map, and offers the GeoJSON for download. An optional **City** field
 overrides auto-detection; when a run ends in *city needed*, the app shows
 what it extracted and asks inline.
 
-The hosted app at `https://map-boundary-builder.vercel.app` runs the same
-pipeline as a serverless function. Results are cached by image content (raw
-bytes and decoded pixels): re-uploads and format re-encodes of the same
-screenshot return instantly. Transient failures (geocoder timeouts) are
-never cached; a `needs_city` retry with a city is a fresh, separately cached
-run.
+The production app at [mapboundary.app](https://mapboundary.app) serves
+static assets from a Cloudflare Worker. It forwards API requests to a
+Cloudflare Container running the Python web server. The Worker configuration
+in `wrangler.jsonc` covers both the apex and www domains. The container is
+configured to sleep after two idle minutes and keeps generated artifacts on
+ephemeral storage. Download the GeoJSON before leaving the session.
+
+The repository also includes the Vercel serverless entry point in
+`api/index.py`, which caches successful results by image content.
 
 When a web generation fails or looks wrong, the UI can create a GitHub debug
 report (`GITHUB_REPORT_TOKEN` in the deployment environment; the reported
@@ -83,7 +125,7 @@ screenshot is stored publicly and the user is warned first).
 
 ## The Model
 
-`models/boundary_v1.onnx` is a ~2.2 M-parameter ResUNet (3×384×384 RGB in,
+`models/boundary_v1.onnx` is a ResUNet (3×416×416 RGB in,
 mask logits out) trained by `tools/train_synthetic_model.py` on the
 procedural generator in `map_boundary_builder/synthetic/`. The generator
 domain-randomizes overlay hue, opacity, stroke style (solid/dashed,
@@ -113,7 +155,16 @@ Retraining:
 - `map-boundary-real-benchmark` runs the full pipeline over the real
   screenshot manifest (`benchmarks/real-screenshot-stress.json`, images
   resolved from `benchmarks/real-screenshots/`) and scores durable
-  expectations: status, inferred city, bounding-box error, control points.
+  expectations for status, inferred city, bounding-box error and control
+  points. The latency summary excludes missing files and reused results.
+  To compare runs using packaged map data and fresh OCR, use a separate
+  empty cache directory per run.
+
+  ```bash
+  MAP_BOUNDARY_BLOCK_NETWORK=1 MAP_BOUNDARY_CACHE_DIR="$(mktemp -d)" \
+    .venv/bin/map-boundary-real-benchmark --no-ocr-cache --no-tesseract \
+    --baseline benchmarks/baselines/real-hard-gate.json --out out/real.json
+  ```
 
 - `tools/check_promotion.py` is the single gate: a fresh synthetic report
   must meet the committed pre-revamp v12 baseline, and the real manifest may
@@ -122,10 +173,35 @@ Retraining:
 
 ## Georeferencing Model
 
-There are no provider boundary presets and no ground-truth fitting. Position
-is inferred from OCR labels geocoded against public OpenStreetMap services
-(Nominatim, Photon, Overpass) with small bundled seed caches for cold
-starts. A similarity transform is accepted only with enough control points
-and low residual error; road-grid alignment can refine it. If the evidence
-is insufficient, the result is `needs_city` (awaiting user input) or a
-failure — never a hardcoded fallback boundary.
+The label fitter uses OpenStreetMap place names and public geocoding
+services. Road geometry can refine a label fit. The pipeline also supports
+north-up maps with few or no readable labels. A supplied city restricts
+the road search. Otherwise a visible city name narrows the candidates.
+For at most eight labels with no matching name, all atlas cities are
+searched. Larger minimum OCR control counts disable this additional path.
+
+The road matcher compares thin bright or dark strokes at multiple zoom
+levels, rejects competing placements, and verifies translation and scale
+with at least five spatially distributed patches. It reports
+`osm-road-correlation`, `road_score`, and `road_tie_points` separately
+from OCR controls. Residuals on these fits measure agreement between
+patches in projected meters. They do not measure absolute geographic
+accuracy. A weak match leaves the other fallbacks available.
+
+### Offline road data
+
+`map_boundary_builder/road_atlas.npz` contains projected major roads at
+32 Web Mercator meters per pixel. Coverage varies by city. The 12 city
+centers and query bounds are listed in `tools/road_atlas_cities.json`.
+Each tile records its Overpass cache key and OSM timestamp. The atlas
+contains no service polygons, screenshot coordinates or provider rules.
+
+To extend the atlas, add a city with longitude/latitude center and a
+west/south/east/north bounding box. Populate the local Overpass cache
+with the geometry query in `osm_roads.load_overpass_roads` for each
+bounding box. Run `PYTHONPATH=. .venv/bin/python tools/build_road_atlas.py`
+from the repository root. The builder reads the cache offline and fails
+on missing inputs. Changing the atlas invalidates the pipeline cache.
+
+Road data and city metadata © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright),
+available under the [Open Database License 1.0](https://opendatacommons.org/licenses/odbl/1-0/).

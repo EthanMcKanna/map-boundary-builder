@@ -1,8 +1,8 @@
 {
   "architecture": "boundary-resunet-v1",
   "artifact": {
-    "bytes": 24558955,
-    "sha256": "945b71ec79d08db89f63813355c3b1b91740cddfc754aa5528ca44b1061862a8"
+    "bytes": 24559599,
+    "sha256": "0d4f70ab5aebcfdc9b3926b9016187f3dd42df4923443e71395ff4f73dddbf28"
   },
   "model_generation": "v5-e8",
   "onnx_input_name": "image",

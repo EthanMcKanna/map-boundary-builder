@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
 import gzip
 import hashlib
 import json
@@ -12,7 +11,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from .georef_transform import lonlat_to_mercator
-from .network_policy import network_blocked
+from .network_policy import lookup_cache, lookup_timeout, network_blocked, record_lookup_failure
 
 _CACHE_ROOT = Path(os.environ.get("MAP_BOUNDARY_CACHE_DIR", ".cache/map-boundary-builder"))
 CACHE_DIR = _CACHE_ROOT / "overpass-places"
@@ -34,9 +33,12 @@ class PlacePoint:
         return lonlat_to_mercator(self.lon, self.lat)
 
 
-@lru_cache(maxsize=256)
+@lookup_cache(maxsize=256)
 def load_place_points(bbox: tuple[float, float, float, float]) -> list[PlacePoint]:
-    payload = load_overpass_places(bbox)
+    return parse_place_points(load_overpass_places(bbox))
+
+
+def parse_place_points(payload: dict) -> list[PlacePoint]:
     places: list[PlacePoint] = []
     for element in payload.get("elements", []):
         tags = element.get("tags", {})
@@ -62,7 +64,7 @@ def load_place_points(bbox: tuple[float, float, float, float]) -> list[PlacePoin
     return places
 
 
-@lru_cache(maxsize=256)
+@lookup_cache(maxsize=256)
 def load_overpass_places(bbox: tuple[float, float, float, float]) -> dict[str, object]:
     west, south, east, north = bbox
     cache_path = overpass_places_cache_file(bbox)
@@ -88,9 +90,10 @@ out center tags;
         headers={"User-Agent": "map-boundary-builder/0.1 local place matcher"},
     )
     try:
-        with urlopen(request, timeout=50) as response:
+        with urlopen(request, timeout=lookup_timeout(50)) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except Exception:
+        record_lookup_failure()
         return {"elements": []}
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_path.write_text(json.dumps(payload) + "\n")

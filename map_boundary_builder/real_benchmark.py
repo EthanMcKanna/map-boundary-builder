@@ -22,6 +22,7 @@ import math
 import time
 from collections import Counter
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 from .pipeline import PipelineOptions, PipelineResult, run_pipeline
@@ -45,6 +46,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--only", action="append", default=None, help="Run only this slug. May be repeated.")
     parser.add_argument("--model-path", type=Path, default=None, help="Override the packaged segmentation model.")
     parser.add_argument("--use-expected-city", action="store_true", help="Pass each case's expected city as the city argument (measures the assisted path).")
+    parser.add_argument("--no-ocr-cache", action="store_true", help="Run OCR for each distinct input.")
+    parser.add_argument("--no-tesseract", action="store_true", help="Use only packaged OCR, as in the container.")
     return parser
 
 
@@ -57,7 +60,11 @@ def main(argv: list[str] | None = None) -> int:
         cases = [case for case in cases if case["slug"] in wanted]
     baseline_statuses = load_baseline_statuses(args.baseline) if args.baseline else {}
 
-    options = PipelineOptions(model_path=args.model_path)
+    options = PipelineOptions(
+        model_path=args.model_path,
+        ocr_cache=not args.no_ocr_cache,
+        allow_tesseract_fallback=not args.no_tesseract,
+    )
     rows: list[dict[str, Any]] = []
     result_cache: dict[tuple[str, str | None], PipelineResult] = {}
     for case in cases:
@@ -132,7 +139,8 @@ def score_case(
         "slug": slug,
         "status": result.status,
         "reason": result.reason,
-        "elapsed_s": round(elapsed, 3),
+        "elapsed_s": round(elapsed, 6),
+        "timings": result.summary.get("timings") if elapsed else None,
         "engine": (result.summary.get("extraction") or {}).get("engine"),
         "ocr_label_count": result.summary.get("ocr_label_count"),
     }
@@ -140,6 +148,10 @@ def score_case(
     if result.status == "complete":
         georef = result.summary.get("georeference", {})
         row["city"] = georef.get("city")
+        row["source"] = georef.get("source")
+        if "road_score" in georef:
+            row["road_score"] = georef["road_score"]
+            row["road_tie_points"] = georef["road_tie_points"]
         row["control_points"] = georef.get("control_points")
         row["combined_confidence"] = result.summary.get("combined_confidence")
 
@@ -251,6 +263,14 @@ def build_report(rows: list[dict[str, Any]], baseline_statuses: dict[str, str]) 
         "statuses": dict(Counter(row["status"] for row in rows)),
         "status_transitions": dict(transitions),
     }
+    durations = sorted(row["elapsed_s"] for row in rows if row.get("elapsed_s", 0) > 0)
+    if durations:
+        summary["latency"] = {
+            "measured_inputs": len(durations),
+            "total_s": round(sum(durations), 6),
+            "median_s": round(median(durations), 6),
+            "p95_s": durations[math.ceil(0.95 * len(durations)) - 1],
+        }
     return {"summary": summary, "rows": rows}
 
 

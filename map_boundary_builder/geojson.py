@@ -76,6 +76,7 @@ def feature_collection(
         "features": [feature],
         "metadata": {
             "generator": "map-boundary-builder",
+            "attribution": "© OpenStreetMap contributors, https://www.openstreetmap.org/copyright",
             "image_width": width,
             "image_height": height,
             "pixel_geometry": mapping(result.pixel_geometry),

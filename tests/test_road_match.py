@@ -1,0 +1,76 @@
+from __future__ import annotations
+
+import cv2
+import numpy as np
+import pytest
+from PIL import Image
+
+from map_boundary_builder import pipeline, road_match
+from map_boundary_builder.georef_transform import lonlat_to_mercator
+from map_boundary_builder.ocr import OcrLabel
+
+
+def _map(city, light=False):
+    # Uneven crop well away from the city center, rescaled to a different
+    # pixel density. Include an overlay and occlusion absent from the atlas.
+    tile = road_match._tile(city)
+    x, y = len(tile) // 2 - 120, len(tile) // 2 + 40
+    crop = tile[y - 262:y + 262, x - 327:x + 328]
+    strokes = cv2.dilate(crop, np.ones((3, 3), np.uint8))
+    gray = 20 + strokes // 4
+    cv2.rectangle(gray, (120, 80), (450, 300), 120, 2)
+    cv2.rectangle(gray, (0, 0), (180, 60), 0, -1)
+    scaled = cv2.resize(gray, (752, 602))
+    return cv2.cvtColor(255 - scaled if light else scaled, cv2.COLOR_GRAY2RGB)
+
+
+@pytest.mark.parametrize("city,light", [("Phoenix", False), ("Nashville", True)])
+def test_no_label_registration_recovers_city_offset_and_scale(city, light):
+    rgb = _map(city, light)
+    result = road_match.fit_roads(rgb, (), None)
+    assert result is not None and result.transform.city == city
+    assert not result.control_points
+    assert result.road_match.tie_points >= 5
+    resolution, entries = road_match._metadata()
+    center = lonlat_to_mercator(*entries[city]["center"])
+    position = lonlat_to_mercator(result.transform.lon, result.transform.lat)
+    np.testing.assert_allclose(
+        np.subtract(position, center), np.array([-120, -39.5]) * resolution, atol=65,
+    )
+    assert result.transform.meters_per_pixel == pytest.approx(655 * resolution / 752, rel=0.012)
+
+
+def test_road_match_respects_explicit_city_and_rejects_weak_evidence():
+    rgb = _map("Phoenix")
+    title = OcrLabel("Phoenix, AZ", 80, 30, 100, 24, 97)
+    assert road_match.fit_roads(rgb, (title,), "Phoenix, Texas") is None
+    assert road_match.fit_roads(rgb, (title,), "Dallas, TX") is None
+    assert road_match.fit_roads(np.zeros_like(rgb), (title,), None) is None
+    repetitive = np.zeros_like(rgb)
+    repetitive[::12] = 255
+    repetitive[:, ::12] = 255
+    assert road_match.fit_roads(repetitive, (title,), None) is None
+
+
+def test_indistinguishable_tiles_are_ambiguous(monkeypatch):
+    rgb = _map("Phoenix")
+    tile = road_match._tile("Phoenix")
+    coarse = road_match._coarse("Phoenix")
+    monkeypatch.setattr(road_match, "_candidates", lambda *_: ["Phoenix", "Dallas"])
+    monkeypatch.setattr(road_match, "_tile", lambda _: tile)
+    monkeypatch.setattr(road_match, "_coarse", lambda _: coarse)
+    assert road_match.fit_roads(rgb, (), None) is None
+
+
+def test_single_city_title_finishes_before_tesseract_or_network(monkeypatch, tmp_path):
+    path = tmp_path / "anonymous.png"
+    Image.fromarray(_map("Phoenix")).save(path)
+    title = OcrLabel("Phoenix, AZ", 80, 30, 100, 24, 97)
+    monkeypatch.setattr(pipeline, "extract_ocr_labels_from_rgb", lambda *a, **kw: [title])
+    monkeypatch.setattr(pipeline, "supplement_sparse_labels", lambda *a: pytest.fail("unnecessary OCR"))
+    monkeypatch.setattr(pipeline, "live_lookups", lambda *a: pytest.fail("unnecessary network"))
+    result = pipeline.run_pipeline(path, options=pipeline.PipelineOptions(seed_point=(260, 200)))
+    assert result.status == "complete"
+    assert result.summary["georeference"]["road_tie_points"] >= 5
+    assert result.summary["georeference"]["control_points"] == 0
+    assert result.geojson["features"][0]["properties"]["georeference_source"] == "osm-road-correlation"

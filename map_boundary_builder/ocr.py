@@ -25,6 +25,7 @@ from PIL import Image
 
 from .pipeline_version import runtime_dependency_signature
 from .runtime_config import (
+    OCR_THREADS,
     FAST_TEXT_OCR_RESCUE_MIN_AREA,
     FAST_TEXT_OCR_RESCUE_MIN_ASPECT,
     FOCUS_GEOREF_OCR_DETECTOR_LIMIT_SIDE_LEN,
@@ -65,7 +66,7 @@ class OcrLabel:
 
 _CACHE_ROOT = Path(os.environ.get("MAP_BOUNDARY_CACHE_DIR", ".cache/map-boundary-builder"))
 OCR_CACHE_DIR = _CACHE_ROOT / "ocr-labels"
-OCR_CACHE_VERSION = "ocr-labels-v8"
+OCR_CACHE_VERSION = "ocr-labels-v9"
 OCR_VISUAL_CACHE_QUANTIZATION_MASK = 0xFC
 OCR_COARSE_VISUAL_CACHE_QUANTIZATION_MASK = 0xF8
 OCR_BORDER_COLOR_TOLERANCE = 6
@@ -558,34 +559,11 @@ def extract_ocr_labels(
         rapidocr_rec_batch_num=rapidocr_rec_batch_num,
         **rapidocr_kwargs,
     )
-    words: list[OcrLabel] = list(rapid_words)
-    used_tesseract_fallback = False
+    words = rapid_words
     if count_useful_labels(words) < TESSERACT_FALLBACK_MIN_USEFUL_LABELS and tesseract_is_available():
-        if prepared_bgr_shape_differs_from_source():
-            words = run_tesseract_array(prepared_bgr)
-        else:
-            words = run_tesseract_words(image_path)
-        words = [word for word in words if is_useful_text(word.text)]
-        if len(words) < 80:
-            preprocessed_words = (
-                run_preprocessed_tesseract_bgr(prepared_bgr)
-                if prepared_bgr_shape_differs_from_source()
-                else run_preprocessed_tesseract_words(image_path)
-            )
-            words.extend(word for word in preprocessed_words if is_useful_text(word.text))
-        used_tesseract_fallback = True
-    if used_tesseract_fallback and count_useful_labels(words) < TESSERACT_FALLBACK_MIN_USEFUL_LABELS:
-        words.extend(rapid_words)
-    elif used_tesseract_fallback:
-        words.extend(
-            word for word in rapid_words if word.confidence >= 80.0 and is_useful_text(word.text)
-        )
-    words = dedupe_labels(words)
-    labels = list(words)
-    labels.extend(group_line_labels(words))
-    labels.extend(group_stacked_labels(words))
-    labels = dedupe_labels(labels)
-    labels = filter_ocr_labels_to_image_bounds(labels, label_shape)
+        crop = prepared_bgr if prepared_bgr_shape_differs_from_source() else None
+        words = _supplement_words(image_path, rapid_words, crop)
+    labels = _group_words(words, label_shape)
     if cache_key is not None:
         write_ocr_cache(cache_key, labels)
     if visual_cache_key is not None and visual_cache_key != cache_key:
@@ -609,6 +587,42 @@ def extract_ocr_labels(
             shift_ocr_labels(labels, -canonical_origin[0], -canonical_origin[1]),
         )
     return labels
+
+
+def _supplement_words(image_path, rapid_words, crop):
+    words = run_tesseract_array(crop) if crop is not None else run_tesseract_words(image_path)
+    words = [word for word in words if is_useful_text(word.text)]
+    if len(words) < 80:
+        extra = (run_preprocessed_tesseract_bgr(crop) if crop is not None
+                 else run_preprocessed_tesseract_words(image_path))
+        words.extend(word for word in extra if is_useful_text(word.text))
+    if count_useful_labels(words) < TESSERACT_FALLBACK_MIN_USEFUL_LABELS:
+        words.extend(rapid_words)
+    else:
+        words.extend(word for word in rapid_words if word.confidence >= 80 and is_useful_text(word.text))
+    return words
+
+
+def _group_words(words, label_shape):
+    words = dedupe_labels(words)
+    labels = list(words)
+    labels.extend(group_line_labels(words))
+    labels.extend(group_stacked_labels(words))
+    labels = dedupe_labels(labels)
+    labels = filter_ocr_labels_to_image_bounds(labels, label_shape)
+    return labels
+
+
+def supplement_sparse_labels(
+    image_path: Path, labels: tuple[OcrLabel, ...], shape: tuple[int, int],
+) -> tuple[OcrLabel, ...]:
+    """Expand sparse results only after the inexpensive local fits failed."""
+    if count_useful_labels(labels) >= TESSERACT_FALLBACK_MIN_USEFUL_LABELS or not tesseract_available():
+        return labels
+    words = _supplement_words(image_path, labels, None)
+    if words == list(labels):
+        return labels
+    return tuple(_group_words(words, shape))
 
 
 def extract_ocr_labels_from_rgb(
@@ -1736,6 +1750,10 @@ def rapidocr_warm_sample_for_side(warm_side: int) -> np.ndarray:
 
 
 def should_retry_rapidocr_with_classifier(labels: list[OcrLabel]) -> bool:
+    # The angle classifier re-reads the same boxes. A single clearly read
+    # upright title gains no additional spatial evidence from a second pass.
+    if len(labels) == 1 and labels[0].confidence >= 90 and is_useful_text(labels[0].text):
+        return False
     return count_useful_labels(labels) < RAPIDOCR_CLASSIFIER_RETRY_MIN_LABELS
 
 
@@ -1942,7 +1960,9 @@ def configure_rapidocr_onnxruntime_session_options() -> None:
 
         cpu_nums = os.cpu_count() or 1
         intra_op_num_threads = config.get("intra_op_num_threads", -1)
-        if intra_op_num_threads != -1 and 1 <= intra_op_num_threads <= cpu_nums:
+        if intra_op_num_threads == -1:
+            intra_op_num_threads = OCR_THREADS
+        if 1 <= intra_op_num_threads <= cpu_nums:
             sess_opt.intra_op_num_threads = intra_op_num_threads
 
         inter_op_num_threads = config.get("inter_op_num_threads", -1)
@@ -1983,6 +2003,10 @@ def rapidocr_engine_without_classifier(**kwargs):
             # fallback asks for it through rapidocr_classifier_engine().
             self.use_cls = False
             self.use_rec = global_config["use_rec"]
+            # The recognizer expands each batch to fit its longest crop.
+            # Avoid padding short map names out to 320 columns.
+            if "rec_img_shape" not in engine_kwargs:
+                config["Rec"]["rec_img_shape"] = [3, 48, 192]
             self.text_rec = TextRecognizer(config["Rec"])
             self.load_img = LoadImage()
             self.max_side_len = global_config["max_side_len"]

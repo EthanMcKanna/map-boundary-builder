@@ -200,6 +200,69 @@ def test_select_hinted_components_single_component_untouched():
     assert np.array_equal(selected, mask)
 
 
+def test_rectangular_model_reads_both_dimensions(tmp_path):
+    model = tmp_path / "custom.onnx"
+    (tmp_path / "custom.onnx.json").write_text(json.dumps({
+        "production": {"input_width": 640, "input_height": 384}
+    }))
+    config = load_model_config(model)
+    assert (config.input_width, config.input_height) == (640, 384)
+
+
+def test_zone_component_overlap_includes_exact_cutoffs():
+    mask = np.zeros((50, 50), dtype=bool)
+    winner = np.zeros_like(mask)
+    expected = np.zeros_like(mask)
+    for i, overlap in enumerate([1, 2, 7, 8]):
+        row = i * 10
+        mask[row, :10] = True
+        winner[row, :overlap] = True
+        expected[row, :[0, 2, 7, 10][i]] = True
+    np.testing.assert_array_equal(segment_module._components_for_zone(mask, winner), expected)
+
+
+def test_background_trim_preserves_separate_areas_with_the_same_fill():
+    rgb = np.full((260, 310, 3), 20, np.uint8)
+    rgb[30:210, 90:230] = 75
+    rgb[90:140, 250:300] = 75
+    mask = rgb[:, :, 0] == 75
+    mask[80:120, 10:55] = True
+    rgb[80:85, :] = 130
+    trimmed = segment_module._trim_background(mask, rgb)
+    assert trimmed[100, 270] and trimmed[82, 130]
+    assert not trimmed[100, 30]
+    assert not np.any(trimmed & ~mask)
+
+
+def test_recover_faint_closed_stroke_when_model_cuts_off_corner():
+    rgb = np.full((160, 210, 3), 250, np.uint8)
+    rgb[25:130, 40:170] = 242
+    rgb[27:128, 42:168] = 250
+    mask = np.zeros(rgb.shape[:2], bool)
+    mask[25:130, 40:170] = True
+    mask[25:70, 40:100] = False
+    recovered = segment_module._recover_outline(mask, rgb)
+    assert recovered[36, 50] and recovered.sum() == 105 * 130
+    assert np.array_equal(segment_module._recover_outline(mask, np.zeros_like(rgb)), mask)
+
+
+def test_primary_zone_is_independent_of_opencv_random_state():
+    import cv2
+
+    rgb = np.full((240, 320, 3), (230, 234, 227), dtype=np.uint8)
+    rgb[:, :95] = (221, 233, 235)
+    rgb[::12] = (201, 164, 80)
+    rgb[40:100, 200:280] = (26, 90, 202)
+    probabilities = np.ones(rgb.shape[:2], np.float32)
+    results = []
+    for seed in (1, 737, 50):
+        cv2.setRNGSeed(seed)
+        results.append(segment_module.select_primary_zone(
+            probabilities > 0.5, rgb, probabilities, ExtractionHints(),
+        ))
+    assert all(np.array_equal(results[0], result) for result in results[1:])
+
+
 def _dark_basemap(height: int = 300, width: int = 400) -> np.ndarray:
     rgb = np.empty((height, width, 3), dtype=np.uint8)
     rgb[:] = (38, 58, 60)
@@ -224,4 +287,3 @@ def test_refine_fill_components_leaves_outline_only_maps_alone():
     mask[100:200, 150:260] = True
     mask[40:120, 20:100] = True
     assert np.array_equal(refine_fill_components(mask, rgb), mask)
-

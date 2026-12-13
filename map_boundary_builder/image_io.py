@@ -59,7 +59,8 @@ def is_svg_image(path: str | Path) -> bool:
     if image_path.suffix.lower() in SVG_IMAGE_EXTENSIONS:
         return True
     try:
-        head = image_path.read_bytes()[:512].lstrip().lower()
+        with image_path.open("rb") as stream:
+            head = stream.read(512).lstrip().lower()
     except OSError:
         return False
     return (head.startswith(b"<?xml") and b"<svg" in head[:256]) or head.startswith(b"<svg")
