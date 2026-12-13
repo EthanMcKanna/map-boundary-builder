@@ -135,7 +135,8 @@ def segment_image(
             tolerance = min(simplify_px, max(1.5, min(rgb.shape[:2]) / 250))
             result = _overlay_result(_isolated_outline(rgb), tolerance, "stroke")
         else:
-            result = _overlay_result(mask, simplify_px, "overlay")
+            tolerance = min(simplify_px, max(1.5, min(rgb.shape[:2]) / 200))
+            result = _overlay_result(mask, tolerance, "overlay")
         if result is not None:
             return result
     model_result = _model_segmentation(
@@ -262,6 +263,39 @@ def _bridge_stroke(stroke: np.ndarray, contour: np.ndarray) -> bool:
     return True
 
 
+def _marker_windows(rgb):
+    """Find small, saturated disks that can hide part of an outline."""
+    h, w = rgb.shape[:2]
+    vivid = cv2.inRange(cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV), (0, 130, 115), (179, 255, 255))
+    contours, _ = cv2.findContours(vivid, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for contour in contours:
+        (x, y), radius = cv2.minEnclosingCircle(contour)
+        if not 4 <= radius <= .065 * min(h, w) or cv2.contourArea(contour) < .72 * np.pi * radius**2:
+            continue
+        r = round(radius * 1.5)
+        x, y = round(x), round(y)
+        if r + 3 < min(x, y, w - x, h - y):
+            yield x, y, r
+
+
+def _repair_occlusion(ink, x, y, r):
+    # Require two thin strokes entering opposite sides of the marker.
+    # A road junction, isolated pin or thick band is not enough.
+    d = r + 3
+    patch = ink[y - d:y + d + 1, x - d:x + d + 1]
+    ring = np.zeros_like(patch)
+    cv2.circle(ring, (d, d), r + 1, 255, 2)
+    count, _, stats, centers = cv2.connectedComponentsWithStats(ring & patch)
+    if count != 3 or np.linalg.norm(centers[1] - centers[2]) < 1.6 * r:
+        return
+    widths = stats[1:, cv2.CC_STAT_AREA] / 3
+    if widths.max() > .75 * r or widths.max() > 2.5 * widths.min():
+        return
+    a, b = np.rint(centers[1:]).astype(int)
+    cv2.circle(patch, (d, d), r, 0, -1)
+    cv2.line(patch, a, b, 255, max(1, round(widths.mean())))
+
+
 def _isolated_outline(rgb: np.ndarray) -> np.ndarray | None:
     """Recover a thin, mostly continuous boundary on a muted street map."""
     h, w = rgb.shape[:2]
@@ -282,10 +316,17 @@ def _isolated_outline(rgb: np.ndarray) -> np.ndarray | None:
     # lowering contrast before ordinary pale roads dominate the mask.
     # Thin strokes on thumbnails have fewer fully covered pixels.
     contrasts = (100, 90, 80, 70, 60, 50) if min(h, w) < 480 else (100, 80, 60)
+    markers = list(_marker_windows(rgb)) if np.any(np.ptp(sample, axis=2) > 80) else []
     for contrast in contrasts:
         ink = cv2.inRange(gray, 0, ground - contrast)
         if not min(h, w) < cv2.countNonZero(ink) < 0.14 * ink.size:
             continue
+        for marker in markers:
+            _repair_occlusion(ink, *marker)
+        # A solid control touching the rim otherwise becomes part of
+        # the connected stroke. Strip broad blocks before tracing loops.
+        block = max(15, 2 * (min(w, h) // 44) + 1)
+        ink ^= cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((block, block), np.uint8))
         closed = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
         # Keep the thin line separate from labels, pins and solid UI panels.
         _, labels, stats, _ = cv2.connectedComponentsWithStats(closed)
@@ -316,8 +357,14 @@ def _isolated_outline(rgb: np.ndarray) -> np.ndarray | None:
         if not 0.30 * box < area < 0.89 * box:
             continue
         length = cv2.arcLength(contour, True)
-        if area < 0.018 * length**2 or area > 0.965 * cv2.contourArea(cv2.convexHull(contour)):
+        if area < 0.018 * length**2:
             continue
+        if area > 0.965 * cv2.contourArea(cv2.convexHull(contour)):
+            # Convex service polygons can have real corners. Smooth badges
+            # and rectangular frames lack a sequence of distinct turns.
+            corners = cv2.approxPolyDP(contour, max(2, .004 * length), True)
+            if not 5 <= len(corners) <= 14:
+                continue
         region = cv2.drawContours(np.zeros_like(stroke), [contour], 0, 255, -1)
         # Road webs and attached branches leave ink deep in the interior.
         pen_width = count / length
@@ -328,7 +375,11 @@ def _isolated_outline(rgb: np.ndarray) -> np.ndarray | None:
         # A real basemap has intermediate tones inside the outline.
         tones = cv2.inRange(gray[crop], ground - contrast + 1, ground - 15)
         if cv2.countNonZero(core & tones) < 0.01 * area:
-            continue
+            # A brighter fill can put every street above the outside
+            # background threshold. Check texture relative to the fill.
+            inside = gray[crop][core > 0]
+            if not inside.size or np.count_nonzero(inside < np.median(inside) - 9) < .012 * area:
+                continue
         inset = round(pen_width * 0.42)
         mask = np.zeros((h, w), bool)
         mask[crop] = cv2.erode(region, np.ones((2 * inset + 1,) * 2, np.uint8), borderValue=0)

@@ -143,7 +143,11 @@ def _query_spectrum(template):
 
 
 def _correlate(city, spectrum, w, h):
-    reference, total, squares = _atlas_statistics(city)
+    return _normalized_scores(_atlas_statistics(city), spectrum, w, h)
+
+
+def _normalized_scores(stats, spectrum, w, h, min_energy=1.0):
+    reference, total, squares = stats
     product = cv2.mulSpectrums(reference, spectrum, 0, conjB=True)
     rows = reference.shape[0] - h + 1
     correlation = cv2.idft(product, flags=cv2.DFT_SCALE, nonzeroRows=rows)
@@ -154,7 +158,7 @@ def _correlate(city, spectrum, w, h):
     sums = _window_sums(total, w, h)
     cv2.multiply(sums, sums, sums, scale=1.0 / (w * h))
     cv2.subtract(energy, sums, energy)
-    np.maximum(energy, 1.0, out=energy)
+    np.maximum(energy, min_energy, out=energy)
     cv2.sqrt(energy, energy)
     return cv2.divide(scores, energy, dtype=cv2.CV_32F)
 
@@ -596,6 +600,12 @@ def fit_overview(
         if (peak.city != other.city or abs(peak.span - other.span) > 0.02 * peak.span
                 or np.hypot(peak.x - other.x, peak.y - other.y) > 0.01 * peak.span):
             return None
+    if close and peak.score < .62:
+        # Block grids can be nearly symmetric. A stronger reflection of
+        # the same street layout is evidence against this pose.
+        mirrored = _street_matches(cv2.flip(frame, 1), [peak.city], close=True)
+        if any(other.score >= peak.score - .04 for other, *_ in mirrored):
+            return None
     fit = _registration(peak, errors, samples, w, h, patches=25)
     # resize(fx=..., fy=...) keeps the requested sample spacing, but
     # rounds the short side to a whole number of samples. The matched
@@ -710,8 +720,8 @@ def _in_image(fit, window, shape):
     height, width = shape
     transform = replace(
         fit.transform,
-        origin_x_ratio=(x + (w - 1) / 2) / width,
-        origin_y_ratio=(y + (h - 1) / 2) / height,
+        origin_x_ratio=(x + fit.transform.origin_x_ratio * w) / width,
+        origin_y_ratio=(y + fit.transform.origin_y_ratio * h) / height,
     )
     return replace(fit, transform=transform, road_match=replace(fit.road_match, transform=transform))
 
@@ -749,30 +759,53 @@ def refine_label_fit(rgb: np.ndarray, fit: GeoreferenceResult) -> GeoreferenceRe
     seed = fit.transform
     h, w = rgb.shape[:2]
     if (
-        fit.road_match is not None or len(fit.control_points) < 3
-        or abs(seed.rotation_radians) > 0.04 or min(h, w) < 0.45 * max(h, w)
-        or seed.meters_per_pixel <= 0
+        len(fit.control_points) < 3 or abs(seed.rotation_radians) > .16
+        or min(h, w) < .45 * max(h, w) or seed.meters_per_pixel <= 0
+        or (fit.road_match is not None and seed.source.endswith("+atlas"))
     ):
         return fit
+    # Preserve precise, broadly supported label fits on regional maps.
+    # Coarse road tiles cannot resolve small offsets in printed labels.
+    extent = np.hypot(w, h) * seed.meters_per_pixel
+    if len(fit.control_points) >= 10:
+        if fit.residual_median_m < .01 * extent and fit.residual_p90_m < .025 * extent:
+            return fit
+        if seed.confidence >= .94 and fit.residual_median_m < .02 * extent:
+            return fit
     resolution, entries = _metadata()
-    # Fits already accurate to a few native atlas cells have little to
-    # gain from the coarser patch grid, even with a single outlying label.
-    if seed.city not in entries:
-        return fit
-    resolution = entries[seed.city].get("resolution", resolution)
-    if fit.residual_median_m < 4 * resolution:
-        return fit
-
-    meters = resolution * len(_tile(seed.city)) / GRID
-    span = max(w, h) * seed.meters_per_pixel / meters
-    if not 16 <= span <= GRID + 2 * PAD:
-        return fit
     x, y = lonlat_to_mercator(*pixel_to_lonlat((w - 1) / 2, (h - 1) / 2, w, h, seed))
-    cx, cy = lonlat_to_mercator(*entries[seed.city]["center"])
+    # A label fit can name a suburb rather than the indexed metro. Match
+    # by coordinates in that case and preserve the user's place name.
+    def distance(name):
+        cx, cy = lonlat_to_mercator(*entries[name]["center"])
+        return np.hypot(cx - x, cy - y)
+
+    city = seed.city
+    if city not in entries:
+        city = min(entries, key=distance)
+        if distance(city) > 26000:
+            return fit
+    resolution = entries[city].get("resolution", resolution)
+    meters = resolution * len(_tile(city)) / GRID
+    span = max(w, h) * seed.meters_per_pixel / meters
+    cx, cy = lonlat_to_mercator(*entries[city]["center"])
     # Invert the atlas pixel-center convention in _registration.
-    center = GRID / 2 + 0.5 * resolution / meters
-    prior = Peak(seed.city, 0, center + (x - cx) / meters, center + (cy - y) / meters, span)
+    center = GRID / 2 + .5 * resolution / meters
+    prior = Peak(city, 0, center + (x - cx) / meters, center + (cy - y) / meters,
+                 span, seed.rotation_radians)
     if not (0 < prior.x < GRID and 0 < prior.y < GRID):
+        return fit
+    from .street_consensus import refine_pose
+
+    pose = refine_pose(rgb, prior)
+    if pose is not None:
+        local = replace(pose, transform=replace(pose.transform, city=seed.city))
+        joint = corroborate(local, fit, w, h)
+        if joint:
+            return joint
+
+    if (fit.road_match is not None or fit.residual_median_m < 4 * resolution
+            or not 16 <= span <= GRID + 2 * PAD or abs(seed.rotation_radians) > .04):
         return fit
     peak, reference, target, origin, step, samples = _refine(_features(rgb, mixed=True), prior)
     if peak.score < 0.55:
@@ -787,22 +820,49 @@ def refine_label_fit(rgb: np.ndarray, fit: GeoreferenceResult) -> GeoreferenceRe
     ):
         return fit
 
-    # Check the original labels under the proposed transform. Keep residuals
-    # in label space; independently matched road patches are reported separately.
     road = _registration(peak, errors, samples, w, h)
+    return corroborate(road, fit, w, h) or fit
+
+
+def corroborate(road, fit, w, h):
+    """Keep genuine label controls only when they support the road pose."""
+    seed = fit.transform
+    if not fit.control_points or road.road_match is None or road.transform.city != seed.city:
+        return None
     projected = [
         lonlat_to_mercator(*pixel_to_lonlat(c.label.x, c.label.y, w, h, road.transform))
         for c in fit.control_points
     ]
     offsets = np.subtract(projected, [c.mercator for c in fit.control_points])
-    median, p90 = residual_median_p90(np.linalg.norm(offsets, axis=1))
+    errors = np.linalg.norm(offsets, axis=1)
+    median, p90 = residual_median_p90(errors)
     extent = np.hypot(w, h) * seed.meters_per_pixel
-    if median > 0.025 * extent or p90 > 0.055 * extent:
-        return fit
-    if median > fit.residual_median_m + 0.008 * extent or p90 > fit.residual_p90_m + 0.012 * extent:
-        return fit
-    transform = replace(road.transform, source=seed.source + "+atlas", confidence=seed.confidence)
+    points = fit.control_points
+    if (median > .025 * extent or p90 > .055 * extent
+            or median > fit.residual_median_m + .008 * extent or p90 > fit.residual_p90_m + .012 * extent):
+        # Labels can be deliberately displaced from their true coordinates.
+        # A fit with extensive independent road support may discard outliers
+        # if a majority of place names still agree within a few text heights.
+        ties, score = road.road_match.tie_points, road.road_match.score
+        heights = np.array([c.label.height for c in points]) * road.transform.meters_per_pixel
+        keep = errors <= np.clip(2 * heights, .025 * extent, .045 * extent)
+        if ties < 18 or score < .48 or keep.sum() < 3 or keep.sum() <= .50 * len(points):
+            # Never count displaced text as control points. A broad street
+            # consensus can stand alone if the labels locate the same area.
+            # Demand tighter geographic agreement for low-contrast matches.
+            support = np.count_nonzero(errors <= (.04 if score < .55 else .05) * extent)
+            strong = ties >= 26 and score >= .55
+            broad = ties >= 28 and score >= .42
+            if (strong or broad) and support >= 3 and median < (.05 if strong else .045) * extent:
+                return replace(road, road_match=replace(road.road_match, transform=road.transform))
+            return None
+        points = [c for c, retained in zip(points, keep) if retained]
+        median, p90 = residual_median_p90(errors[keep])
+    confidence = seed.confidence
+    if len(points) < len(fit.control_points):
+        confidence = min(confidence, road.transform.confidence)
+    transform = replace(road.transform, source=seed.source + "+atlas", confidence=confidence)
     return replace(
-        fit, transform=transform, residual_median_m=median, residual_p90_m=p90,
+        fit, transform=transform, control_points=points, residual_median_m=median, residual_p90_m=p90,
         road_match=replace(road.road_match, transform=transform),
     )

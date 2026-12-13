@@ -14,7 +14,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Callable, Literal
@@ -194,15 +194,44 @@ def _run(
                 if candidate and candidate.transform.confidence * extraction.confidence >= opts.min_confidence:
                     road_fit = candidate
                 timings["road_region_s"] = round(time.monotonic() - search_start, 3)
+            if road_fit is None and _can_preview(opts) and height > width * 1.3:
+                card = _fit_card(rgb, opts, city)
+                if card:
+                    extraction, road_fit = card
+                    timings["card_s"] = round(time.monotonic() - start, 3)
             if road_fit is None:
+                border = extraction
                 extraction, labels, error = _extract(
                     normalized, rgb, opts, timings, preview=preview or early_overview,
                 )
+                # A filled mask often stops at the inside of the ink. Use
+                # the measured pen center if both traces describe one zone.
+                if border is not None and extraction is not None and extraction.contour_count == 1:
+                    shared = np.count_nonzero(border.mask & extraction.mask)
+                    # On thumbnails the rim alone can account for over
+                    # ten percent of the area. Allow for that ink when
+                    # the filled region is contained within the border.
+                    filled = extraction.mask.sum()
+                    if shared > .90 * filled and shared > .85 * border.mask.sum():
+                        extraction = border
             else:
                 labels, error = (), None
                 timings["extract_s"] = round(time.monotonic() - start, 3)
             if (
-                extraction is not None and _can_preview(opts)
+                extraction is not None and road_fit is None and _can_preview(opts)
+                and max(width, height) < 960 and len(labels) <= 8
+                and extraction.style == "overlay"
+            ):
+                from .street_consensus import fit_consensus
+
+                start = time.monotonic()
+                candidate = fit_consensus(rgb, labels, city)
+                if candidate and candidate.transform.confidence * extraction.confidence >= opts.min_confidence:
+                    road_fit = candidate
+                key = "street_field_s" if road_fit else "consensus_s"
+                timings[key] = round(time.monotonic() - start, 3)
+            if (
+                extraction is not None and road_fit is None and _can_preview(opts)
                 and (extraction.diagnostics or {}).get("segmentation_engine") == "stroke"
             ):
                 # On outlined maps the outside is often dimmed. Search the
@@ -288,6 +317,36 @@ def _run(
             road_fit=road_fit, overview_crop=overview_crop, started=started, emit=emit,
             retry_ocr=prior is None and opts.allow_tesseract_fallback,
         )
+
+
+def _fit_card(rgb, opts, city):
+    """Use a proposed crop only if both extraction and placement succeed."""
+    from shapely.affinity import translate
+
+    from .road_match import _in_image
+    from .street_consensus import card_window, fit_consensus
+
+    rect = card_window(rgb)
+    if rect is None:
+        return None
+    x, y, w, h = rect
+    frame = rgb[y:y + h, x:x + w]
+    fit = fit_consensus(frame, (), city)
+    if fit is None:
+        return None
+    extraction = bordered_extraction(frame, opts.simplify_px)
+    if extraction is None:
+        try:
+            extraction = segment_image(frame, simplify_px=opts.simplify_px)
+        except ValueError:
+            return None
+    if (_unsupported_map(extraction, (), frame)
+            or fit.transform.confidence * extraction.confidence < opts.min_confidence):
+        return None
+    full = np.zeros(rgb.shape[:2], dtype=bool)
+    full[y:y + h, x:x + w] = extraction.mask
+    return replace(extraction, mask=full, pixel_geometry=translate(extraction.pixel_geometry, x, y),
+                   coverage_ratio=float(full.mean())), _in_image(fit, rect, rgb.shape[:2])
 
 
 def _can_preview(opts: PipelineOptions) -> bool:
@@ -531,10 +590,18 @@ def _georeference_and_export(
         # per-request policy also reaches nested place and geocode workers.
         with local_lookups():
             georeference = road_fit or local_fit()
+            if road_fit and "street_field_s" in timings and len(labels) >= 3:
+                from .road_match import corroborate
+
+                label_fit = local_fit()
+                if label_fit:
+                    joint = corroborate(road_fit, label_fit, width, height)
+                    if joint and joint.transform.confidence * extraction.confidence >= options.min_confidence:
+                        georeference = joint
             # A local road refinement can inherit a bad rotation from a
             # sparse label fit. Verify it independently just like a raw
             # label fit. Preserve strong fits and pure road registrations.
-            if overview_crop is not None and extraction.style == "overlay" and (
+            if road_fit is None and overview_crop is not None and extraction.style == "overlay" and (
                 georeference is None or (
                     (georeference.road_match is None or georeference.control_points) and (
                         len(georeference.control_points) < 6 or georeference.transform.confidence < 0.84
@@ -568,6 +635,22 @@ def _georeference_and_export(
                 from .road_match import fit_roads
 
                 georeference = fit_roads(rgb, labels, city)
+            if georeference is None and _can_preview(options) and "consensus_s" not in timings:
+                from .street_consensus import fit_consensus
+
+                start = time.monotonic()
+                candidate = fit_consensus(rgb, labels, city, exhaustive=True)
+                if candidate and candidate.transform.confidence * extraction.confidence >= options.min_confidence:
+                    georeference = candidate
+                timings["consensus_s"] = round(time.monotonic() - start, 3)
+            if georeference is None and _can_preview(options):
+                from .street_consensus import fit_inset
+
+                start = time.monotonic()
+                candidate = fit_inset(rgb, labels, city)
+                if candidate and candidate.transform.confidence * extraction.confidence >= options.min_confidence:
+                    georeference = candidate
+                timings["street_inset_s"] = round(time.monotonic() - start, 3)
             if georeference is None and retry_ocr:
                 retry_start = time.monotonic()
                 try:
@@ -647,11 +730,17 @@ def _georeference_and_export(
         name = inferred_area_name(georeference.control_points)
         if name:
             georeference = georeference_result_with_city(georeference, name)
-    if extraction.style == "overlay" and georeference.control_points:
+    if georeference.control_points and (
+        extraction.style == "overlay" or (extraction.style == "model-mask" and _can_preview(options))
+    ):
         from .road_match import refine_label_fit
 
         refinement_start = time.monotonic()
-        georeference = refine_label_fit(rgb, georeference)
+        refined = refine_label_fit(rgb, georeference)
+        if (len(refined.control_points) >= options.min_control_points
+                or (_can_preview(options) and not refined.control_points and refined.road_match)):
+            if refined.transform.confidence * extraction.confidence >= options.min_confidence:
+                georeference = refined
         timings["atlas_refine_s"] = round(time.monotonic() - refinement_start, 3)
     transform = georeference.transform
     combined_confidence = round(float(extraction.confidence) * float(transform.confidence), 3)

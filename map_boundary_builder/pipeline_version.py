@@ -39,6 +39,7 @@ PIPELINE_VERSION_FILES = (
     "pipeline.py",
     "place_match.py",
     "road_match.py",
+    "street_consensus.py",
     "road_atlas.npz",
     "pipeline_version.py",
     "runtime_config.py",

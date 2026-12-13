@@ -231,6 +231,30 @@ Retraining:
     --seed 951307 --per-city 6 --end-to-end --out out/street-fit.json
   ```
 
+- `tools.evaluate_map_challenge` scores the actual GeoJSON against an exact
+  camera and irregular polygon. A pass needs the right city, at least 95%
+  geographic intersection over union and less than 150 projected meters of
+  error at every screenshot corner. Missing exports fail positive cases.
+  Mirrored controls must be rejected for a recognized reason. Internal
+  errors fail the control. The JSON Lines output includes every result.
+
+  Levels 0–3 add rotation, labels, a legend, compression, blur, uneven
+  lighting and a GPS marker over the boundary. Use `--card` to place the
+  map off-center in a phone screen. Use a new seed for a fresh challenge.
+  The same seed across levels reuses some parameters. Treat those as
+  related tests. The default renderer uses the 15 standard city tiles.
+  With `--vectors` the renderer draws raw Overpass curves at display
+  resolution with changed line weights and missing roads. Cities without a
+  cached source are listed and skipped. Both paths share OSM geography
+  with the matcher and cannot establish coverage outside the atlas.
+
+  ```bash
+  .venv/bin/python -m tools.evaluate_map_challenge --level 3 --seed 370143 \
+    --mirrors --out out/challenge.jsonl
+  .venv/bin/python -m tools.evaluate_map_challenge --level 3 --seed 911357 \
+    --vectors .cache/map-boundary-builder/overpass --card --out out/cards.jsonl
+  ```
+
 - `tools/check_promotion.py` is the single gate: a fresh synthetic report
   must meet the committed pre-revamp v12 baseline, and the real manifest may
   not regress any previously-complete case to failure. Baselines live in
@@ -242,8 +266,10 @@ The label fitter uses OpenStreetMap place names and public geocoding
 services. Road geometry can refine a label fit. The pipeline also supports
 near-north-up maps with few or no readable labels. A supplied city restricts
 the road search. Otherwise a visible city name narrows the candidates.
-For at most eight labels with no matching name, all atlas cities are
-searched. Larger minimum OCR control counts disable this additional path.
+With at most eight labels and no matching name, the initial search uses
+all standard city tiles. If a busy map has no usable placement, the final
+recovery pass can also search these tiles. Requesting more than three
+OCR controls disables this road-only recovery.
 
 Large near-monochrome maps and colorful overviews on pale backgrounds
 first use a smaller OCR preview. On wide maps the matcher can search the
@@ -276,11 +302,22 @@ OCR. It checks freeways across the bounding rectangle, including roads
 outside the polygon, and suppresses bold text. At least ten distributed
 patches must agree. Otherwise the normal segmentation and OCR paths run.
 
-On clear overlays with a nearly north-up label fit, the atlas can also refine
-scale and position. The correction requires at least ten spatially distributed
-patches and agreement with the original labels. A fitted area without a name
-can use a unique nearby city or region from the bundled geocoder when it
-contains all the supporting places.
+For difficult or rotated views, `street_consensus.py` searches an index
+of street patterns at multiple scales and orientations. It estimates
+local translations, fits a common translation, rotation and scale, then
+resamples the original atlas. The final 7 × 7 grid must supply at least
+ten consistent patches. Weak matches need more support. The whole view
+must also predict the same shift. A stronger reflected grid can veto a
+candidate even if it matches a different city. For a phone card, both
+the polygon and its geographic transform are moved back into the full
+screenshot coordinates before export.
+
+A label fit can also seed the street search near an indexed metro.
+The pipeline preserves precise fits with many supporting places.
+For less certain fits it measures label residuals again at the proposed
+position. Displaced labels can be dropped when the roads have broad
+support. In those cases the exported control count can decrease. A
+road-only result reports zero OCR controls.
 
 The road matcher compares thin bright or dark strokes at multiple zoom
 levels. Adjacent zooms that refine to the same location count as one
