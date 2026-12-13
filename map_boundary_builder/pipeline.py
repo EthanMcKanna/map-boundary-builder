@@ -226,15 +226,23 @@ def _run(
             else:
                 labels, error = (), None
                 timings["extract_s"] = round(time.monotonic() - start, 3)
-            # Thumbnail OCR can lose small symbols and names on printed maps.
-            # Get full-size labels before trying a street grid on those pages.
+            # A blank thumbnail would trigger an atlas-wide street search.
+            # Small labels can still be readable at native resolution. For
+            # filled zones, recover them before spending time on every city.
             paper = extraction is not None and _paper_zone(rgb, extraction)
-            if paper and (preview or early_overview):
+            native_labels = None
+            recover = (early_overview and not preview and not city and not labels
+                       and extraction is not None
+                       and (extraction.diagnostics or {}).get("segmentation_engine") == "zone-fill")
+            if (paper and (preview or early_overview)) or recover:
                 start = time.monotonic()
-                labels = _read_labels(normalized, rgb, opts, preview=False)
+                native_labels = _read_labels(normalized, rgb, opts, preview=False)
                 timings["ocr_retry_s"] = round(time.monotonic() - start, 3)
-                preview = early_overview = False
-                overview_crop = None
+                if paper or len(native_labels) > 8:
+                    labels = native_labels
+                    preview = early_overview = False
+                    if paper:
+                        overview_crop = None
             if (
                 extraction is not None and road_fit is None and _can_preview(opts)
                 and max(width, height) < 960 and not paper and len(labels) <= 8
@@ -274,7 +282,9 @@ def _run(
                         road_fit = candidate
                     timings["street_field_s"] = round(time.monotonic() - start, 3)
                 overview_crop = None
-                if road_fit is None and not preview:
+                if road_fit is None and native_labels is not None:
+                    labels = native_labels
+                elif road_fit is None and not preview:
                     start = time.monotonic()
                     labels = _read_labels(normalized, rgb, opts, preview=False)
                     timings["ocr_retry_s"] = round(time.monotonic() - start, 3)
