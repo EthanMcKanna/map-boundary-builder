@@ -324,3 +324,46 @@ def test_miami_atlas_includes_streets_west_of_the_city_center():
     side = len(streets)
     western = streets[side // 3:2 * side // 3, side // 6:side // 4]
     assert np.count_nonzero(western) > 0.01 * western.size
+
+
+@pytest.mark.parametrize("crop", [False, True])
+def test_tinted_regional_card_preserves_scale_without_ocr(tmp_path, monkeypatch, crop):
+    from map_boundary_builder.georef_transform import pixel_to_lonlat
+
+    # This off-center viewport spans 112.64 projected km. No city tile
+    # contains the full road network. The polygon is unrelated to the atlas.
+    tile = road_match._tile("Bay Area")
+    part = tile[260:2020, 90:1850]
+    roads = cv2.dilate(part, np.ones((7, 7), np.uint8))
+    gray = cv2.resize(231 - roads // 10, (440, 440), interpolation=cv2.INTER_AREA)
+    screen = np.full((1050, 540, 3), 219, np.uint8)
+    panel = screen[280:720, 50:490]
+    panel[:] = gray[:, :, None]
+    ring = np.array([(21, 168), (78, 42), (215, 68), (216, 19), (360, 83), (387, 193),
+                     (350, 228), (421, 337), (339, 419), (212, 368), (120, 390), (144, 313), (33, 298)])
+    truth = cv2.fillPoly(np.zeros(gray.shape, np.uint8), [ring], 1).astype(bool)
+    panel[truth] -= np.array([0, 66, 28], np.uint8)
+    cv2.polylines(panel, [ring], True, (27, 27, 27), 2, cv2.LINE_AA)
+    cv2.putText(panel, "Downtown", (220, 220), 0, 0.57, (130, 130, 130), 2)
+    image = panel if crop else screen
+    path = tmp_path / "card.jpg"
+    Image.fromarray(image).save(path, quality=77)
+    monkeypatch.setattr(pipeline, "extract_ocr_labels_from_rgb", lambda *a, **kw: pytest.fail("unexpected OCR"))
+    monkeypatch.setattr(pipeline, "live_lookups", lambda *a: pytest.fail("unexpected network"))
+    result = pipeline.run_pipeline(path, city="San Francisco Bay Area, CA" if crop else None)
+    assert result.status == "complete"
+    assert result.summary["extraction"]["engine"] == "bordered"
+    fit = result.georeference
+    assert fit.transform.city == "Bay Area" and fit.road_match.tie_points >= 10
+    assert fit.transform.meters_per_pixel == pytest.approx(256, rel=0.005)
+    center = lonlat_to_mercator(*road_match._metadata()[1]["Bay Area"]["center"])
+    x, y = (219.5, 219.5) if crop else (269.5, 499.5)
+    location = pixel_to_lonlat(x, y, image.shape[1], image.shape[0], fit.transform)
+    np.testing.assert_allclose(
+        np.subtract(lonlat_to_mercator(*location), center), np.array([-54.5, -115.5]) * 64, atol=90,
+    )
+    mask = result.extraction.mask
+    zone = mask if crop else mask[280:720, 50:490]
+    assert np.sum(zone & truth) / np.sum(zone | truth) > 0.985
+    assert road_match.fit_region(image, mask, "Dallas") is None
+    assert road_match.fit_region(cv2.flip(image, 1), np.fliplr(mask), None) is None

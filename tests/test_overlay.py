@@ -186,3 +186,31 @@ def test_tinted_mobile_zone_ignores_bottom_controls_and_compression():
     assert np.sum(mask & truth) / np.sum(mask | truth) > 0.92
     assert not mask[650:].any()
     assert contrast_overlay(rgb[:640]) is None
+
+
+def test_bordered_fill_requires_a_supported_loop():
+    from map_boundary_builder.overlay import bordered_fill
+
+    vertices, truth = _region()
+    image = np.full((*truth.shape, 3), 230, np.uint8)
+    image[truth] = (230, 165, 160)
+    assert bordered_fill(image) is None
+    cv2.polylines(image, [vertices], True, (30, 30, 30), 2)
+    for source in (image, 255 - image):
+        mask = bordered_fill(source)
+        assert np.sum(mask & truth) / np.sum(mask | truth) > 0.985
+    image[100:260, 140:345] = 230
+    assert bordered_fill(image) is None
+
+
+def test_gray_bordered_fill_needs_brightness_separation():
+    from map_boundary_builder.overlay import bordered_fill
+
+    vertices, truth = _region()
+    image = np.full((*truth.shape, 3), 15, np.uint8)
+    cv2.polylines(image, [vertices], True, (200, 200, 200), 1)
+    assert bordered_fill(image) is None
+    image[truth] = 65
+    cv2.polylines(image, [vertices], True, (200, 200, 200), 2)
+    mask = bordered_fill(image)
+    assert np.sum(mask & truth) / np.sum(mask | truth) > 0.985

@@ -25,7 +25,7 @@ from .extract import (
     mask_to_geometry,
     resolve_extraction_hints,
 )
-from .overlay import contrast_overlay, overlay_mask
+from .overlay import bordered_fill, contrast_overlay, overlay_mask
 from .model_extract import (
     ModelExtractionConfig,
     load_onnx_session,
@@ -97,6 +97,16 @@ def _overlay_result(mask: np.ndarray | None, simplify_px: float, engine: str) ->
         confidence=extraction_confidence(mask, "overlay", count),
         diagnostics={"segmentation_engine": engine},
     )
+
+
+def bordered_extraction(rgb: np.ndarray, simplify_px: float) -> ExtractionResult | None:
+    """Propose a compact bordered zone for independent regional road verification."""
+    border = bordered_fill(rgb)
+    if border is None:
+        return None
+    shortest = min(cv2.boundingRect(border.view(np.uint8))[2:])
+    tolerance = min(simplify_px, max(1.5, shortest / 200))
+    return _overlay_result(border, tolerance, "bordered")
 
 
 def segment_image(
