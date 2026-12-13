@@ -1909,7 +1909,12 @@ async function loadArtifacts(runId, result) {
   latestRunSummary = status.summary || null;
   latestRunProfile = status.profile || null;
   const artifacts = status.artifacts || {};
-  if (artifacts.input) {
+  // Keep the decoded local screenshot when it matches the processed raster.
+  // Server-side conversions and resized inputs can have different dimensions.
+  const localInput = inputPreview.src.startsWith("blob:") && inputPreview.naturalWidth > 0
+    && inputPreview.naturalWidth === status.summary?.image_width
+    && inputPreview.naturalHeight === status.summary?.image_height;
+  if (artifacts.input && !localInput) {
     inputPreview.src = artifacts.input;
     inputPreview.classList.add("ready");
     updateImagePane();
@@ -2610,7 +2615,9 @@ function imageUrlToStoredDataUrl(src) {
       return;
     }
     const image = new Image();
-    image.crossOrigin = "anonymous";
+    // Match the visible preview's request mode so the browser coalesces
+    // the thumbnail and preview into the same in-flight resource.
+    if (new URL(src, location.href).origin !== location.origin) image.crossOrigin = "anonymous";
     image.onload = () => {
       try {
         const maxSize = 520;

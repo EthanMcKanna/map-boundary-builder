@@ -439,3 +439,20 @@ def test_small_images_skip_the_dense_ocr_retry(image_path, patched_stages):
     patched_stages.setattr(pipeline_module, "_road_search_fallback", lambda *args: None)
     run_pipeline(image_path, city="Austin, TX")
     assert calls == [None]
+
+
+@pytest.mark.parametrize("webp", [True, False])
+def test_compact_preview_preserves_original_mask(tmp_path, monkeypatch, webp):
+    if webp and not pipeline_module.features.check("webp"):
+        pytest.skip("Pillow has no WebP encoder")
+    if not webp:
+        monkeypatch.setattr(pipeline_module.features, "check", lambda name: False)
+    rgb = np.full((960, 1920, 3), 211, np.uint8)
+    mask = np.zeros(rgb.shape[:2], dtype=bool)
+    mask[123:701, 439:791] = True
+    raw, preview = pipeline_module._write_previews(tmp_path, tmp_path / "unused", rgb, mask, True)
+    with Image.open(raw) as stored:
+        np.testing.assert_array_equal(np.asarray(stored) > 0, mask)
+    with Image.open(preview) as stored:
+        assert stored.size == (1600, 800)
+        assert stored.format == ("WEBP" if webp else "PNG")

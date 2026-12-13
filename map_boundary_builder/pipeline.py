@@ -20,8 +20,9 @@ from tempfile import TemporaryDirectory
 from typing import Any, Callable, Literal
 
 import numpy as np
+from PIL import features
 
-from .extract import DEFAULT_SIMPLIFY_PX, ExtractionHints, ExtractionResult, load_rgb, write_mask_png, write_overlay_png
+from .extract import DEFAULT_SIMPLIFY_PX, ExtractionHints, ExtractionResult, load_rgb, write_mask_png, write_overlay_image
 from .geojson import feature_collection, target_selection_confidence, write_geojson
 from .georef_transform import GeoreferenceTransform
 from .georeference import (
@@ -55,6 +56,7 @@ class PipelineOptions:
     model_threshold: float | None = None
     ocr_cache: bool = True
     allow_tesseract_fallback: bool = True
+    compact_preview: bool = False
 
     def extraction_hints(self) -> ExtractionHints:
         return ExtractionHints(seed_point=self.seed_point, target_rgb=self.target_rgb)
@@ -292,6 +294,18 @@ def _unsupported_map(extraction: ExtractionResult, labels: tuple[OcrLabel, ...])
     return bool(endpoint and trip)
 
 
+def _write_previews(
+    directory: Path, source: Path, rgb: np.ndarray, mask: np.ndarray, compact: bool,
+) -> tuple[Path, Path]:
+    # Scale only the display overlay. The downloadable mask stays pixel exact.
+    mask_path = directory / "mask.png"
+    write_mask_png(mask, mask_path)
+    use_webp = compact and features.check("webp")
+    overlay_path = directory / ("overlay.webp" if use_webp else "overlay.png")
+    write_overlay_image(source, mask, overlay_path, rgb=rgb, max_dimension=1600 if compact else None)
+    return mask_path, overlay_path
+
+
 def _georeference_and_export(
     *,
     normalized_path: Path,
@@ -422,10 +436,9 @@ def _georeference_and_export(
         if debug_dir is not None:
             # The caller will show the extracted boundary while prompting for
             # a city, so the debug artifacts are written even without a fit.
-            mask_path = debug_dir / "mask.png"
-            overlay_path = debug_dir / "overlay.png"
-            write_mask_png(extraction.mask, mask_path)
-            write_overlay_png(normalized_path, extraction.mask, overlay_path, rgb=rgb)
+            mask_path, overlay_path = _write_previews(
+                debug_dir, normalized_path, rgb, extraction.mask, options.compact_preview,
+            )
         summary["total_s"] = round(time.monotonic() - started, 3)
         return PipelineResult(
             status="needs_city",
@@ -494,10 +507,9 @@ def _georeference_and_export(
     if output_path is not None:
         write_geojson(geojson, output_path)
     if debug_dir is not None:
-        mask_path = debug_dir / "mask.png"
-        overlay_path = debug_dir / "overlay.png"
-        write_mask_png(extraction.mask, mask_path)
-        write_overlay_png(normalized_path, extraction.mask, overlay_path, rgb=rgb)
+        mask_path, overlay_path = _write_previews(
+            debug_dir, normalized_path, rgb, extraction.mask, options.compact_preview,
+        )
     timings["export_s"] = round(time.monotonic() - export_started, 3)
     summary["status"] = "complete"
     summary["city"] = transform.city

@@ -47,6 +47,18 @@ class LocalWebHandlerTests(unittest.TestCase):
                 request.handle_create_run()
         return captured_response, captured_threads
 
+    def test_compact_overlay_is_explicit_and_detected_by_file(self):
+        _, default = self.create_run({})
+        _, compact = self.create_run({"preview": "compact"})
+        self.assertFalse(default[0].args[1].compact_preview)
+        self.assertTrue(compact[0].args[1].compact_preview)
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            state = web.RunState("test", None, "map.png", root, root / "in.png", root / "out.json", root)
+            self.assertEqual(web.artifact_file(state, "overlay"), root / "overlay.png")
+            (root / "overlay.webp").touch()
+            self.assertEqual(web.artifact_file(state, "overlay"), root / "overlay.webp")
+
     def test_terminal_event_has_bounded_inline_geometry(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)

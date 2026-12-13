@@ -205,6 +205,7 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
         upload = files.get("image")
         extraction_hints = extraction_hints_for_request(fields) or {}
         options = PipelineOptions(
+            compact_preview=fields.get("preview") == "compact",
             simplify_px=float_field(fields, "simplify_px", DEFAULT_SIMPLIFY_PX, 0.0, 10.0),
             min_confidence=float_field(fields, "min_confidence", 0.55, 0.0, 1.0),
             min_control_points=int_field(fields, "min_control_points", 3, 0, 12),
@@ -621,7 +622,8 @@ def artifact_file(state: RunState, name: str) -> Path | None:
     if name == "mask":
         return state.debug_dir / "mask.png"
     if name == "overlay":
-        return state.debug_dir / "overlay.png"
+        compact = state.debug_dir / "overlay.webp"
+        return compact if compact.is_file() else state.debug_dir / "overlay.png"
     if name == "summary":
         return state.debug_dir / "summary.json"
     return None
