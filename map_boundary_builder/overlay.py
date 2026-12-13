@@ -68,6 +68,34 @@ def _dark_chroma(rgb, sample):
     return cv2.inRange(cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV), (0, cutoff, 80), (179, 255, 255))
 
 
+def _center_stroke(rgb: np.ndarray, region: np.ndarray) -> np.ndarray:
+    """Find a distinct, continuous rim and trace its center instead of its outside."""
+    contours, _ = cv2.findContours(region, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    points = max(contours, key=cv2.contourArea)[:, 0]
+    # OpenCV's outer rings run counterclockwise in display coordinates.
+    stride = max(1, len(points) // 384)
+    tangent = (np.roll(points, -5, axis=0) - np.roll(points, 5, axis=0))[::stride]
+    normal = tangent[:, ::-1] * (1, -1)
+    normal = normal / np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1)
+    samples = points[::stride, None] + normal[:, None] * np.arange(1, 13)[:, None]
+    x, y = np.rint(samples).astype(np.int32).T
+    h, w = region.shape
+    valid = ((x >= 0) & (y >= 0) & (x < w) & (y < h)).all(axis=0)
+    if valid.sum() < 64:
+        return region
+    colors = rgb[y[:, valid], x[:, valid]].astype(np.int16)
+    # Ignore antialiasing at the outermost pixel. Require a sustained,
+    # consistent change relative to the local fill across most of the loop.
+    contrast = np.max(np.abs(colors[:-2] - colors[-1]), axis=2)
+    strong = (contrast >= 12).mean(axis=1) > 0.70
+    width = int(np.count_nonzero(np.cumprod(strong))) + 1
+    if width < 3 or width > 9 or strong[width:].any():
+        return region
+    radius = width // 2
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
+    return cv2.erode(region, kernel)
+
+
 def overlay_mask(rgb: np.ndarray) -> np.ndarray | None:
     """Return a supported mask, or defer the entire decision to the model."""
     h, w = rgb.shape[:2]
@@ -123,6 +151,10 @@ def overlay_mask(rgb: np.ndarray) -> np.ndarray | None:
         return None
     support = cv2.countNonZero(region & evidence)
     if dark and midtone is None:
+        # A partially connected fill can split at narrow streets. Leave
+        # that ambiguous middle ground to the model.
+        if 0.50 * area < support < 0.90 * area:
+            return None
         # Sparse strokes must actually follow the recovered perimeter.
         edge = region ^ cv2.erode(region, np.ones((3, 3), np.uint8))
         nearby = cv2.dilate(evidence, np.ones((2 * max(2, radius // 2) + 1,) * 2, np.uint8))
@@ -131,7 +163,15 @@ def overlay_mask(rgb: np.ndarray) -> np.ndarray | None:
     elif support < 0.84 * area or support < 0.68 * cv2.countNonZero(evidence):
         return None
     if midtone is not None:
-        if cv2.countNonZero(region & midtone) < 0.28 * area:
+        # A crossing label or bright second polygon can close a much
+        # larger loop than the actual fill. Check the whole interior.
+        if support < 0.95 * area or cv2.countNonZero(region & midtone) < 0.28 * area:
             return None
         region = cv2.erode(region, np.ones((3, 3), np.uint8))
+    elif not dark and not inverted:
+        # Closing gaps must not silently absorb whole unshaded blocks.
+        # A single stroke width also cannot describe disconnected fills.
+        if support < 0.95 * area or len(retained) != 1:
+            return None
+        region = _center_stroke(rgb, region)
     return region.astype(bool)
