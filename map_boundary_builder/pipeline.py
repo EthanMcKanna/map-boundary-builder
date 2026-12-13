@@ -58,6 +58,7 @@ class PipelineOptions:
     ocr_cache: bool = True
     allow_tesseract_fallback: bool = True
     compact_preview: bool = False
+    allow_manual_placement: bool = False
 
     def extraction_hints(self) -> ExtractionHints:
         return ExtractionHints(seed_point=self.seed_point, target_rgb=self.target_rgb)
@@ -687,7 +688,7 @@ def _georeference_and_export(
     timings["georeference_s"] = round(time.monotonic() - stage_start, 3)
 
     if georeference is None:
-        if city is not None:
+        if city is not None and not options.allow_manual_placement:
             return _failed_result(
                 "georeference_failed_with_city",
                 "Could not fit a reliable georeference even with the provided city. "
@@ -973,6 +974,20 @@ def _rescue_fit_is_sane(
     return True
 
 
+def _printed_transit_diagram(rgb: np.ndarray, extraction: ExtractionResult, labels: tuple[OcrLabel, ...]) -> bool:
+    if (extraction.diagnostics or {}).get("segmentation_engine") != "zone-fill":
+        return False
+    # On printed service maps a large white page, route keys and callouts can
+    # dominate a correlation against a city-wide road grid.
+    text = " ".join(label.text for label in labels)
+    if not re.search(
+        r"\b(?:route\s*\d+|service\s*(?:area|zone)|transit|metro\s*rail|bus\s*stop|on\s*demand|go\s*link)\b",
+        text, re.IGNORECASE,
+    ):
+        return False
+    return bool(np.mean(np.min(rgb[::4, ::4], axis=2) >= 248) >= 0.2)
+
+
 def _road_search_fallback(
     rgb: np.ndarray,
     extraction: ExtractionResult,
@@ -998,6 +1013,11 @@ def _road_search_fallback(
     if north_up is not None and _rescue_fit_is_sane(north_up, anchors, width, height):
         refined = _road_refined_anchor_fit(rgb, north_up, contexts[0].center, anchors) if contexts else None
         return refined if refined is not None else north_up
+
+    # Preserve label anchors, but don't search for a road-only placement on
+    # a schematic. Dense OCR can still supply better anchors on the next pass.
+    if _printed_transit_diagram(rgb, extraction, labels):
+        return None
 
     # The road-structure search works on low-resolution street grids (its
     # line-feature matcher only activates below ~520 px), so search on a
