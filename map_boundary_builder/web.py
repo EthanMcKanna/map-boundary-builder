@@ -330,6 +330,8 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
                 self.wfile.write(b": ping\n\n")
                 self.wfile.flush()
             for event in new_events:
+                if event.get("status") == "complete":
+                    event = {**event, "result": completed_result(state)}
                 self.wfile.write(sse_event(event))
                 self.wfile.flush()
             if terminal and index >= len(state.events):
@@ -496,6 +498,19 @@ def terminal_events(
     if details:
         event["details"] = details
     return [*events[-19:], event]
+
+
+def completed_result(state: RunState) -> dict[str, Any]:
+    """Send the result with the terminal event without retaining geometry in RAM."""
+    result = state.snapshot()
+    result.pop("events")
+    try:
+        if state.output_path.stat().st_size <= 512 * 1024:
+            result["geojson"] = json.loads(state.output_path.read_bytes())
+    except (OSError, ValueError):
+        # Keep the normal artifact URL for large or unavailable downloads.
+        pass
+    return result
 
 
 def record_event(state: RunState, event: dict[str, Any]) -> None:

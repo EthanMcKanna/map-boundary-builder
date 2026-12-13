@@ -1197,6 +1197,7 @@ def run_rapidocr_words(
         }
     try:
         engine = rapidocr_engine(detector_limit, recognition_profile, detector_limit_type, rec_batch_num)
+        no_boxes = False
         if profile_enabled:
             result, engine_profile = run_rapidocr_profiled_items(
                 engine,
@@ -1204,10 +1205,11 @@ def run_rapidocr_words(
                 min_text_area=min_text_area,
                 header_region_filter=header_region_filter,
             )
+            no_boxes = engine_profile.get("raw_box_count") == 0
             if profile is not None:
                 profile.update(engine_profile)
-        elif min_text_area > 0.0 or header_region_filter:
-            result = run_rapidocr_filtered_items(
+        elif min_text_area > 0.0 or header_region_filter or getattr(engine, "supports_box_detection", False):
+            result, no_boxes = run_rapidocr_filtered_items(
                 engine,
                 ocr_input,
                 min_text_area=min_text_area,
@@ -1219,7 +1221,9 @@ def run_rapidocr_words(
             scale_rapidocr_labels(rapidocr_items_to_labels(result), scale_x, scale_y),
             label_shape,
         )
-        if not should_retry_rapidocr_with_classifier(labels):
+        # Rotating detected crops can rescue unreadable text. With no boxes
+        # there are no crops, so a second full detector pass is redundant.
+        if no_boxes or not should_retry_rapidocr_with_classifier(labels):
             if profile is not None:
                 profile["total_s"] = time.perf_counter() - profile_started
                 profile["label_count"] = len(labels)
@@ -1306,7 +1310,7 @@ def run_rapidocr_filtered_items(
     img, op_record = engine.maybe_add_letterbox(img, op_record)
     dt_boxes, _det_elapsed = engine.auto_text_det(img)
     if dt_boxes is None:
-        return None
+        return None, True
     selected, _header_filter_used, _footer_filter_used = select_rapidocr_boxes(
         list(dt_boxes),
         img.shape[:2],
@@ -1314,12 +1318,12 @@ def run_rapidocr_filtered_items(
         header_region_filter=header_region_filter,
     )
     if not selected:
-        return None
+        return None, False
     crop_images = engine.get_crop_img_list(img, selected)
     rec_res, _rec_elapsed = engine.text_rec(crop_images, False)
     origin_boxes = engine._get_origin_points(selected, op_record, raw_h, raw_w)
     result, _elapsed = engine.get_final_res(origin_boxes, None, rec_res, 0.0, 0.0, 0.0)
-    return result
+    return result, False
 
 
 def run_rapidocr_profiled_items(
@@ -1986,6 +1990,8 @@ def rapidocr_engine_without_classifier(**kwargs):
     from rapidocr_onnxruntime.utils import LoadImage, UpdateParameters, read_yaml, update_model_path
 
     class RapidOCRWithoutClassifier(RapidOCR):
+        supports_box_detection = True
+
         def __init__(self, **engine_kwargs):
             config = update_model_path(read_yaml(DEFAULT_CFG_PATH))
             if engine_kwargs:

@@ -1,0 +1,137 @@
+"""Native-resolution extraction for maps with unambiguous overlay evidence."""
+
+from __future__ import annotations
+
+import cv2
+import numpy as np
+
+
+def _single_hue(hues: np.ndarray) -> int | None:
+    if not hues.size:
+        return None
+    hue = int(np.bincount(hues).argmax())
+    distance = np.abs(hues.astype(np.int16) - hue)
+    if np.count_nonzero(np.minimum(distance, 180 - distance) <= 9) >= 0.90 * len(hues):
+        return hue
+    return None
+
+
+def _light_overlay(rgb, sample):
+    """Look for a saturated fill on neutral ground, or a clear area in a tinted map."""
+    hue, sat, value = cv2.split(sample)
+    saturated = (sat >= 100) & (value >= 100)
+    if 0.05 < saturated.mean() < 0.72:
+        center = _single_hue(hue[saturated])
+        if center is None or np.median(sat[~saturated]) > 40:
+            return None
+        image = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+        mask = cv2.inRange(image, (max(center - 14, 0), 85, 80), (min(center + 14, 179), 255, 255))
+        if center < 14:
+            mask |= cv2.inRange(image, (center + 166, 85, 80), (179, 255, 255))
+        if center >= 166:
+            mask |= cv2.inRange(image, (0, 85, 80), (center - 166, 255, 255))
+        return mask, False
+    # An inverted overlay should have a dominant tinted background on all
+    # sides. A white app panel on a mostly white street map isn't evidence.
+    if saturated.mean() > 0.02 or not 0.08 < (value >= 235).mean() < 0.65:
+        return None
+    for side in (sample[:6], sample[-6:], sample[:, :6], sample[:, -6:]):
+        if not (np.median(side[:, :, 1]) >= 25 and 140 < np.median(side[:, :, 2]) < 230):
+            return None
+    return cv2.inRange(cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV), (0, 0, 232), (179, 40, 255)), True
+
+
+def _gray_overlay(rgb, sample):
+    """Require two distinct midtones and a brighter closed stroke."""
+    gray = cv2.cvtColor(sample, cv2.COLOR_RGB2GRAY)
+    hist = np.bincount(gray.ravel(), minlength=256)
+    peaks = np.convolve(hist, np.ones(5), mode="same")
+    ground = 4 + int(peaks[4:40].argmax())
+    fill = ground + 28 + int(peaks[ground + 28:125].argmax())
+    if peaks[ground] < 0.12 * gray.size or peaks[fill] < 0.065 * gray.size:
+        return None
+    if np.count_nonzero(gray > fill + 35) > gray.size * 0.12:
+        return None
+    image = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    stroke = cv2.threshold(image, fill + 20, 255, cv2.THRESH_BINARY)[1]
+    support = cv2.threshold(image, fill - 0.30 * (fill - ground), 255, cv2.THRESH_BINARY)[1]
+    return stroke, support, cv2.inRange(image, fill - 6, fill + 6)
+
+
+def _dark_chroma(rgb, sample):
+    """A dark basemap may show only a colored outline or translucent streets."""
+    hue, sat, value = cv2.split(sample)
+    cutoff = max(115, int(np.median(sat)) + 35)
+    selected = (sat >= cutoff) & (value >= 80)
+    if not 0.008 < selected.mean() < 0.5 or _single_hue(hue[selected]) is None:
+        return None
+    return cv2.inRange(cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV), (0, cutoff, 80), (179, 255, 255))
+
+
+def overlay_mask(rgb: np.ndarray) -> np.ndarray | None:
+    """Return a supported mask, or defer the entire decision to the model."""
+    h, w = rgb.shape[:2]
+    if min(h, w) < 192 or max(h, w) > 2.3 * min(h, w):
+        return None
+    step = max(1, max(w, h) // 320)
+    sample = np.ascontiguousarray(rgb[::step, ::step])
+    hsv = cv2.cvtColor(sample, cv2.COLOR_RGB2HSV)
+    dark = max(cv2.mean(sample)[:3]) < 95
+    radius = max(1, round(min(h, w) / 550))
+    midtone = None
+    inverted = False
+    if dark:
+        gray = _gray_overlay(rgb, sample)
+        if gray is None:
+            source = _dark_chroma(rgb, hsv)
+            if source is None:
+                return None
+            evidence = source
+            radius = max(2, round(min(h, w) / 150))
+        else:
+            source, evidence, midtone = gray
+    else:
+        light = _light_overlay(rgb, hsv)
+        if light is None:
+            return None
+        evidence, inverted = light
+        # Remove stray labels before closing narrow streets crossing the fill.
+        source = cv2.morphologyEx(evidence, cv2.MORPH_OPEN, np.ones((2 * radius + 1,) * 2, np.uint8))
+        radius = max(5 if inverted else 3, radius)
+
+    closed = cv2.morphologyEx(source, cv2.MORPH_CLOSE, np.ones((2 * radius + 1,) * 2, np.uint8))
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contours = sorted(contours, key=cv2.contourArea, reverse=True)
+    if not contours or cv2.contourArea(contours[0]) < 0.04 * w * h:
+        return None
+    minimum = max(0.0005 * w * h, (0.025 if dark else 0.005) * cv2.contourArea(contours[0]))
+    retained = [c for c in contours if cv2.contourArea(c) >= minimum]
+    if inverted:
+        # Brand chips on shaded maps are small, solid white rectangles.
+        retained = [
+            c for c in retained
+            if cv2.contourArea(c) >= 0.05 * cv2.contourArea(contours[0])
+            or cv2.contourArea(c) < 0.75 * np.prod(cv2.boundingRect(c)[2:])
+        ]
+    if not retained or len(retained) > 6:
+        return None
+    region = cv2.drawContours(np.zeros_like(source), retained, -1, 255, -1)
+    area = cv2.countNonZero(region)
+    if not 0.05 * w * h < area < 0.75 * w * h:
+        return None
+    if any(np.count_nonzero(edge) > 0.1 * len(edge) for edge in (region[0], region[-1], region[:, 0], region[:, -1])):
+        return None
+    support = cv2.countNonZero(region & evidence)
+    if dark and midtone is None:
+        # Sparse strokes must actually follow the recovered perimeter.
+        edge = region ^ cv2.erode(region, np.ones((3, 3), np.uint8))
+        nearby = cv2.dilate(evidence, np.ones((2 * max(2, radius // 2) + 1,) * 2, np.uint8))
+        if support < 0.93 * cv2.countNonZero(evidence) or cv2.countNonZero(edge & nearby) < 0.80 * cv2.countNonZero(edge):
+            return None
+    elif support < 0.84 * area or support < 0.68 * cv2.countNonZero(evidence):
+        return None
+    if midtone is not None:
+        if cv2.countNonZero(region & midtone) < 0.28 * area:
+            return None
+        region = cv2.erode(region, np.ones((3, 3), np.uint8))
+    return region.astype(bool)

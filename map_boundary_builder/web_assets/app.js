@@ -802,7 +802,8 @@ function scheduleGenerationRuntimePrewarm(options = {}) {
     }
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     generationRuntimePrewarmAbortController = controller;
-    generationRuntimePrewarm = fetch("/api/health?warm=ocr", {
+    // Wake the container without competing with the upload for inference time.
+    generationRuntimePrewarm = fetch("/api/health", {
       cache: "no-store",
       ...(controller ? { signal: controller.signal } : {}),
     })
@@ -1572,13 +1573,13 @@ function connectEvents(runId) {
   eventSource.addEventListener("update", async (message) => {
     const event = JSON.parse(message.data);
     applyEvent(event);
-      if (event.status === "complete") {
-        eventSource.close();
-        stopEstimatedProgress();
-        await loadArtifacts(runId);
-        markAllProgressStepsDone();
-        updateRunButton();
-      }
+    if (event.status === "complete") {
+      eventSource.close();
+      stopEstimatedProgress();
+      await loadArtifacts(runId, event.result);
+      markAllProgressStepsDone();
+      updateRunButton();
+    }
     if (event.status === "needs_city") {
       eventSource.close();
       stopEstimatedProgress();
@@ -1898,8 +1899,8 @@ function defaultProgressNote(status, stepKey) {
   return stepStates.get(step.key)?.message || step.running;
 }
 
-async function loadArtifacts(runId) {
-  const status = await fetchJson(`/api/runs/${runId}`);
+async function loadArtifacts(runId, result) {
+  const status = result ?? await fetchJson(`/api/runs/${runId}`);
   latestRunId = status.id || runId;
   latestRunStatus = status.status === "complete" ? "completed" : status.status || latestRunStatus;
   latestRunSummary = status.summary || null;
@@ -1917,7 +1918,7 @@ async function loadArtifacts(runId) {
     updateImagePane();
   }
   if (artifacts.geojson) {
-    latestGeojson = await fetchJson(artifacts.geojson);
+    latestGeojson = status.geojson ?? await fetchJson(artifacts.geojson);
     updateGeojsonPane(latestGeojson);
     downloadLink.href = artifacts.geojson;
     setGeojsonDownloadName(downloadLink, historyTitle(status));

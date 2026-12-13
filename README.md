@@ -12,12 +12,11 @@ decode ───┤                        ├─ locate → georeference → ex
           └─ read labels ──────────┘
 ```
 
-1. **Segment.** A single packaged ONNX model (`boundary_v1`, ~24.6 MB, trained on
-   domain-randomized synthetic maps) predicts the service-area mask for any
-   color, style, or provider — fills, translucent overlays, outline-only
-   boundaries, dashed strokes, dark and light basemaps. A color-agnostic LAB
-   clustering fallback covers the rare degenerate model output. There are no
-   per-provider color rules.
+1. **Segment.** The extractor traces distinct overlays at native resolution.
+   It checks color consistency, coverage, stroke closure and perimeter support
+   before accepting a region. Ambiguous images and explicit guidance use
+   the packaged ONNX model (`boundary_v1`, ~24.6 MB). LAB clustering covers
+   degenerate predictions.
 2. **Locate.** OCR reads map labels (RapidOCR/ONNX, with local Tesseract as a
    CLI fallback). The first fit uses local OpenStreetMap data. When there
    is no city hint and the fit fails, an index of bundled place names
@@ -69,7 +68,7 @@ steer which region is selected when a screenshot contains several candidates.
 
 ## Runtime settings
 
-The model and OCR run concurrently. The default thread counts share the
+Segmentation and OCR run concurrently. The default thread counts share the
 available CPUs, accounting for affinity and Linux cgroup v2 quotas. Set
 `MAP_BOUNDARY_MODEL_THREADS` or `MAP_BOUNDARY_OCR_THREADS` to tune them for a
 specific deployment. The summary reports `segment_s` and `ocr_s` separately.
