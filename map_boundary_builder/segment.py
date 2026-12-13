@@ -120,7 +120,12 @@ def segment_image(
         mask = overlay_mask(rgb)
         if mask is None:
             mask = contrast_overlay(rgb)
-        result = _overlay_result(mask, simplify_px, "overlay")
+        if mask is None:
+            # Preserve small corners on compact outlined maps.
+            tolerance = min(simplify_px, max(1.5, min(rgb.shape[:2]) / 250))
+            result = _overlay_result(_isolated_outline(rgb), tolerance, "stroke")
+        else:
+            result = _overlay_result(mask, simplify_px, "overlay")
         if result is not None:
             return result
     model_result = _model_segmentation(
@@ -227,6 +232,98 @@ def _model_segmentation(
         confidence=round(confidence, 3),
         diagnostics=diagnostics,
     )
+
+
+def _bridge_stroke(stroke: np.ndarray, contour: np.ndarray) -> bool:
+    """Close one short interruption between the two tips of a single stroke."""
+    # A contour around an open line doubles back at its ends. Simplify
+    # beyond the pen width so that these turns survive antialiasing.
+    length = cv2.arcLength(contour, True)
+    width = 2 * cv2.countNonZero(stroke) / length
+    points = cv2.approxPolyDP(contour, max(2.5, width * 1.6), True)[:, 0].astype(float)
+    if len(points) < 8:
+        return False
+    sides = np.roll(points, 1, axis=0) - points
+    sides /= np.linalg.norm(sides, axis=1, keepdims=True)
+    tips = points[(sides * -np.roll(sides, -1, axis=0)).sum(axis=1) > 0.88].astype(int)
+    if len(tips) != 2 or np.linalg.norm(tips[1] - tips[0]) > length * 0.025:
+        return False
+    cv2.line(stroke, tips[0], tips[1], 255, max(1, round(width)))
+    return True
+
+
+def _isolated_outline(rgb: np.ndarray) -> np.ndarray | None:
+    """Recover a thin, mostly continuous boundary on a muted street map."""
+    h, w = rgb.shape[:2]
+    if min(h, w) < 176 or max(h, w) > 3000:
+        return None
+    step = max(1, max(h, w) // 192)
+    sample = rgb[::step, ::step]
+    if np.mean(np.ptp(sample, axis=2) < 28) < 0.85:
+        return None
+    ground = int(np.median(sample))
+    if 90 < ground < 165:
+        return None
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    if ground < 128:
+        gray = cv2.bitwise_not(gray)
+        ground = 255 - ground
+    # Compression can fragment the darkest part of the stroke. Stop
+    # lowering contrast before ordinary pale roads dominate the mask.
+    # Thin strokes on thumbnails have fewer fully covered pixels.
+    decrement = 10 if min(h, w) < 320 else 20
+    for contrast in range(100, 59, -decrement):
+        ink = cv2.inRange(gray, 0, ground - contrast)
+        if not min(h, w) < cv2.countNonZero(ink) < 0.14 * ink.size:
+            continue
+        closed = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        # Keep the thin line separate from labels, pins and solid UI panels.
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(closed)
+        _, _, widths, heights, counts = stats[1:].T
+        boxes = widths * heights
+        candidates = np.flatnonzero(
+            (boxes >= 0.10 * h * w)
+            & (np.minimum(widths, heights) >= min(h, w) * 0.25)
+            & (counts <= 0.09 * boxes)
+        )
+        # Multiple large strokes may mean a multi-zone map. Let the
+        # model interpret them instead of arbitrarily taking the largest.
+        if len(candidates) != 1:
+            continue
+        index = candidates[0] + 1
+        x, y, width, height, count = map(int, stats[index])
+        box = width * height
+        crop = np.s_[y:y + height, x:x + width]
+        stroke = (labels[crop] == index).astype(np.uint8) * 255
+        contours, _ = cv2.findContours(stroke, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        contour = contours[0]
+        if cv2.contourArea(contour) < 0.20 * box:
+            if not _bridge_stroke(stroke, contour):
+                continue
+            contours, _ = cv2.findContours(stroke, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            contour = contours[0]
+        area = cv2.contourArea(contour)
+        if not 0.30 * box < area < 0.89 * box:
+            continue
+        length = cv2.arcLength(contour, True)
+        if area < 0.018 * length**2 or area > 0.965 * cv2.contourArea(cv2.convexHull(contour)):
+            continue
+        region = cv2.drawContours(np.zeros_like(stroke), [contour], 0, 255, -1)
+        # Road webs and attached branches leave ink deep in the interior.
+        pen_width = count / length
+        inset = max(1, round(pen_width * 1.7))
+        core = cv2.erode(region, np.ones((2 * inset + 1,) * 2, np.uint8), borderValue=0)
+        if cv2.countNonZero(core & stroke) > 0.04 * count:
+            continue
+        # A real basemap has intermediate tones inside the outline.
+        tones = cv2.inRange(gray[crop], ground - contrast + 1, ground - 15)
+        if cv2.countNonZero(core & tones) < 0.01 * area:
+            continue
+        inset = round(pen_width * 0.42)
+        mask = np.zeros((h, w), bool)
+        mask[crop] = cv2.erode(region, np.ones((2 * inset + 1,) * 2, np.uint8), borderValue=0)
+        return mask
+    return None
 
 
 def _stroke_candidates(rgb: np.ndarray, mask: np.ndarray | None):

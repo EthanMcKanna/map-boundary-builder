@@ -364,19 +364,28 @@ def _fit_roads(rgb, labels, city, *, mixed):
 
 def fit_window(
     rgb: np.ndarray, labels: tuple[OcrLabel, ...], city: str | None,
-    window: tuple[int, int, int, int],
+    window: tuple[int, int, int, int], *, outline: bool = False,
 ) -> GeoreferenceResult | None:
     """Register the visible streets, keeping the original image coordinate system."""
     x, y, w, h = window
     frame = rgb[y:y + h, x:x + w]
-    # On pale maps a road can change contrast at the boundary of a dark fill.
-    mixed = frame[::16, ::16].mean() > 128
+    # On pale maps a road can change contrast at the boundary of a dark
+    # fill. Inside an unfilled outline the road polarity is usually uniform.
+    mixed = not outline and frame[::16, ::16].mean() > 128
+    scale = 1
     fit = _fit_roads(frame, labels, city, mixed=mixed)
-    if fit is None or fit.road_match is None or fit.road_match.tie_points < 7:
+    if outline and fit is None and min(w, h) >= 112 and max(w, h) < 360:
+        # At low resolution the fixed-width stroke filter can pick up
+        # adjacent streets. Resample once and undo the scale below.
+        scale = 2
+        enlarged = cv2.resize(frame, (scale * w, scale * h), interpolation=cv2.INTER_LINEAR)
+        fit = _fit_roads(enlarged, labels, city, mixed=True)
+    if fit is None or fit.road_match is None or fit.road_match.tie_points < (9 if outline else 7):
         return None
     height, width = rgb.shape[:2]
     transform = replace(
         fit.transform,
+        meters_per_pixel=fit.transform.meters_per_pixel * scale,
         origin_x_ratio=(x + (w - 1) / 2) / width,
         origin_y_ratio=(y + (h - 1) / 2) / height,
     )
