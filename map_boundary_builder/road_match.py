@@ -17,8 +17,8 @@ from .ocr import OcrLabel
 from .osm_roads import RoadMatchResult
 
 ATLAS = resources.files("map_boundary_builder").joinpath("road_atlas.npz")
-GRID = 192
-PAD = 12
+GRID = 128
+PAD = 8
 
 
 @dataclass(frozen=True)
@@ -136,12 +136,19 @@ def _correlate(city, spectrum, w, h):
     return cv2.divide(scores, energy, dtype=cv2.CV_32F)
 
 
-def _search(features, cities):
+def _search(features, cities, *, wide=False):
     # Compare all translations in one correlation map per scale. Penalize
     # small templates where an accidental agreement is more likely.
     reduced = cv2.resize(features, _size(features.shape, 192), interpolation=cv2.INTER_AREA)
     peaks = []
-    for span in np.geomspace(22, 144, 25):
+    spans = np.geomspace(15, 96, 25)
+    if wide:
+        # Focus the overview search on larger templates. Tiny windows
+        # admit spurious peaks on coastlines and repetitive street grids.
+        spans = np.geomspace(21, 126, 22)
+    elif len(cities) == 1:
+        spans = np.append(spans, [104, 112, 121, 130, 140])
+    for span in spans:
         w, h = _size(features.shape, span)
         template = _smooth(reduced, (w, h), 0.65)
         if template.std() < 0.1:
@@ -166,7 +173,7 @@ def _search(features, cities):
                 if other > score - 0.10:
                     peaks.append(Peak(city, other, u + w / 2 - PAD, v + h / 2 - PAD, max(w, h)))
                 peaks.append(Peak(city, score, x + w / 2 - PAD, y + h / 2 - PAD, max(w, h)))
-    peaks.sort(key=lambda p: p.score * min(1, p.span / 52), reverse=True)
+    peaks.sort(key=lambda p: p.score * min(1, p.span / 35), reverse=True)
     candidates = []
     for p in peaks:
         if not (0 < p.x < GRID and 0 < p.y < GRID):
@@ -303,24 +310,36 @@ def _candidates(labels: tuple[OcrLabel, ...], city: str | None) -> list[str]:
 def fit_roads(
     rgb: np.ndarray, labels: tuple[OcrLabel, ...], city: str | None,
 ) -> GeoreferenceResult | None:
+    return _fit_roads(rgb, labels, city, mixed=False)
+
+
+def _fit_roads(rgb, labels, city, *, mixed):
     height, width = rgb.shape[:2]
     if min(height, width) < 192 or min(height, width) < 0.4 * max(width, height):
         return None
     candidates = _candidates(labels, city)
     if not candidates:
         return None
-    features = _features(rgb)
+    features = _features(rgb, mixed=mixed)
     if np.count_nonzero(features >= 5) < features.size * 0.015:
         return None
-    matches = [_refine(features, p) for p in _search(features, candidates)]
+    matches = [_refine(features, p) for p in _search(features, candidates, wide=mixed)]
     if not matches:
         return None
     matches.sort(key=lambda match: match[0].score, reverse=True)
     peak, reference, target, origin, step, samples = matches[0]
     # Global correlation alone can be dominated by one highway or a coast.
     # Require spatial support and reject near-ties with another placement.
-    if len(matches) > 1 and peak.score - matches[1][0].score < 0.07:
-        return None
+    for other, *_ in matches[1:]:
+        if peak.score - other.score >= 0.07:
+            break
+        # Adjacent coarse zooms can converge on the same set of streets.
+        # Count distinct solutions, including any third competing location.
+        if (
+            peak.city != other.city or abs(peak.span - other.span) > 0.02 * peak.span
+            or np.hypot(peak.x - other.x, peak.y - other.y) > 0.01 * peak.span
+        ):
+            return None
     aligned = _align_patches(peak, reference, target, origin, step, rgb.shape[:2])
     if aligned is None:
         return None
@@ -341,6 +360,27 @@ def fit_roads(
             return None
         peak = replace(peak, score=check.score)
     return _registration(peak, errors, samples, width, height)
+
+
+def fit_window(
+    rgb: np.ndarray, labels: tuple[OcrLabel, ...], city: str | None,
+    window: tuple[int, int, int, int],
+) -> GeoreferenceResult | None:
+    """Register the visible streets, keeping the original image coordinate system."""
+    x, y, w, h = window
+    frame = rgb[y:y + h, x:x + w]
+    # On pale maps a road can change contrast at the boundary of a dark fill.
+    mixed = frame[::16, ::16].mean() > 128
+    fit = _fit_roads(frame, labels, city, mixed=mixed)
+    if fit is None or fit.road_match is None or fit.road_match.tie_points < 7:
+        return None
+    height, width = rgb.shape[:2]
+    transform = replace(
+        fit.transform,
+        origin_x_ratio=(x + (w - 1) / 2) / width,
+        origin_y_ratio=(y + (h - 1) / 2) / height,
+    )
+    return replace(fit, transform=transform, road_match=replace(fit.road_match, transform=transform))
 
 
 def _registration(peak, errors, samples, width, height):
@@ -388,7 +428,7 @@ def refine_label_fit(rgb: np.ndarray, fit: GeoreferenceResult) -> GeoreferenceRe
 
     meters = resolution * len(_tile(seed.city)) / GRID
     span = max(w, h) * seed.meters_per_pixel / meters
-    if not 24 <= span <= GRID + 2 * PAD:
+    if not 16 <= span <= GRID + 2 * PAD:
         return fit
     x, y = lonlat_to_mercator(*pixel_to_lonlat((w - 1) / 2, (h - 1) / 2, w, h, seed))
     cx, cy = lonlat_to_mercator(*entries[seed.city]["center"])

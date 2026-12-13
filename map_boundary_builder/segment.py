@@ -244,7 +244,7 @@ def _stroke_candidates(rgb: np.ndarray, mask: np.ndarray | None):
     for index in ids[np.argsort(counts[ids])[::-1][:14]]:
         value = int(colors[index])
         ink = (packed == value).astype(np.uint8)
-        if band is not None and cv2.countNonZero(ink & band) < 0.40 * counts[index]:
+        if band is not None and cv2.countNonZero(ink & band) < 0.22 * counts[index]:
             continue
         if cv2.countNonZero(cv2.erode(ink, np.ones((3, 3), np.uint8))) > 0.25 * counts[index]:
             continue
@@ -255,17 +255,31 @@ def _stroke_candidates(rgb: np.ndarray, mask: np.ndarray | None):
         yield (value >> 16, (value >> 8) & 255, value & 255)
 
 
+def _stroke_masks(rgb: np.ndarray, mask: np.ndarray | None):
+    for color in _stroke_candidates(rgb, mask):
+        yield cv2.inRange(rgb, color, color), False
+    if mask is None:
+        return
+    # Compression and antialiasing split a pen stroke across many RGB
+    # values. Pool only rare, high-contrast ink on a light or dark map.
+    sample = rgb[::4, ::4]
+    low, high = sample.min(axis=2), sample.max(axis=2)
+    if low.mean() < 132 and 0.001 < np.mean(low >= 165) < 0.06:
+        yield cv2.inRange(rgb, (165, 165, 165), (255, 255, 255)), True
+    if low.mean() > 150 and 0.001 < np.mean(high <= 112) < 0.06:
+        yield cv2.inRange(rgb, (0, 0, 0), (112, 112, 112)), True
+
+
 def _trace_outline(rgb: np.ndarray, mask: np.ndarray | None) -> np.ndarray | None:
     """Bridge dashed or obscured outlines only with evidence around the whole loop."""
     h, w = rgb.shape[:2]
     if min(h, w) < 240 or max(h, w) > 2400:
         return None
-    for color in _stroke_candidates(rgb, mask):
-        ink = cv2.inRange(rgb, color, color)
+    for ink, pooled in _stroke_masks(rgb, mask):
         count = cv2.countNonZero(ink)
         if count < min(h, w) * 1.6:
             continue
-        for radius in (3, 16):
+        for radius in (3, 7, 16):
             kernel = np.ones((2 * radius + 1,) * 2, np.uint8)
             expanded = cv2.dilate(ink, kernel)
             loops, _ = cv2.findContours(expanded, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -299,7 +313,18 @@ def _trace_outline(rgb: np.ndarray, mask: np.ndarray | None) -> np.ndarray | Non
                 continue
             if mask is not None:
                 overlap = np.count_nonzero(proposal & mask) / np.count_nonzero(proposal | mask)
-                if overlap < 0.60 and not (overlap > 0.45 and fraction > 0.8 and support > 0.9):
+                if pooled or overlap < 0.45:
+                    # A complete loop can recover a missing lobe of a weak
+                    # prediction. Reject borders, round badges and road webs.
+                    area = cv2.contourArea(contours[0])
+                    solidity = area / cv2.contourArea(cv2.convexHull(contours[0]))
+                    if (
+                        overlap < 0.28 or fraction < 0.75 or support < 0.97
+                        or not 0.55 < solidity < 0.95 or area < 0.07 * w * h
+                        or np.any(points == 0) or np.any(points == [w - 1, h - 1])
+                    ):
+                        continue
+                elif overlap < 0.60 and not (fraction > 0.8 and support > 0.9):
                     continue
             else:
                 # With no model support, reject frames, circular viewports,

@@ -189,3 +189,55 @@ def test_registration_uses_the_center_of_the_pixel_grid():
     corner = lonlat_to_mercator(*pixel_to_lonlat(0, 0, 640, 480, fit.transform))
     origin = lonlat_to_mercator(*entries["Dallas"]["center"])
     np.testing.assert_allclose(np.subtract(corner, origin), np.array([-319.5, 239.5]) * resolution)
+
+
+@pytest.mark.parametrize("city", ["San Diego", "Denver", "Atlanta"])
+def test_bottom_sheet_registration_preserves_full_image_origin(city):
+    from map_boundary_builder.georef_transform import pixel_to_lonlat
+
+    image = _map(city)
+    h, w = image.shape[:2]
+    screen = np.zeros((1105, w, 3), np.uint8)
+    screen[:h] = image
+    cv2.putText(screen, "Back", (24, h + 75), 0, 0.9, (255, 255, 255), 2)
+    window = pipeline._road_window(screen, pipeline.PipelineOptions())
+    assert window is not None and abs(window[3] - h) < 8
+    fit = road_match.fit_window(screen, (), None, window)
+    assert fit is not None and fit.transform.city == city
+    assert fit.road_match.transform == fit.transform
+    resolution, entries = road_match._metadata()
+    center = lonlat_to_mercator(*entries[city]["center"])
+    actual = pixel_to_lonlat((w - 1) / 2, (h - 1) / 2, w, len(screen), fit.transform)
+    np.testing.assert_allclose(
+        np.subtract(lonlat_to_mercator(*actual), center), np.array([-120, -39.5]) * resolution, atol=65,
+    )
+    assert pipeline._road_window(screen, pipeline.PipelineOptions(min_control_points=5)) is None
+    assert pipeline._road_window(screen, pipeline.PipelineOptions(seed_point=(90, 170))) is None
+
+
+def test_overview_merges_converged_zooms_and_preserves_explicit_city():
+    image = _map("Phoenix")
+    h, w = image.shape[:2]
+    # Gray roads outside the overlay become bright roads inside it.
+    bright = np.where(image > 35, 225, 250).astype(np.uint8)
+    bright[65:530, 95:600] = np.where(image[65:530, 95:600] > 35, (51, 175, 255), (0, 101, 243))
+    overview = np.pad(bright, ((235, 235), (293, 293), (0, 0)), constant_values=245)
+    window = pipeline._road_window(overview, pipeline.PipelineOptions())
+    assert window is not None
+    result = road_match.fit_window(overview, (), None, window)
+    assert result is not None and result.transform.city == "Phoenix"
+    assert result.transform.meters_per_pixel == pytest.approx(655 * 32 / w, rel=0.01)
+    assert road_match.fit_window(overview, (), "Dallas", window) is None
+
+
+def test_third_competitor_still_blocks_a_duplicate_peak(monkeypatch):
+    image = _map("Phoenix")
+    peaks = [
+        road_match.Peak("Phoenix", 0.82, 55, 64, 52),
+        road_match.Peak("Phoenix", 0.81, 55, 64, 52),
+        road_match.Peak("Dallas", 0.80, 55, 64, 52),
+    ]
+    monkeypatch.setattr(road_match, "_search", lambda *a, **kw: peaks)
+    monkeypatch.setattr(road_match, "_refine", lambda _, p: (p, None, None, None, None, 100))
+    monkeypatch.setattr(road_match, "_align_patches", lambda *a: pytest.fail("ambiguous solution"))
+    assert road_match.fit_roads(image, (), None) is None
