@@ -19,6 +19,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Callable, Literal
 
+import cv2
 import numpy as np
 from PIL import features
 
@@ -196,7 +197,7 @@ def _run(
             if (
                 opts.seed_point is None and opts.target_rgb is None
                 and opts.model_path is None and opts.model_threshold is None
-                and _unsupported_map(extraction, labels)
+                and _unsupported_map(extraction, labels, rgb)
             ):
                 return _failed_result(
                     "no_boundary_found",
@@ -279,11 +280,41 @@ def _extract(
     return extraction, labels, extraction_error
 
 
-def _unsupported_map(extraction: ExtractionResult, labels: tuple[OcrLabel, ...]) -> bool:
+def _photographic_background(rgb: np.ndarray) -> bool:
+    """Detect continuous-tone scenes without a dominant map palette.
+
+    Applied only to unguided, low-evidence model masks with almost no text.
+    Ignore black margins and white page backgrounds in the color histogram.
+    """
+    h, w = rgb.shape[:2]
+    sample = rgb[::max(1, round(h / 170)), ::max(1, round(w / 170))]
+    _, sat, value = cv2.split(cv2.cvtColor(sample, cv2.COLOR_RGB2HSV))
+    visible = (value > 14) & ((value < 249) | (sat >= 8))
+    size = np.count_nonzero(visible)
+    if size < 0.5 * visible.size or np.count_nonzero(visible & (sat > 48)) < 0.25 * visible.size:
+        return False
+    colors = sample[visible].astype(np.uint16) >> 4
+    codes = (colors[:, 0] << 8) | (colors[:, 1] << 4) | colors[:, 2]
+    bins = np.bincount(codes, minlength=4096)
+    return bool(
+        bins.max() < 0.15 * size
+        and np.count_nonzero(bins >= max(3, visible.size * 0.0004)) >= 96
+        and np.partition(bins, -10)[-10:].sum() < 0.55 * size
+    )
+
+
+def _unsupported_map(
+    extraction: ExtractionResult, labels: tuple[OcrLabel, ...], rgb: np.ndarray | None = None,
+) -> bool:
     """A trip itinerary or small, diffuse prediction isn't evidence of coverage."""
     core = (extraction.diagnostics or {}).get("high_probability_fraction")
     if core is None:
         return False
+    if (
+        len(labels) <= 1 and core < 0.80 and rgb is not None
+        and not extraction.diagnostics.get("outline_refined") and _photographic_background(rgb)
+    ):
+        return True
     if core < 0.05 and extraction.coverage_ratio < 0.04:
         return True
     text = " ".join(label.text.casefold() for label in labels)

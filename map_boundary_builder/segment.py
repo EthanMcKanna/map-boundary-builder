@@ -25,7 +25,7 @@ from .extract import (
     mask_to_geometry,
     resolve_extraction_hints,
 )
-from .overlay import overlay_mask
+from .overlay import contrast_overlay, overlay_mask
 from .model_extract import (
     ModelExtractionConfig,
     load_onnx_session,
@@ -117,7 +117,10 @@ def segment_image(
         and extraction_hints.seed_point is None and extraction_hints.target_rgb is None
     )
     if automatic:
-        result = _overlay_result(overlay_mask(rgb), simplify_px, "overlay")
+        mask = overlay_mask(rgb)
+        if mask is None:
+            mask = contrast_overlay(rgb)
+        result = _overlay_result(mask, simplify_px, "overlay")
         if result is not None:
             return result
     model_result = _model_segmentation(

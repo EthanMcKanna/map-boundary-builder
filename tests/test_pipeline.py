@@ -467,3 +467,17 @@ def test_risk_legend_requires_multiple_levels_and_regions():
     assert not pipeline_module._unsupported_map(extraction, labels[1:])
     assert not pipeline_module._unsupported_map(extraction, labels[:-1])
     assert not pipeline_module._unsupported_map(replace(extraction, contour_count=1), labels)
+
+
+def test_photo_rejection_requires_weak_mask_and_no_label_support():
+    from dataclasses import replace
+
+    rgb = np.random.default_rng(98).integers(0, 240, (400, 400, 3), dtype=np.uint8)
+    # Broad distribution of colors with no dominant flat overlay.
+    rgb = rgb // 32 * 32
+    extraction = replace(fake_extraction(), diagnostics={"high_probability_fraction": 0.50})
+    assert pipeline_module._unsupported_map(extraction, (), rgb)
+    assert not pipeline_module._unsupported_map(extraction, tuple(fake_labels()), rgb)
+    assert not pipeline_module._unsupported_map(extraction, (), np.full_like(rgb, 95))
+    strong = replace(extraction, diagnostics={"high_probability_fraction": 0.94})
+    assert not pipeline_module._unsupported_map(strong, (), rgb)
