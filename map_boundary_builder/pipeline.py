@@ -28,6 +28,7 @@ from .georeference import (
     GeoreferenceResult,
     georeference_from_city_context,
     georeference_from_labels,
+    georeference_result_with_city,
     resolve_city_contexts,
 )
 from .image_io import is_svg_image, normalize_image_for_processing
@@ -164,9 +165,28 @@ def _run(
         height, width = rgb.shape[:2]
         summary.update(image_width=width, image_height=height)
 
+        road_fit = None
         if prior is None:
             emit("extract", 20, "Extracting boundary and reading labels")
-            extraction, labels, error = _extract(normalized, rgb, opts, timings)
+            preview = _use_road_preview(rgb, opts)
+            extraction, labels, error = _extract(normalized, rgb, opts, timings, preview=preview)
+            if preview and extraction is not None:
+                # A small image often retains a title but loses neighborhood
+                # labels. Only trust it with an independent road registration.
+                if extraction.style == "overlay":
+                    from .road_match import fit_roads
+
+                    start = time.monotonic()
+                    road_fit = fit_roads(rgb, labels, city)
+                    timings["road_preview_s"] = round(time.monotonic() - start, 3)
+                if (
+                    road_fit is None or road_fit.transform.confidence < 0.74
+                    or road_fit.transform.confidence * extraction.confidence < opts.min_confidence
+                ):
+                    road_fit = None
+                    start = time.monotonic()
+                    labels = _read_labels(normalized, rgb, opts, preview=False)
+                    timings["ocr_retry_s"] = round(time.monotonic() - start, 3)
             summary["ocr_label_count"] = len(labels)
             if extraction is None:
                 return _failed_result("no_boundary_found", str(error), summary=summary, labels=labels)
@@ -194,12 +214,38 @@ def _run(
             extraction=extraction, labels=labels, city=city,
             output_path=Path(output_path) if output_path is not None else None,
             debug_dir=debug, options=opts, summary=summary, timings=timings,
-            started=started, emit=emit, retry_ocr=prior is None and opts.allow_tesseract_fallback,
+            road_fit=road_fit, started=started, emit=emit, retry_ocr=prior is None and opts.allow_tesseract_fallback,
         )
+
+
+def _use_road_preview(rgb: np.ndarray, opts: PipelineOptions) -> bool:
+    height, width = rgb.shape[:2]
+    if (
+        max(width, height) < 720 or min(height, width) < 0.65 * max(width, height)
+        or opts.min_control_points > 3 or opts.min_confidence > 0.80
+        or opts.seed_point or opts.target_rgb or opts.model_path or opts.model_threshold
+    ):
+        return False
+    sample = rgb[::max(1, height // 96), ::max(1, width // 96)]
+    if np.mean(sample) >= 65 or np.mean(np.ptp(sample, axis=2) > 8) >= 0.10:
+        return False
+    low, high = np.percentile(sample[:, :, 1], [20, 90])
+    return bool(high - low >= 28)
+
+
+def _read_labels(path: Path, rgb: np.ndarray, opts: PipelineOptions, *, preview: bool) -> tuple[OcrLabel, ...]:
+    limits = {"rapidocr_max_dimension": 352, "rapidocr_detector_limit_type": "max"} if preview else {}
+    try:
+        return tuple(extract_ocr_labels_from_rgb(
+            str(path), rgb, allow_tesseract_fallback=False, cache=opts.ocr_cache, **limits,
+        ))
+    except Exception:
+        return ()
 
 
 def _extract(
     normalized_path: Path, rgb: np.ndarray, opts: PipelineOptions, timings: dict[str, float],
+    *, preview: bool = False,
 ) -> tuple[ExtractionResult | None, tuple[OcrLabel, ...], Exception | None]:
     stage_start = time.monotonic()
 
@@ -219,14 +265,7 @@ def _extract(
     with ThreadPoolExecutor(max_workers=1) as executor:
         extraction_future = executor.submit(segment)
         ocr_start = time.monotonic()
-        try:
-            labels = tuple(extract_ocr_labels_from_rgb(
-                str(normalized_path), rgb,
-                allow_tesseract_fallback=False,
-                cache=opts.ocr_cache,
-            ))
-        except Exception:
-            labels = ()
+        labels = _read_labels(normalized_path, rgb, opts, preview=preview)
         timings["ocr_s"] = round(time.monotonic() - ocr_start, 3)
         extraction_error: Exception | None = None
         try:
@@ -269,6 +308,7 @@ def _georeference_and_export(
     started: float,
     emit: ProgressCallback,
     retry_ocr: bool,
+    road_fit: GeoreferenceResult | None = None,
 ) -> PipelineResult:
     height, width = rgb.shape[:2]
     stage_start = time.monotonic()
@@ -323,7 +363,7 @@ def _georeference_and_export(
         # Complete the entire local fit before a single live request. A
         # per-request policy also reaches nested place and geocode workers.
         with local_lookups():
-            georeference = local_fit()
+            georeference = road_fit or local_fit()
             if georeference is None and options.min_control_points <= 3:
                 from .road_match import fit_roads
 
@@ -399,6 +439,18 @@ def _georeference_and_export(
             overlay_path=overlay_path,
         )
 
+    if not city and georeference.transform.city == "Inferred map area":
+        from .place_match import inferred_area_name
+
+        name = inferred_area_name(georeference.control_points)
+        if name:
+            georeference = georeference_result_with_city(georeference, name)
+    if extraction.style == "overlay" and georeference.control_points:
+        from .road_match import refine_label_fit
+
+        refinement_start = time.monotonic()
+        georeference = refine_label_fit(rgb, georeference)
+        timings["atlas_refine_s"] = round(time.monotonic() - refinement_start, 3)
     transform = georeference.transform
     combined_confidence = round(float(extraction.confidence) * float(transform.confidence), 3)
     summary["georeference"] = {

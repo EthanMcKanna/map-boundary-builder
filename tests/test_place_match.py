@@ -57,3 +57,18 @@ def test_place_consensus_without_city_uses_distinct_names_and_rejects_ambiguity(
 def test_diagonal_strip_of_labels_is_not_strong_rotation_evidence():
     rows = [(100 * i, -100 * i, 1200 * i, 1200 * i) for i in range(8)]
     assert _robust_similarity_fit_cached((500, None, 90, tuple(rows))) is None
+
+
+def test_inferred_name_requires_one_supported_area(monkeypatch):
+    area = ("city", "Central", -100, 32, -100.2, 31.8, -99.8, 32.2)
+    points = []
+    for i in range(6):
+        label = OcrLabel(str(i), i * 30, i * 10, 30, 18, 95)
+        place = place_match.GeocodeResult(str(i), -100 + i * .01, 32, str(i), None, .8)
+        points.append(place_match.ControlPoint(label, place))
+    monkeypatch.setattr(place_match, "_named_areas", lambda: (area,))
+    assert place_match.inferred_area_name(points) == "Central"
+    assert place_match.inferred_area_name(points[:3]) is None
+    neighbor = ("city", "Neighbor", -99.95, *area[3:])
+    monkeypatch.setattr(place_match, "_named_areas", lambda: (area, neighbor))
+    assert place_match.inferred_area_name(points) is None

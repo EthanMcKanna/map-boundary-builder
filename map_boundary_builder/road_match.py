@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from importlib import resources
 import json
@@ -11,8 +11,8 @@ import re
 import cv2
 import numpy as np
 
-from .georef_transform import GeoreferenceTransform, lonlat_to_mercator, mercator_to_lonlat
-from .georeference import GeoreferenceResult, confidence_from_fit
+from .georef_transform import GeoreferenceTransform, lonlat_to_mercator, mercator_to_lonlat, pixel_to_lonlat
+from .georeference import GeoreferenceResult, confidence_from_fit, residual_median_p90
 from .ocr import OcrLabel
 from .osm_roads import RoadMatchResult
 
@@ -240,6 +240,10 @@ def fit_roads(
     if aligned is None:
         return None
     peak, errors = aligned
+    return _registration(peak, errors, samples, width, height)
+
+
+def _registration(peak, errors, samples, width, height):
     resolution, entries = _metadata()
     x, y = lonlat_to_mercator(*entries[peak.city]["center"])
     factor = len(_tile(peak.city)) / GRID
@@ -260,4 +264,65 @@ def fit_roads(
     return GeoreferenceResult(
         transform=transform, control_points=[], residual_median_m=float(median), residual_p90_m=float(p90),
         road_match=RoadMatchResult(transform, peak.score, samples, tie_points=len(errors)),
+    )
+
+
+def refine_label_fit(rgb: np.ndarray, fit: GeoreferenceResult) -> GeoreferenceResult:
+    """Test a near-north-up label fit against a local window of independent road data."""
+    seed = fit.transform
+    h, w = rgb.shape[:2]
+    if (
+        fit.road_match is not None or len(fit.control_points) < 3
+        or abs(seed.rotation_radians) > 0.04 or min(h, w) < 0.45 * max(h, w)
+        or seed.meters_per_pixel <= 0
+    ):
+        return fit
+    resolution, entries = _metadata()
+    # Fits already accurate to a few native atlas cells have little to
+    # gain from the coarser patch grid, even with a single outlying label.
+    if seed.city not in entries or fit.residual_median_m < 4 * resolution:
+        return fit
+
+    meters = resolution * len(_tile(seed.city)) / GRID
+    span = max(w, h) * seed.meters_per_pixel / meters
+    if not 24 <= span <= GRID:
+        return fit
+    x, y = lonlat_to_mercator(*pixel_to_lonlat(w / 2, h / 2, w, h, seed))
+    cx, cy = lonlat_to_mercator(*entries[seed.city]["center"])
+    # Invert the atlas pixel-center convention in _registration.
+    center = GRID / 2 + 0.5 * resolution / meters
+    prior = Peak(seed.city, 0, center + (x - cx) / meters, center + (cy - y) / meters, span)
+    if not (0 < prior.x < GRID and 0 < prior.y < GRID):
+        return fit
+    peak, reference, target, origin, step, samples = _refine(_features(rgb), prior)
+    if peak.score < 0.55:
+        return fit
+    aligned = _align_patches(peak, reference, target, origin, step)
+    if aligned is None:
+        return fit
+    peak, errors = aligned
+    if (
+        len(errors) < 10 or abs(peak.span / span - 1) > 0.04
+        or np.hypot(peak.x - prior.x, peak.y - prior.y) > 0.025 * span
+    ):
+        return fit
+
+    # Check the original labels under the proposed transform. Keep residuals
+    # in label space; independently matched road patches are reported separately.
+    road = _registration(peak, errors, samples, w, h)
+    projected = [
+        lonlat_to_mercator(*pixel_to_lonlat(c.label.x, c.label.y, w, h, road.transform))
+        for c in fit.control_points
+    ]
+    offsets = np.subtract(projected, [c.mercator for c in fit.control_points])
+    median, p90 = residual_median_p90(np.linalg.norm(offsets, axis=1))
+    extent = np.hypot(w, h) * seed.meters_per_pixel
+    if median > 0.025 * extent or p90 > 0.055 * extent:
+        return fit
+    if median > fit.residual_median_m + 0.008 * extent or p90 > fit.residual_p90_m + 0.012 * extent:
+        return fit
+    transform = replace(road.transform, source=seed.source + "+atlas", confidence=seed.confidence)
+    return replace(
+        fit, transform=transform, residual_median_m=median, residual_p90_m=p90,
+        road_match=replace(road.road_match, transform=transform),
     )

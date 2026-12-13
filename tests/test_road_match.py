@@ -89,3 +89,52 @@ def test_empty_atlas_windows_cannot_outrank_roads(monkeypatch):
     road_match._mask_empty_windows(scores, "test", 4, 4)
     assert scores[0, 0] == scores[-1, -1] == -1
     assert cv2.minMaxLoc(scores)[3] == (6, 4)
+
+
+def test_local_refinement_corrects_scale_and_rejects_disagreement():
+    from dataclasses import replace
+
+    from map_boundary_builder.geocoder import GeocodeResult
+    from map_boundary_builder.georef_transform import pixel_to_lonlat
+    from map_boundary_builder.georeference import ControlPoint, GeoreferenceResult
+
+    rgb = _map("Phoenix")
+    h, w = rgb.shape[:2]
+    truth = road_match.fit_roads(rgb, (), None).transform
+    points = []
+    for x, y in ((90, 130), (540, 160), (340, 470), (600, 475)):
+        lon, lat = pixel_to_lonlat(x, y, w, h, truth)
+        label = OcrLabel(str(x), x, y, 35, 10, 98)
+        points.append(ControlPoint(label, GeocodeResult(label.text, lon, lat, label.text, None, 1)))
+    seed = replace(truth, meters_per_pixel=truth.meters_per_pixel * 1.025, source="labels")
+    fit = GeoreferenceResult(seed, points, 200, 300)
+    refined = road_match.refine_label_fit(rgb, fit)
+    assert refined.transform.meters_per_pixel == pytest.approx(truth.meters_per_pixel, rel=0.01)
+    assert refined.control_points == points
+    assert refined.road_match.tie_points >= 10
+    assert refined.residual_median_m < fit.residual_median_m
+    bad = replace(fit, control_points=[replace(c, label=replace(c.label, x=c.label.x + 200)) for c in points])
+    assert road_match.refine_label_fit(rgb, bad) is bad
+    rotated = replace(fit, transform=replace(seed, rotation_radians=0.2))
+    assert road_match.refine_label_fit(rgb, rotated) is rotated
+
+
+def test_preview_retries_at_full_resolution_without_road_support(tmp_path, monkeypatch):
+    rgb = np.full((800, 800, 3), 15, np.uint8)
+    rgb[180:640, 140:650] = 60
+    cv2.rectangle(rgb, (140, 180), (650, 640), (180, 180, 180), 2)
+    path = tmp_path / "blank.png"
+    Image.fromarray(rgb).save(path)
+    calls = []
+
+    def read(*args, **kwargs):
+        calls.append(kwargs.get("rapidocr_max_dimension"))
+        return []
+
+    monkeypatch.setattr(pipeline, "extract_ocr_labels_from_rgb", read)
+    monkeypatch.setattr(pipeline, "LOOKUP_SECONDS", 0)
+    monkeypatch.setattr(pipeline, "_road_search_fallback", lambda *args: None)
+    result = pipeline.run_pipeline(path, options=pipeline.PipelineOptions(allow_tesseract_fallback=False))
+    assert result.status == "needs_city"
+    assert calls[:2] == [352, None]
+    assert not pipeline._use_road_preview(rgb, pipeline.PipelineOptions(min_control_points=5))
