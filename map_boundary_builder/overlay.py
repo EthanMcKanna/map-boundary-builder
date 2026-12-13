@@ -93,8 +93,12 @@ def _center_stroke(rgb: np.ndarray, region: np.ndarray) -> np.ndarray:
     colors = rgb[y[:, valid], x[:, valid]].astype(np.int16)
     # Ignore antialiasing at the outermost pixel. Require a sustained,
     # consistent change relative to the local fill across most of the loop.
-    contrast = np.max(np.abs(colors[:-2] - colors[-1]), axis=2)
-    strong = (contrast >= 12).mean(axis=1) > 0.70
+    delta = colors[:-2] - colors[-1]
+    contrast = np.max(np.abs(delta), axis=2)
+    # A dense grid changes many pixels, but the changes have opposite
+    # signs on adjacent blocks. A pen stroke has a common color shift.
+    coherent = np.max(np.abs(np.median(delta, axis=1)), axis=1)
+    strong = ((contrast >= 12).mean(axis=1) > .70) & (coherent >= 12)
     width = int(np.count_nonzero(np.cumprod(strong))) + 1
     if width < 3 or width > 9 or strong[width:].any():
         return region
@@ -130,6 +134,21 @@ def bordered_fill(rgb: np.ndarray) -> np.ndarray | None:
     loop = max(loops, key=cv2.contourArea)
     area = cv2.contourArea(loop)
     _, _, width, height = cv2.boundingRect(loop)
+    if not gray_fill and area < .05 * w * h and width * height > .05 * w * h:
+        # A floating legend may clip a short section of the rim. A tinted
+        # interior can close that gap, provided the remaining ink follows
+        # the recovered perimeter almost everywhere.
+        r, g, b = cv2.split(rgb)
+        colored = cv2.max(cv2.max(r, g), b) - cv2.min(cv2.min(r, g), b)
+        joined = cv2.bitwise_or(ink, cv2.inRange(colored, 45, 255))
+        loops, _ = cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        loop = max(loops, key=cv2.contourArea)
+        area = cv2.contourArea(loop)
+        _, _, width, height = cv2.boundingRect(loop)
+        perimeter = cv2.drawContours(np.zeros_like(ink), [loop], 0, 255, 1)
+        adjacent = cv2.dilate(ink, np.ones((5, 5), np.uint8))
+        if cv2.countNonZero(perimeter & adjacent) < .80 * cv2.countNonZero(perimeter):
+            return None
     if not 0.05 * w * h < area < 0.75 * w * h or not 0.22 < area / (width * height) < 0.92:
         return None
     body = cv2.drawContours(np.zeros_like(ink), [loop], 0, 255, -1)
@@ -164,10 +183,22 @@ def overlay_mask(rgb: np.ndarray) -> np.ndarray | None:
     sample = np.ascontiguousarray(rgb[::step, ::step])
     hsv = cv2.cvtColor(sample, cv2.COLOR_RGB2HSV)
     dark = max(cv2.mean(sample)[:3]) < 95
+    color_fill = None
+    if np.median(hsv[:, :, 2]) < 85:
+        # A chromatic fill can have the same brightness histogram as a
+        # gray outline. Use hue when the interior has a single stable tint.
+        hue, sat, value = cv2.split(hsv)
+        vivid = (sat >= 105) & (value >= 94)
+        if .055 < vivid.mean() < .61 and (center := _single_hue(hue[vivid])) is not None:
+            color_fill = _hue_band(cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV), center, 12, 88, 78)
+            dark = True
     radius = max(1, round(min(h, w) / 550))
     midtone = None
     inverted = False
-    if dark:
+    if color_fill is not None:
+        source = evidence = color_fill
+        radius = max(3, radius)
+    elif dark:
         gray = _gray_overlay(rgb, sample)
         if gray is None:
             source = _dark_chroma(rgb, hsv)
@@ -295,6 +326,71 @@ def _shaded_phone_zone(rgb, sample):
     return _textured_fill(rgb, region)
 
 
+def _clear_zone(rgb, sample):
+    """Recover a pale cutout even when surrounding streets are brighter than the fill."""
+    hue, saturation, value = cv2.split(sample)
+    # The tint persists across roads while their brightness can vary sharply.
+    # Require a consistent hue on the surroundings and a separate neutral mode.
+    tinted = (saturation >= 24) & (saturation <= 85) & (value >= 145)
+    if not 0.32 < tinted.mean() < 0.88 or np.mean(saturation > 90) > 0.025:
+        return None
+    if _single_hue(hue[tinted]) is None:
+        return None
+    # Ignore the first few pixels of a card, where JPEG blends the
+    # surrounding interface into the tint.
+    inset = max(2, round(min(tinted.shape) * .03))
+    for rim in (tinted, tinted[inset:-inset, inset:-inset]):
+        sides = rim[:6], rim[-6:], rim[:, :6], rim[:, -6:]
+        if all(side.mean() >= .50 for side in sides):
+            break
+    else:
+        return None
+    pale = (saturation <= 16) & (value >= 180)
+    if not 0.08 < pale.mean() < 0.64:
+        return None
+    background = np.median(saturation[tinted])
+    foreground = np.median(saturation[pale])
+    if background - foreground < 22:
+        return None
+    image = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    level = int(np.median(value[pale]))
+    # Try the half-tint point first. If highlight clipping connects
+    # streets to the frame, require a stronger neutral interior.
+    for fraction, margin in ((.50, 30), (.34, 22)):
+        cutoff = int(foreground + fraction * (background - foreground))
+        evidence = cv2.inRange(image, (0, 0, level - margin), (179, cutoff, 255))
+        zone = _clear_interior(rgb, evidence)
+        if zone is not None:
+            return zone
+    return None
+
+
+def _clear_interior(rgb, evidence):
+    # A white corner card can be separated from the zone by less than one
+    # street width. Strip its continuous runs before closing narrow gaps.
+    vertical = np.minimum.accumulate(evidence, axis=0) | np.minimum.accumulate(evidence[::-1], axis=0)[::-1]
+    horizontal = np.minimum.accumulate(evidence, axis=1) | np.minimum.accumulate(evidence[:, ::-1], axis=1)[:, ::-1]
+    evidence[(vertical & horizontal) > 0] = 0
+    radius = max(3, round(min(rgb.shape[:2]) / 110))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
+    clean = cv2.morphologyEx(evidence, cv2.MORPH_OPEN, kernel)
+    clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    main = max(contours, key=cv2.contourArea)
+    x, y, w, h = cv2.boundingRect(main)
+    height, width = evidence.shape
+    area = cv2.contourArea(main)
+    if min(x, y, width - x - w, height - y - h) <= 0 or not 0.07 * evidence.size < area < 0.93 * w * h:
+        return None
+    region = cv2.drawContours(np.zeros_like(evidence), [main], -1, 255, -1)
+    support = cv2.countNonZero(evidence & region)
+    if support < 0.95 * cv2.countNonZero(region) or support < 0.78 * cv2.countNonZero(evidence):
+        return None
+    return _textured_fill(rgb, region, min_gradient=7)
+
+
 def contrast_overlay(rgb: np.ndarray) -> np.ndarray | None:
     """Isolate a dominant fill on a white sheet or a tinted dark basemap.
 
@@ -314,6 +410,10 @@ def contrast_overlay(rgb: np.ndarray) -> np.ndarray | None:
             return phone
     if h > 2.3 * w:
         return None
+    if np.mean((sat >= 24) & (value >= 145)) > 0.32:
+        zone = _clear_zone(rgb, sample)
+        if zone is not None:
+            return zone
     paper = np.mean((value >= 248) & (sat < 12)) > 0.40
     levels = None
     if not paper and np.mean((value >= 180) & (sat < 12)) > 0.45:
@@ -368,7 +468,7 @@ def contrast_overlay(rgb: np.ndarray) -> np.ndarray | None:
         offset = abs(int(np.bincount(ground).argmax()) - peak)
         if not 5 <= min(offset, 180 - offset) <= 24:
             return None
-    if pixels < (0.67 if paper else 0.85) * population:
+    if pixels < (0.58 if paper else 0.85) * population:
         return None
 
     saturation = int(np.median(sat[target]))
@@ -376,17 +476,25 @@ def contrast_overlay(rgb: np.ndarray) -> np.ndarray | None:
     if paper:
         if brightness < 217 or saturation < 65:
             return None
-        min_sat, min_value = max(44, saturation - 46), max(158, brightness - 70)
+        # Project onto the dominant ink direction, perpendicular to
+        # neutral gray. White paper, black print and gray roads contribute
+        # zero even if they change the brightness of the underlying fill.
+        ink = cv2.cvtColor(np.uint8([[[peak, 255, 255]]]), cv2.COLOR_HSV2RGB)[0, 0].astype(np.float32)
+        ink -= ink.mean()
+        ink *= 255 / (ink @ ink)
+        if levels is not None:
+            rgb = cv2.LUT(rgb, levels)
+        response = cv2.transform(rgb, ink[None])
+        evidence = cv2.inRange(response, .38 * saturation * brightness / 255, 255)
+        radius = max(2, round(min(h, w) / 140))
     else:
         if not 121 <= brightness <= 180 or saturation > 160:
             return None
         min_sat, min_value = max(55, saturation - 48), max(90, brightness - 50)
 
-    if levels is not None:
-        rgb = cv2.LUT(rgb, levels)
-    image = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-    evidence = _hue_band(image, peak, 9, min_sat, min_value)
-    radius = max(2, round(min(h, w) / 220))
+        image = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+        evidence = _hue_band(image, peak, 9, min_sat, min_value)
+        radius = max(2, round(min(h, w) / 220))
     opened = cv2.morphologyEx(evidence, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     closed = cv2.morphologyEx(opened, cv2.MORPH_CLOSE, np.ones((2 * radius + 1,) * 2, np.uint8))
     contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -403,7 +511,10 @@ def contrast_overlay(rgb: np.ndarray) -> np.ndarray | None:
         abs(x + width / 2 - w / 2) > 0.16 * w or abs(y + height / 2 - h / 2) > 0.16 * h
     ):
         return None
-    retained = [c for c in contours if cv2.contourArea(c) > 0.035 * area]
+    # Preserve detached zones while excluding small rectangular legend swatches.
+    retained = [c for c in contours if cv2.contourArea(c) > .035 * area or (
+        paper and .005 * area < cv2.contourArea(c) < .87 * np.prod(cv2.boundingRect(c)[2:])
+    )]
     if len(retained) > 4:
         return None
     region = cv2.drawContours(np.zeros_like(evidence), retained, -1, 255, -1)
@@ -414,7 +525,7 @@ def contrast_overlay(rgb: np.ndarray) -> np.ndarray | None:
     return _textured_fill(rgb, region)
 
 
-def _textured_fill(rgb, region):
+def _textured_fill(rgb, region, *, min_gradient=12):
     # A line, plot or solid-colored badge can also be contiguous.
     # Probe away from the outline for streets crossing the interior.
     interior = cv2.erode(region, np.ones((11, 11), np.uint8))
@@ -423,7 +534,7 @@ def _textured_fill(rgb, region):
         return None
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     gradient = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, np.ones((5, 5), np.uint8))
-    detail = cv2.threshold(gradient, 12, 255, cv2.THRESH_BINARY)[1]
+    detail = cv2.threshold(gradient, min_gradient, 255, cv2.THRESH_BINARY)[1]
     if cv2.countNonZero(interior & detail) < 0.045 * inner_area:
         return None
     return region.astype(bool)

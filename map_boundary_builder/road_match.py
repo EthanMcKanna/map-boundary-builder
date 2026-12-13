@@ -19,6 +19,7 @@ from .osm_roads import RoadMatchResult
 ATLAS = resources.files("map_boundary_builder").joinpath("road_atlas.npz")
 GRID = 128
 PAD = 8
+STREET_SIDE = 416
 
 
 @dataclass(frozen=True)
@@ -50,13 +51,21 @@ def _smooth(image, size, sigma):
     return cv2.GaussianBlur(resized.astype(np.float32), (5, 5), sigma)
 
 
-@lru_cache(maxsize=16)
-def _coarse(city: str) -> np.ndarray:
-    return np.pad(_smooth(_tile(city), (GRID, GRID), 0.65), PAD)
+@lru_cache(maxsize=32)
+def _coarse(city: str | tuple[str, int]) -> np.ndarray:
+    if isinstance(city, tuple):
+        name, zoom = city
+        tile = _tile(name)
+        center = len(tile) // 2
+        half = center // zoom
+        tile = tile[center - half:center + half, center - half:center + half]
+    else:
+        tile = _tile(city)
+    return np.pad(_smooth(tile, (GRID, GRID), 0.65), PAD)
 
 
-@lru_cache(maxsize=16)
-def _road_integral(city: str) -> np.ndarray:
+@lru_cache(maxsize=32)
+def _road_integral(city: str | tuple[str, int]) -> np.ndarray:
     return cv2.integral((_coarse(city) >= 1).astype(np.uint8))
 
 
@@ -105,8 +114,8 @@ def _size(shape, span):
     return round(w * ratio), round(h * ratio)
 
 
-@lru_cache(maxsize=16)
-def _atlas_statistics(city: str):
+@lru_cache(maxsize=32)
+def _atlas_statistics(city: str | tuple[str, int]):
     # The atlas is immutable. Reuse its frequency representation and window
     # statistics across scales and requests. Keep squared sums in float64
     # to avoid catastrophic cancellation in low-contrast neighborhoods.
@@ -134,7 +143,11 @@ def _query_spectrum(template):
 
 
 def _correlate(city, spectrum, w, h):
-    reference, total, squares = _atlas_statistics(city)
+    return _normalized_scores(_atlas_statistics(city), spectrum, w, h)
+
+
+def _normalized_scores(stats, spectrum, w, h, min_energy=1.0):
+    reference, total, squares = stats
     product = cv2.mulSpectrums(reference, spectrum, 0, conjB=True)
     rows = reference.shape[0] - h + 1
     correlation = cv2.idft(product, flags=cv2.DFT_SCALE, nonzeroRows=rows)
@@ -145,12 +158,12 @@ def _correlate(city, spectrum, w, h):
     sums = _window_sums(total, w, h)
     cv2.multiply(sums, sums, sums, scale=1.0 / (w * h))
     cv2.subtract(energy, sums, energy)
-    np.maximum(energy, 1.0, out=energy)
+    np.maximum(energy, min_energy, out=energy)
     cv2.sqrt(energy, energy)
     return cv2.divide(scores, energy, dtype=cv2.CV_32F)
 
 
-def _search(features, cities, *, wide=False, regional=False):
+def _search(features, cities, *, wide=False, regional=False, streets=False, inner=False, zoom=1):
     # Compare all translations in one correlation map per scale. Penalize
     # small templates where an accidental agreement is more likely.
     reduced = cv2.resize(features, _size(features.shape, 192), interpolation=cv2.INTER_AREA)
@@ -166,24 +179,32 @@ def _search(features, cities, *, wide=False, regional=False):
             spans = spans[spans >= GRID / 2]
     elif len(cities) == 1:
         spans = np.append(spans, [104, 112, 121, 130, 140])
+    if inner:
+        spans = spans[spans >= 42]
+    threshold = 0.19 if streets else 0.38
     for span in spans:
         w, h = _size(features.shape, span)
         template = _smooth(reduced, (w, h), 0.65)
+        if streets:
+            # Reduce the influence of broad coastlines and blank margins in
+            # the query. The reference spectra can still be shared by all modes.
+            template -= 0.6 * cv2.GaussianBlur(template, (0, 0), 2.5)
         if template.std() < 0.1:
             continue
         # For one known city the native matcher avoids transforming a
         # full atlas-sized query. Share the transform across global lookups.
         spectrum = _query_spectrum(template) if len(cities) > 1 else None
         for city in cities:
+            key = city if zoom == 1 else (city, zoom)
             if spectrum is None:
-                scores = cv2.matchTemplate(_coarse(city), template, cv2.TM_CCOEFF_NORMED)
+                scores = cv2.matchTemplate(_coarse(key), template, cv2.TM_CCOEFF_NORMED)
             else:
-                scores = _correlate(city, spectrum, w, h)
-            if scores.max() <= 0.38:
+                scores = _correlate(key, spectrum, w, h)
+            if scores.max() <= threshold:
                 continue
-            _mask_empty_windows(scores, city, w, h)
+            _mask_empty_windows(scores, key, w, h)
             _, score, _, (x, y) = cv2.minMaxLoc(scores)
-            if score > 0.38:
+            if score > threshold:
                 # Keep a competing location even at the very same zoom.
                 radius = max(3, round(span * 0.10))
                 scores[max(0, y-radius):y+radius+1, max(0, x-radius):x+radius+1] = -1
@@ -191,18 +212,24 @@ def _search(features, cities, *, wide=False, regional=False):
                 if other > score - 0.10:
                     peaks.append(Peak(city, other, u + w / 2 - PAD, v + h / 2 - PAD, max(w, h)))
                 peaks.append(Peak(city, score, x + w / 2 - PAD, y + h / 2 - PAD, max(w, h)))
-    peaks.sort(key=lambda p: p.score * min(1, p.span / 35), reverse=True)
+    size_penalty = 60 if streets else 35
+    peaks.sort(key=lambda p: p.score * min(1, p.span / size_penalty), reverse=True)
     candidates = []
     for p in peaks:
         if not (0 < p.x < GRID and 0 < p.y < GRID):
             continue
-        if p.score < peaks[0].score - 0.14:
+        if p.score < peaks[0].score - (0.35 if streets else 0.14):
             continue
         if all(q.city != p.city or max(abs(q.x - p.x), abs(q.y - p.y), abs(q.span - p.span)) > 0.10 * p.span
                for q in candidates):
             candidates.append(p)
             if len(candidates) == 3:
                 break
+    if zoom != 1:
+        # Restore coordinates in the native atlas before any verification.
+        mid = GRID / 2
+        return [replace(p, x=mid + (p.x - mid) / zoom, y=mid + (p.y - mid) / zoom,
+                        span=p.span / zoom) for p in candidates]
     return candidates
 
 
@@ -388,8 +415,226 @@ def _match_features(features, candidates, height, width, *, wide, regional=False
     return _registration(peak, errors, samples, width, height)
 
 
-def fit_region(rgb: np.ndarray, mask: np.ndarray, city: str | None) -> GeoreferenceResult | None:
-    """Match regional highways across a bordered fill, including the surrounding streets."""
+def overview_window(rgb: np.ndarray) -> tuple[int, int, int, int] | None:
+    """Find the usable street field on a filled map, excluding flat page margins."""
+    h, w = rgb.shape[:2]
+    if min(w, h) < 190 or min(w, h) < 0.38 * max(w, h):
+        return None
+    # Sample just enough pixels to detect a large tinted area, even on a
+    # small or dimmed JPEG. Preserve narrow features in the actual search.
+    sample = rgb[::max(1, h // 144), ::max(1, w // 192)]
+    gray = cv2.cvtColor(sample, cv2.COLOR_RGB2GRAY)
+    chroma = np.ptp(sample, axis=2)
+    ink = chroma > 72
+    # Dimmed close-ups may show a narrow highlight or a pale cutout.
+    # Keep the full road network around it for the higher-resolution search.
+    if _subdued(chroma):
+        rows = np.flatnonzero((gray > 30).mean(axis=1) > 0.65)
+        if len(rows) < len(gray) * 0.55:
+            return None
+        top = round(int(rows[0]) * h / len(gray))
+        bottom = round((int(rows[-1]) + 1) * h / len(gray))
+        return (0, top, w, bottom - top) if bottom - top >= 0.4 * w else None
+    if 0.045 < ink.mean() < 0.60 and np.mean(gray > 180) > 0.26:
+        rows = np.flatnonzero(((gray > 180) | ink).mean(axis=1) > 0.60)
+    elif 0.035 < np.mean(chroma > 34) < 0.65 and np.median(gray) < 112:
+        rows = np.flatnonzero((gray > 30).mean(axis=1) > 0.65)
+    else:
+        return None
+    if len(rows) < 0.45 * len(gray):
+        return None
+    top = round(int(rows[0]) * h / len(gray))
+    bottom = round((int(rows[-1]) + 1) * h / len(gray))
+    height = bottom - top
+    # Keep the long side within the atlas on wide maps and leave enough
+    # surrounding context to constrain zoom on tightly cropped maps.
+    if w > 1.32 * height:
+        cw, ch = min(w, round(1.20 * height)), round(0.87 * height)
+    else:
+        cw, ch = round(0.84 * w), round(0.84 * height)
+    if min(cw, ch) < 120 or min(cw, ch) < 0.45 * max(cw, ch):
+        return None
+    return (w - cw) // 2, top + (height - ch) // 2, cw, ch
+
+
+def _subdued(chroma):
+    return np.mean(chroma > 72) < 0.02 and np.mean(chroma > 24) > 0.35
+
+
+def _street_field(frame, *, layers=False):
+    """Select ridge polarity per pixel from the local background, across a tinted fill."""
+    scale = STREET_SIDE / max(frame.shape[:2])
+    interpolation = cv2.INTER_LINEAR if scale > 1 else cv2.INTER_AREA
+    small = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=interpolation)
+    gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    light = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
+    dark = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel)
+    background = cv2.GaussianBlur(gray, (11, 11), 2)
+    field = np.minimum(np.where(background < 164, light, dark), 16).astype(np.float32)
+    if layers:
+        return field, np.minimum(cv2.max(light, dark), 20).astype(np.float32), np.minimum(light, 20).astype(np.float32)
+    return field
+
+
+def _street_details(features, peak):
+    """Reproject onto a finer grid and test high-frequency road detail.
+
+    A strong coarse response can be caused by the shoreline or density of
+    development. Require independent, unambiguous local maxima near the
+    predicted coordinates, with support across both dimensions.
+    """
+    side = 320
+    tile = _tile(peak.city)
+    factor = len(tile) / GRID
+    length = round(peak.span * factor)
+    center = (peak.x * factor - 0.5, peak.y * factor - 0.5)
+    crop = cv2.getRectSubPix(tile, (length, length), center)
+    atlas = _smooth(crop, (side, side), 1.15)
+    h, w = features.shape
+    matrix = cv2.getRotationMatrix2D(((w - 1) / 2, (h - 1) / 2), np.degrees(peak.rotation), side / max(w, h))
+    matrix[:, 2] += [(side - w) / 2, (side - h) / 2]
+    image = cv2.GaussianBlur(cv2.warpAffine(features, matrix, (side, side)), (5, 5), 1)
+    image -= cv2.GaussianBlur(image, (11, 11), 2.2)
+    atlas -= cv2.GaussianBlur(atlas, (11, 11), 2.2)
+    pairs = []
+    for y in range(0, side, 64):
+        for x in range(0, side, 64):
+            patch = image[y + 5:y + 59, x + 5:x + 59]
+            ref = atlas[y:y + 64, x:x + 64]
+            if cv2.meanStdDev(patch)[1][0, 0] < 0.15 or cv2.meanStdDev(ref)[1][0, 0] < 0.1:
+                continue
+            scores = cv2.matchTemplate(ref, patch, cv2.TM_CCOEFF_NORMED)
+            _, score, _, (u, v) = cv2.minMaxLoc(scores)
+            if score < 0.22 or max(abs(u - 5), abs(v - 5)) > 2:
+                continue
+            dx = _peak_offset(float(scores[v, u - 1]), score, float(scores[v, u + 1]))
+            dy = _peak_offset(float(scores[v - 1, u]), score, float(scores[v + 1, u]))
+            scores[v - 2:v + 3, u - 2:u + 3] = -1
+            if scores.max() < score - 0.05:
+                pairs.append((x + 32 - side / 2, y + 32 - side / 2, u - 5 + dx, v - 5 + dy))
+    if len(pairs) < 9:
+        return None
+    points, offsets = np.hsplit(np.asarray(pairs), 2)
+    # Estimate a residual similarity in the rectified frame. Two passes
+    # exclude local mismatches before computing the final transform.
+    for tolerance in (1.35, 0.85):
+        centered = points - points.mean(axis=0)
+        norm = (centered ** 2).sum()
+        delta = (centered * offsets).sum() / norm
+        spin = (centered[:, ::-1] * (1, -1) * offsets).sum() / norm
+        residual = offsets - points * delta - points[:, ::-1] * (1, -1) * spin
+        shift = np.median(residual, axis=0)
+        errors = np.linalg.norm(residual - shift, axis=1)
+        keep = errors <= tolerance
+        points, offsets = points[keep], offsets[keep]
+        if len(points) < 9 or min(np.ptp(points, axis=0)) < side * 0.4:
+            return None
+    if max(abs(delta), abs(spin)) > 0.012 or np.linalg.norm(shift) > 1.65:
+        return None
+    step = length / (factor * side)
+    result = replace(
+        peak, x=float(peak.x + shift[0] * step), y=float(peak.y + shift[1] * step),
+        span=float(length / factor * np.hypot(1 + delta, spin)),
+        rotation=float(peak.rotation + np.arctan2(spin, 1 + delta)),
+    )
+    return result, errors[keep] * step
+
+
+def _verify_streets(features, prior, detail_field=None):
+    peak, reference, target, origin, step, samples = _refine(features, prior)
+    if peak.score < 0.28:
+        return None
+    coarse = _align_patches(peak, reference, target, origin, step, features.shape)
+    if coarse is None:
+        return None
+    peak, _ = coarse
+    # Retest rotation against the full image before checking fine detail.
+    if abs(peak.rotation) > 0.004:
+        h, w = features.shape
+        matrix = cv2.getRotationMatrix2D(((w - 1) / 2, (h - 1) / 2), np.degrees(peak.rotation), 1)
+        rotated = cv2.warpAffine(features, matrix, (w, h), borderMode=cv2.BORDER_REPLICATE)
+        check, reference, target, origin, step, _ = _refine(rotated, peak)
+        if check.score > peak.score:
+            corrected = _align_patches(check, reference, target, origin, step, features.shape)
+            if corrected and abs(corrected[0].rotation) < 0.009:
+                peak = replace(corrected[0], rotation=peak.rotation + corrected[0].rotation)
+    if peak.score < 0.4:
+        return None
+    detail = _street_details(features if detail_field is None else detail_field, peak)
+    if detail is None or (peak.score < 0.5 and len(detail[1]) < 12):
+        return None
+    return detail[0], detail[1], samples
+
+
+def fit_overview(
+    rgb: np.ndarray, labels: tuple[OcrLabel, ...], city: str | None,
+    window: tuple[int, int, int, int],
+) -> GeoreferenceResult | None:
+    """Search a map crop and only return a fit verified at two spatial scales."""
+    resolution, entries = _metadata()
+    candidates = [c for c in _candidates(labels, city) if entries[c].get("resolution", resolution) == resolution]
+    regions = _regions(city)
+    if not (candidates or regions):
+        return None
+    x, y, w, h = window
+    frame = rgb[y:y + h, x:x + w]
+    sample = frame[::max(1, h // 144), ::max(1, w // 192)]
+    close = _subdued(np.ptp(sample, axis=2))
+    matches = _street_matches(frame, candidates, close=close) if candidates else []
+    if not matches and not close and regions:
+        matches = _street_matches(frame, regions, regional=True)
+    if not matches and not close and candidates:
+        # Some maps exceed the atlas extent. Only search the larger
+        # scales for this second view, since small spans already fit.
+        dx, dy = round(w * 0.21), round(h * 0.21)
+        w, h = w - 2 * dx, h - 2 * dy
+        if min(w, h) >= 96:
+            window = x + dx, y + dy, w, h
+            matches = _street_matches(frame[dy:dy + h, dx:dx + w], candidates, inner=True)
+    if not matches:
+        return None
+    matches.sort(key=lambda m: m[0].score, reverse=True)
+    peak, errors, samples = matches[0]
+    for other, *_ in matches[1:]:
+        if (peak.city != other.city or abs(peak.span - other.span) > 0.02 * peak.span
+                or np.hypot(peak.x - other.x, peak.y - other.y) > 0.01 * peak.span):
+            return None
+    if close and peak.score < .62:
+        # Block grids can be nearly symmetric. A stronger reflection of
+        # the same street layout is evidence against this pose.
+        mirrored = _street_matches(cv2.flip(frame, 1), [peak.city], close=True)
+        if any(other.score >= peak.score - .04 for other, *_ in mirrored):
+            return None
+    fit = _registration(peak, errors, samples, w, h, patches=25)
+    # resize(fx=..., fy=...) keeps the requested sample spacing, but
+    # rounds the short side to a whole number of samples. The matched
+    # center can therefore be a fraction of a source pixel off-center.
+    scale = STREET_SIDE / max(w, h)
+    dx = (round(w * scale) / scale - w) / 2
+    dy = (round(h * scale) / scale - h) / 2
+    return _in_image(fit, (window[0] + dx, window[1] + dy, w, h), rgb.shape[:2])
+
+
+def _street_matches(frame, candidates, *, inner=False, close=False, regional=False):
+    pale = close and np.mean(frame[::8, ::8]) > 128
+    if pale:
+        _, mixed, features = _street_field(frame, layers=True)
+    else:
+        features = _street_field(frame)
+    if np.count_nonzero(features >= 5) < features.size * 0.015:
+        return []
+    peaks = _search(features, candidates, wide=True, streets=True, regional=regional,
+                    inner=inner or close, zoom=4 if close else 1)
+    # A dim mask can reverse contrast on major highways, while fine streets
+    # stay pale. In that case verify on two different feature layers.
+    matches = [result for p in peaks if (result := _verify_streets(features, p))]
+    if pale and not matches:
+        matches = [result for p in peaks if (result := _verify_streets(mixed, p, features))]
+    return matches
+
+
+def _regions(city: str | None) -> list[str]:
     resolution, entries = _metadata()
     regions = []
     for name, entry in entries.items():
@@ -401,13 +646,36 @@ def fit_region(rgb: np.ndarray, mask: np.ndarray, city: str | None) -> Georefere
                        for alias in aliases for suffix in ("", entry["code"], entry["region"])):
                 continue
         regions.append(name)
+    return regions
+
+
+def fit_region(rgb: np.ndarray, mask: np.ndarray, city: str | None) -> GeoreferenceResult | None:
+    """Match regional highways across a bordered fill, including the surrounding streets."""
+    regions = _regions(city)
     if not regions:
         return None
     x, y, w, h = cv2.boundingRect(mask.view(np.uint8))
     if min(w, h) < 128 or min(w, h) < 0.45 * max(w, h):
         return None
     frame = rgb[y:y + h, x:x + w]
-    scale = 384 / max(w, h)
+    fit = _match_region(frame, regions, 384)
+    # On compressed thumbnails upsampling can smear the highway response.
+    # Retry only a near miss, preserving the same final verification gates.
+    if max(w, h) < 320 and fit and fit.road_match and 7 <= fit.road_match.tie_points < 10:
+        retry = _match_region(frame, regions, 256)
+        if retry and retry.transform.city == fit.transform.city:
+            a, b = fit.transform, retry.transform
+            shift = np.subtract(lonlat_to_mercator(a.lon, a.lat), lonlat_to_mercator(b.lon, b.lat))
+            if abs(a.meters_per_pixel / b.meters_per_pixel - 1) < 0.02 and np.linalg.norm(shift) < 3 * a.meters_per_pixel:
+                fit = retry
+    if fit is None or fit.road_match is None or fit.road_match.tie_points < 10:
+        return None
+    return _in_image(fit, (x, y, w, h), rgb.shape[:2])
+
+
+def _match_region(frame, regions, size):
+    h, w = frame.shape[:2]
+    scale = size / max(w, h)
     method = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
     gray = cv2.cvtColor(cv2.resize(frame, None, fx=scale, fy=scale, interpolation=method), cv2.COLOR_RGB2GRAY)
     if gray.mean() < 128:
@@ -418,10 +686,7 @@ def fit_region(rgb: np.ndarray, mask: np.ndarray, city: str | None) -> Georefere
     dark = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel)
     features = np.minimum(dark, 16).astype(np.float32)
     features[cv2.dilate(dark, np.ones((5, 5), np.uint8)) > 40] = 0
-    fit = _match_features(features, regions, h, w, wide=True, regional=True)
-    if fit is None or fit.road_match is None or fit.road_match.tie_points < 10:
-        return None
-    return _in_image(fit, (x, y, w, h), rgb.shape[:2])
+    return _match_features(features, regions, h, w, wide=True, regional=True)
 
 
 def fit_window(
@@ -455,13 +720,13 @@ def _in_image(fit, window, shape):
     height, width = shape
     transform = replace(
         fit.transform,
-        origin_x_ratio=(x + (w - 1) / 2) / width,
-        origin_y_ratio=(y + (h - 1) / 2) / height,
+        origin_x_ratio=(x + fit.transform.origin_x_ratio * w) / width,
+        origin_y_ratio=(y + fit.transform.origin_y_ratio * h) / height,
     )
     return replace(fit, transform=transform, road_match=replace(fit.road_match, transform=transform))
 
 
-def _registration(peak, errors, samples, width, height):
+def _registration(peak, errors, samples, width, height, *, patches=16):
     resolution, entries = _metadata()
     resolution = entries[peak.city].get("resolution", resolution)
     x, y = lonlat_to_mercator(*entries[peak.city]["center"])
@@ -474,7 +739,7 @@ def _registration(peak, errors, samples, width, height):
     median, p90 = np.quantile(errors * factor * resolution, [0.5, 0.9])
     # The correlation bounds confidence even when the patch residuals
     # quantize to zero. It is a ranking score, not a calibrated probability.
-    confidence = confidence_from_fit(len(errors), 16, median, p90)
+    confidence = confidence_from_fit(len(errors), patches, median, p90)
     transform = GeoreferenceTransform(
         city=peak.city, lon=lon, lat=lat,
         # OpenCV contours use integer pixel centers. The matched window
@@ -494,30 +759,53 @@ def refine_label_fit(rgb: np.ndarray, fit: GeoreferenceResult) -> GeoreferenceRe
     seed = fit.transform
     h, w = rgb.shape[:2]
     if (
-        fit.road_match is not None or len(fit.control_points) < 3
-        or abs(seed.rotation_radians) > 0.04 or min(h, w) < 0.45 * max(h, w)
-        or seed.meters_per_pixel <= 0
+        len(fit.control_points) < 3 or abs(seed.rotation_radians) > .16
+        or min(h, w) < .45 * max(h, w) or seed.meters_per_pixel <= 0
+        or (fit.road_match is not None and seed.source.endswith("+atlas"))
     ):
         return fit
+    # Preserve precise, broadly supported label fits on regional maps.
+    # Coarse road tiles cannot resolve small offsets in printed labels.
+    extent = np.hypot(w, h) * seed.meters_per_pixel
+    if len(fit.control_points) >= 10:
+        if fit.residual_median_m < .01 * extent and fit.residual_p90_m < .025 * extent:
+            return fit
+        if seed.confidence >= .94 and fit.residual_median_m < .02 * extent:
+            return fit
     resolution, entries = _metadata()
-    # Fits already accurate to a few native atlas cells have little to
-    # gain from the coarser patch grid, even with a single outlying label.
-    if seed.city not in entries:
-        return fit
-    resolution = entries[seed.city].get("resolution", resolution)
-    if fit.residual_median_m < 4 * resolution:
-        return fit
-
-    meters = resolution * len(_tile(seed.city)) / GRID
-    span = max(w, h) * seed.meters_per_pixel / meters
-    if not 16 <= span <= GRID + 2 * PAD:
-        return fit
     x, y = lonlat_to_mercator(*pixel_to_lonlat((w - 1) / 2, (h - 1) / 2, w, h, seed))
-    cx, cy = lonlat_to_mercator(*entries[seed.city]["center"])
+    # A label fit can name a suburb rather than the indexed metro. Match
+    # by coordinates in that case and preserve the user's place name.
+    def distance(name):
+        cx, cy = lonlat_to_mercator(*entries[name]["center"])
+        return np.hypot(cx - x, cy - y)
+
+    city = seed.city
+    if city not in entries:
+        city = min(entries, key=distance)
+        if distance(city) > 26000:
+            return fit
+    resolution = entries[city].get("resolution", resolution)
+    meters = resolution * len(_tile(city)) / GRID
+    span = max(w, h) * seed.meters_per_pixel / meters
+    cx, cy = lonlat_to_mercator(*entries[city]["center"])
     # Invert the atlas pixel-center convention in _registration.
-    center = GRID / 2 + 0.5 * resolution / meters
-    prior = Peak(seed.city, 0, center + (x - cx) / meters, center + (cy - y) / meters, span)
+    center = GRID / 2 + .5 * resolution / meters
+    prior = Peak(city, 0, center + (x - cx) / meters, center + (cy - y) / meters,
+                 span, seed.rotation_radians)
     if not (0 < prior.x < GRID and 0 < prior.y < GRID):
+        return fit
+    from .street_consensus import refine_pose
+
+    pose = refine_pose(rgb, prior)
+    if pose is not None:
+        local = replace(pose, transform=replace(pose.transform, city=seed.city))
+        joint = corroborate(local, fit, w, h)
+        if joint:
+            return joint
+
+    if (fit.road_match is not None or fit.residual_median_m < 4 * resolution
+            or not 16 <= span <= GRID + 2 * PAD or abs(seed.rotation_radians) > .04):
         return fit
     peak, reference, target, origin, step, samples = _refine(_features(rgb, mixed=True), prior)
     if peak.score < 0.55:
@@ -532,22 +820,49 @@ def refine_label_fit(rgb: np.ndarray, fit: GeoreferenceResult) -> GeoreferenceRe
     ):
         return fit
 
-    # Check the original labels under the proposed transform. Keep residuals
-    # in label space; independently matched road patches are reported separately.
     road = _registration(peak, errors, samples, w, h)
+    return corroborate(road, fit, w, h) or fit
+
+
+def corroborate(road, fit, w, h):
+    """Keep genuine label controls only when they support the road pose."""
+    seed = fit.transform
+    if not fit.control_points or road.road_match is None or road.transform.city != seed.city:
+        return None
     projected = [
         lonlat_to_mercator(*pixel_to_lonlat(c.label.x, c.label.y, w, h, road.transform))
         for c in fit.control_points
     ]
     offsets = np.subtract(projected, [c.mercator for c in fit.control_points])
-    median, p90 = residual_median_p90(np.linalg.norm(offsets, axis=1))
+    errors = np.linalg.norm(offsets, axis=1)
+    median, p90 = residual_median_p90(errors)
     extent = np.hypot(w, h) * seed.meters_per_pixel
-    if median > 0.025 * extent or p90 > 0.055 * extent:
-        return fit
-    if median > fit.residual_median_m + 0.008 * extent or p90 > fit.residual_p90_m + 0.012 * extent:
-        return fit
-    transform = replace(road.transform, source=seed.source + "+atlas", confidence=seed.confidence)
+    points = fit.control_points
+    if (median > .025 * extent or p90 > .055 * extent
+            or median > fit.residual_median_m + .008 * extent or p90 > fit.residual_p90_m + .012 * extent):
+        # Labels can be deliberately displaced from their true coordinates.
+        # A fit with extensive independent road support may discard outliers
+        # if a majority of place names still agree within a few text heights.
+        ties, score = road.road_match.tie_points, road.road_match.score
+        heights = np.array([c.label.height for c in points]) * road.transform.meters_per_pixel
+        keep = errors <= np.clip(2 * heights, .025 * extent, .045 * extent)
+        if ties < 18 or score < .48 or keep.sum() < 3 or keep.sum() <= .50 * len(points):
+            # Never count displaced text as control points. A broad street
+            # consensus can stand alone if the labels locate the same area.
+            # Demand tighter geographic agreement for low-contrast matches.
+            support = np.count_nonzero(errors <= (.04 if score < .55 else .05) * extent)
+            strong = ties >= 26 and score >= .55
+            broad = ties >= 28 and score >= .42
+            if (strong or broad) and support >= 3 and median < (.05 if strong else .045) * extent:
+                return replace(road, road_match=replace(road.road_match, transform=road.transform))
+            return None
+        points = [c for c, retained in zip(points, keep) if retained]
+        median, p90 = residual_median_p90(errors[keep])
+    confidence = seed.confidence
+    if len(points) < len(fit.control_points):
+        confidence = min(confidence, road.transform.confidence)
+    transform = replace(road.transform, source=seed.source + "+atlas", confidence=confidence)
     return replace(
-        fit, transform=transform, residual_median_m=median, residual_p90_m=p90,
+        fit, transform=transform, control_points=points, residual_median_m=median, residual_p90_m=p90,
         road_match=replace(road.road_match, transform=transform),
     )

@@ -166,6 +166,11 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         try:
+            if parsed.path == "/api/geometry":
+                from map_boundary_builder.comparison import geometry_request
+
+                geometry_request(self)
+                return
             if parsed.path == "/api/runs":
                 self.handle_create_run()
                 return

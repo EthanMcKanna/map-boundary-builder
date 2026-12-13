@@ -99,6 +99,7 @@
               <input id="needsCityInput" type="text" placeholder="e.g. Portland, OR" autocomplete="off" />
             </label>
             <button id="needsCityButton" class="needs-city-button" type="button">Georeference with this city</button>
+            <button id="manualButton" type="button" hidden>Place manually</button>
           </div>
           <div id="reportPanel" class="report-panel" hidden>
             <p id="reportText">Report this failed generation to GitHub. Your uploaded screenshot will be public in the issue.</p>
@@ -141,6 +142,11 @@
                 <span class="output-action-label">Report</span>
               </button>
             </div>
+          </div>
+          <div id="boundaryTools" hidden>
+            <span id="resultEvidence"></span>
+            <button id="alignButton" class="ghost-action">Align &amp; edit</button>
+            <button id="compareButton" class="ghost-action">Compare maps</button>
           </div>
 
           <div class="pane active" id="inputPane" data-pane="input">
@@ -321,6 +327,82 @@
       </form>
     </dialog>
 
+    <dialog id="studio" aria-labelledby="studioTitle">
+      <header>
+        <h2 id="studioTitle">Align boundary</h2>
+        <button type="button" class="icon-action" id="studioClose" aria-label="Close workspace">×</button>
+      </header>
+      <div class="studio-grid">
+        <div class="studio-view">
+          <div id="studioMap"></div>
+          <canvas id="studioDrawing" aria-label="Boundary and screenshot on the map"></canvas>
+          <div class="studio-tools">
+            <button id="fitView" title="Fit to boundary">Fit view</button>
+            <button id="peek" title="Toggle the screenshot">Hide image</button>
+          </div>
+          <span id="mapNotice" hidden></span>
+        </div>
+        <aside>
+          <section id="alignment">
+            <div class="studio-line"><strong id="fitName"></strong><span id="fitEvidence"></span></div>
+            <div class="studio-buttons" id="editMode">
+              <button data-mode="pan">Pan</button>
+              <button data-mode="move">Move</button>
+              <button data-mode="vertices">Vertices</button>
+              <button data-mode="points">Pins</button>
+            </div>
+            <p id="editHelp"></p>
+            <div id="locationJump" hidden>
+              <label class="field">Latitude, longitude (optional)
+                <input id="jumpCoordinates" placeholder="37.77, -122.42" autocomplete="off">
+              </label>
+              <button id="jumpTo">Go</button>
+            </div>
+            <button id="placeHere" hidden>Place on this view</button>
+            <div class="studio-sliders">
+              <label>Opacity <output id="opacityText"></output><input id="opacity" type="range" min="0" max="100" value="55"></label>
+              <label>Scale <output id="scaleText"></output><input id="scale" type="range" min="25" max="300" step="0.1" value="100"></label>
+              <label>Rotation <output id="angleText"></output><input id="angle" type="range" min="-180" max="180" step="0.1" value="0"></label>
+            </div>
+            <button id="checkFit">Check roads &amp; shoreline</button>
+            <p id="checkNote">Check a close fit against visible map features.</p>
+            <button id="takeFit" hidden>Apply suggested fit</button>
+            <div class="studio-buttons">
+              <button id="undoEdit">Undo</button>
+              <button id="resetEdit">Reset</button>
+            </div>
+
+          </section>
+          <section id="comparison" hidden>
+            <div class="studio-line"><strong>Before</strong><span id="beforeName"></span></div>
+            <div class="studio-line"><strong>After</strong><span id="afterName">Choose a map</span></div>
+            <select id="compareHistory" aria-label="Compare with a saved boundary"></select>
+            <input hidden type="file" accept="image/*" id="compareFile">
+            <button id="compareUpload">Upload another map</button>
+            <label class="field" id="compareHint" hidden>City for this upload<input id="compareCity" placeholder="e.g. Miami, FL"></label>
+            <button id="compareRetry" hidden>Retry with city</button>
+            <div id="changes" hidden>
+              <div class="studio-buttons">
+                <button id="swapMaps">Swap maps</button>
+                <button id="compareUnit">Use km²</button>
+              </div>
+              <div id="delta"></div>
+              <div id="areas"></div>
+              <p>Small differences can come from alignment or tracing errors.</p>
+
+            </div>
+            <p id="compareHelp">Choose a saved boundary or upload a second screenshot. Areas are estimated on a sphere.</p>
+          </section>
+          <div class="studio-footer">
+            <p id="studioMessage" role="status"></p>
+            <button class="primary-action" id="saveEdit">Save a copy</button>
+            <button id="exportChanges" class="primary-action" hidden>Download changes</button>
+          </div>
+        </aside>
+      </div>
+    </dialog>
+
     <script src="/static/app.js?v=__MAP_BOUNDARY_ASSET_VERSION__" defer></script>
+    <script src="/static/studio.js?v=__MAP_BOUNDARY_ASSET_VERSION__" defer></script>
   </body>
 </html>

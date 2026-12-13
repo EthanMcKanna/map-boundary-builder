@@ -12,6 +12,8 @@ ASSET_VERSION_PLACEHOLDER = b"__MAP_BOUNDARY_ASSET_VERSION__"
 WEB_ASSET_VERSION_FILES = (
     "app.css",
     "app.js",
+    "studio.js",
+    "registration.js",
     "mark.svg",
     "atlas.svg",
     "geist-latin-wght-normal.woff2",
