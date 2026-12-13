@@ -367,3 +367,24 @@ def test_tinted_regional_card_preserves_scale_without_ocr(tmp_path, monkeypatch,
     assert np.sum(zone & truth) / np.sum(zone | truth) > 0.985
     assert road_match.fit_region(image, mask, "Dallas") is None
     assert road_match.fit_region(cv2.flip(image, 1), np.fliplr(mask), None) is None
+
+
+def test_regional_thumbnail_retry_requires_agreement(monkeypatch):
+    from types import SimpleNamespace
+
+    frame = np.zeros((280, 280, 3), np.uint8)
+    mask = np.ones(frame.shape[:2], dtype=bool)
+    attempts = []
+
+    def match(_, regions, size):
+        attempts.append(size)
+        assert "Bay Area" in regions
+        return SimpleNamespace(
+            transform=SimpleNamespace(city="Bay Area", lon=-122.2 if size == 384 else -122.5,
+                                      lat=37.5, meters_per_pixel=350),
+            road_match=SimpleNamespace(tie_points=8 if size == 384 else 12),
+        )
+
+    monkeypatch.setattr(road_match, "_match_region", match)
+    assert road_match.fit_region(frame, mask, None) is None
+    assert attempts == [384, 256]

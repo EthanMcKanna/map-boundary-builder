@@ -407,7 +407,24 @@ def fit_region(rgb: np.ndarray, mask: np.ndarray, city: str | None) -> Georefere
     if min(w, h) < 128 or min(w, h) < 0.45 * max(w, h):
         return None
     frame = rgb[y:y + h, x:x + w]
-    scale = 384 / max(w, h)
+    fit = _match_region(frame, regions, 384)
+    # On compressed thumbnails upsampling can smear the highway response.
+    # Retry only a near miss, preserving the same final verification gates.
+    if max(w, h) < 320 and fit and fit.road_match and 7 <= fit.road_match.tie_points < 10:
+        retry = _match_region(frame, regions, 256)
+        if retry and retry.transform.city == fit.transform.city:
+            a, b = fit.transform, retry.transform
+            shift = np.subtract(lonlat_to_mercator(a.lon, a.lat), lonlat_to_mercator(b.lon, b.lat))
+            if abs(a.meters_per_pixel / b.meters_per_pixel - 1) < 0.02 and np.linalg.norm(shift) < 3 * a.meters_per_pixel:
+                fit = retry
+    if fit is None or fit.road_match is None or fit.road_match.tie_points < 10:
+        return None
+    return _in_image(fit, (x, y, w, h), rgb.shape[:2])
+
+
+def _match_region(frame, regions, size):
+    h, w = frame.shape[:2]
+    scale = size / max(w, h)
     method = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
     gray = cv2.cvtColor(cv2.resize(frame, None, fx=scale, fy=scale, interpolation=method), cv2.COLOR_RGB2GRAY)
     if gray.mean() < 128:
@@ -418,10 +435,7 @@ def fit_region(rgb: np.ndarray, mask: np.ndarray, city: str | None) -> Georefere
     dark = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel)
     features = np.minimum(dark, 16).astype(np.float32)
     features[cv2.dilate(dark, np.ones((5, 5), np.uint8)) > 40] = 0
-    fit = _match_features(features, regions, h, w, wide=True, regional=True)
-    if fit is None or fit.road_match is None or fit.road_match.tie_points < 10:
-        return None
-    return _in_image(fit, (x, y, w, h), rgb.shape[:2])
+    return _match_features(features, regions, h, w, wide=True, regional=True)
 
 
 def fit_window(

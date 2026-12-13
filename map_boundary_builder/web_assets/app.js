@@ -660,6 +660,7 @@ function closeSettingsDialog() {
 }
 
 function handleClipboardPaste(event) {
+  if (document.querySelector("#studio")?.open) return;
   const file = clipboardImageFile(event.clipboardData);
   if (!file) return;
   if (isEditablePasteTarget(event.target) && event.clipboardData?.getData("text/plain")) return;
@@ -2008,6 +2009,7 @@ function applyNeedsCityStatus(status, runId = null) {
   markPreviousProgressStepsDone("georeference");
   markProgressStep("georeference", "pending", "Waiting for a city name.");
   showNeedsCityPanel(latestRunSummary?.needs_city || null);
+  document.querySelector("#manualButton").hidden = !latestRunSummary?.pixel_geometry;
   setStatus("Boundary extracted, city needed", 100, "needs_city", {
     note: "Enter the city shown in the screenshot to place the boundary.",
   });
@@ -3029,6 +3031,16 @@ function clearGeneratedArtifacts() {
 }
 
 function updateGeojsonPane(geojson) {
+  const tools = document.querySelector("#boundaryTools");
+  if (tools) {
+    tools.hidden = !geojson;
+    document.querySelector("#alignButton").disabled = !geojson?.metadata?.pixel_geometry;
+    const fit = latestRunSummary?.georeference;
+    const evidence = fit?.road_tie_points ? fit.road_tie_points + " road matches"
+      : fit?.control_points ? fit.control_points + " labels" : "";
+    const city = geojson?.features?.[0]?.properties?.city;
+    document.querySelector("#resultEvidence").textContent = [city, evidence].filter(Boolean).join(" · ");
+  }
   geojsonPane.textContent = geojson ? JSON.stringify(geojson, null, 2) : "";
   geojsonPaneWrapper.classList.toggle("has-content", Boolean(geojson));
 }

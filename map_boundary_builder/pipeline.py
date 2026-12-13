@@ -572,7 +572,10 @@ def _georeference_and_export(
             )
         with local_lookups():
             detail = _needs_city_detail(labels, city)
+        from shapely.geometry import mapping
+
         summary["needs_city"] = detail.to_dict()
+        summary["pixel_geometry"] = mapping(extraction.pixel_geometry)
         summary["status"] = "needs_city"
         mask_path = overlay_path = None
         if debug_dir is not None:

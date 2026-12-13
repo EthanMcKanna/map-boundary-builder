@@ -111,6 +111,35 @@ for two minutes when the image digest and settings still match. It holds at
 most eight prompts with up to 32 MiB of masks in total. A changed upload,
 expired prompt, or restarted container triggers a fresh run.
 
+### Align, verify and compare
+
+* Choose **Align & edit** to inspect the screenshot over the basemap. Adjust
+  opacity, move, scale or rotate the overlay, or use **Vertices** to drag a
+  corner. **Pins** lets you pair two well-separated screenshot landmarks with
+  their basemap locations. Check a third landmark before saving. If the app
+  needs a city, choose **Place manually**, pan or enter latitude and longitude,
+  and choose **Place on this view** to start.
+* **Check roads & shoreline** compares the current placement with visible map
+  features in a browser worker. It needs loaded vector tiles and an approximate
+  starting location. It cannot find an unknown location worldwide. The residual
+  measures agreement among matches, not absolute positioning accuracy.
+  Review any suggestion before applying it. **Save a copy** validates the
+  outline and creates a separate result in local history.
+* Choose **Compare maps** from the first result. Select a saved boundary or
+  upload a second image. Check the before/after order and use **Swap maps**
+  if necessary. Review added, removed and retained coverage in mi² or km².
+  **Download changes** exports those regions as GeoJSON. Small changes may
+  reflect differences in alignment. Check both placements before interpreting
+  the comparison.
+
+The editor and comparison tool send geometry to `POST /api/geometry` for
+validation and spherical area estimates. Requests are limited to 1 MB and
+6,000 coordinates per boundary. Highly interleaved boundaries, antimeridian
+crossings and locations outside Web Mercator are unsupported. Run the worker
+tests with `node --test tests/registration.test.cjs`.
+
+### Hosting
+
 The production app at [mapboundary.app](https://mapboundary.app) serves
 static assets from a Cloudflare Worker. It forwards API requests to a
 Cloudflare Container running the Python web server. The Worker configuration

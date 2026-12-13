@@ -278,3 +278,63 @@ dialog::backdrop { background: #0009; }
   .primary-action { font-size: 12px; }
   .theme-icon { display: none; }
 }
+
+/* Boundary review and comparison */
+#boundaryTools, #studio header, .studio-line, .studio-buttons, .studio-sliders label,
+#areas div { display: flex; align-items: center; gap: 8px; }
+#boundaryTools { margin: 0 0 12px; }
+#resultEvidence { margin-right: auto; font-size: 13px; color: var(--muted); }
+#manualButton { grid-column: 1 / -1; border: 1px solid var(--line); }
+body:has(#studio[open]) { overflow: hidden; }
+#studio { width: min(1280px, 96vw); height: min(840px, 94dvh); max-height: 100dvh; padding: 0; background: var(--paper); }
+#studio[open] { display: flex; flex-direction: column; }
+#studio header { justify-content: space-between; padding: 10px 16px 10px 22px; border-bottom: 1px solid var(--line); }
+#studio h2 { font-size: 20px; }
+.studio-grid { display: grid; grid-template-columns: minmax(0, 1fr) 320px; min-height: 0; flex: 1; }
+.studio-view { position: relative; overflow: hidden; background: var(--panel); }
+#studioDrawing, #studioMap { position: absolute; inset: 0; width: 100%; height: 100%; }
+#studioDrawing { pointer-events: none; touch-action: none; }
+#studioDrawing.editing { pointer-events: auto; cursor: crosshair; }
+#studioDrawing.moving { cursor: move; }
+.studio-tools, #mapNotice { position: absolute; left: 12px; background: var(--paper); border: 1px solid var(--line); border-radius: 9px; padding: 3px; }
+.studio-tools { top: 12px; display: flex; gap: 2px; }
+.studio-tools button { min-height: 32px; font-size: 13px; padding: 0 10px; }
+#mapNotice { bottom: 32px; right: 12px; padding: 8px; font-size: 13px; text-align: center; }
+#studio aside { overflow-y: auto; padding: 22px 18px; border-left: 1px solid var(--line); }
+#studio section, #changes, #areas, .studio-sliders { display: grid; gap: 14px; min-width: 0; grid-template-columns: minmax(0,1fr); }
+#studio aside p, .studio-line span, #areas, .studio-sliders label { font-size: 13px; }
+#studio aside p, .studio-line span, .studio-sliders output { color: var(--muted); }
+#studio aside button:not(.primary-action), #studio select { border: 1px solid var(--line); }
+#studio aside button { padding-inline: 8px; font-size: 13px; }
+.studio-line, .studio-sliders label, #areas div { justify-content: space-between; }
+.studio-line span, .studio-line strong, #resultEvidence { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.studio-buttons button { flex: 1; white-space: nowrap; }
+#editMode { gap: 3px; }
+#editMode button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
+.studio-sliders { border-block: 1px solid var(--line); padding-block: 16px; }
+.studio-sliders label { flex-wrap: wrap; gap: 3px; }
+.studio-sliders input { width: 100%; accent-color: var(--ink); margin: 0; }
+#studio select { width: 100%; padding: 9px; font-size: 14px; background: var(--panel); border-radius: 8px; }
+#locationJump { display: flex; align-items: end; gap: 6px; }
+#locationJump label { flex: 1; min-width: 0; }
+#locationJump input { width: 100%; }
+.studio-footer { display: grid; position: sticky; bottom: -22px; background: var(--paper); padding: 12px 0 22px; margin-bottom: -22px; }
+.studio-footer:has(button[hidden] + button[hidden]):has(p:empty) { display: none; }
+#studioMessage:not(:empty) { margin-bottom: 10px; color: var(--ink); }
+#studio aside:has(.studio-footer) { scroll-padding-bottom: 80px; }
+#delta { font-size: 29px; font-weight: 550; letter-spacing: -.05em; margin-top: 5px; }
+#areas { gap: 0; }
+#areas div { border-top: 1px solid var(--line); padding: 9px 0; }
+#areas b { font-weight: 550; }
+#areas span { display: flex; align-items: center; gap: 7px; }
+#areas i { width: 10px; height: 10px; border-radius: 2px; }
+@media (max-width: 760px) {
+  #studio { width: 100vw; height: 100dvh; max-width: 100vw; margin: 0; border: 0; border-radius: 0; }
+  #studio header { padding-block: 6px; }
+  .studio-grid { grid-template-columns: 100%; grid-template-rows: 46% minmax(0,1fr); }
+  #studio aside { padding: 14px 16px 32px; border-left: 0; border-top: 1px solid var(--line); }
+  #studio section { gap: 10px; }
+  .studio-footer { bottom: -32px; padding-bottom: max(12px, env(safe-area-inset-bottom)); margin-bottom: -32px; }
+  #resultEvidence { white-space: normal; font-size: 12px; }
+  #boundaryTools button { flex: none; font-size: 13px; padding: 0 8px; }
+}
