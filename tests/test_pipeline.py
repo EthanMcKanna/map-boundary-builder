@@ -539,3 +539,35 @@ def test_road_label_is_not_a_city_anchor_on_transit_diagram(monkeypatch):
     monkeypatch.setattr(pipeline_module, "georeference_from_city_context", lambda *a: pytest.fail("guessed city"))
     assert pipeline_module._printed_transit_diagram(rgb, extraction, labels)
     assert pipeline_module._road_search_fallback(rgb, extraction, labels, None) is None
+
+
+@pytest.mark.parametrize("count", [0, 5, 12])
+def test_blank_zone_thumbnail_reuses_native_labels_and_keeps_sparse_search(
+    image_path, patched_stages, count,
+):
+    from dataclasses import replace
+    from map_boundary_builder import road_match, street_consensus
+
+    extraction = replace(fake_extraction(), style="overlay", diagnostics={"segmentation_engine": "zone-fill"})
+    native = tuple(replace(fake_labels()[0], text=f"Place {i}") for i in range(count))
+    reads, searches = [], []
+
+    def read(*args, preview):
+        reads.append(preview)
+        return () if preview else native
+
+    patched_stages.setattr(pipeline_module, "segment_image", lambda *a, **kw: extraction)
+    patched_stages.setattr(pipeline_module, "_paper_zone", lambda *a: False)
+    patched_stages.setattr(pipeline_module, "_read_labels", read)
+    patched_stages.setattr(road_match, "overview_window", lambda rgb: (0, 0, 160, 120))
+    patched_stages.setattr(street_consensus, "fit_consensus", lambda *a: searches.append("full"))
+    patched_stages.setattr(road_match, "fit_overview", lambda *a: searches.append("crop"))
+    patched_stages.setattr(pipeline_module, "_georeference_and_export", lambda **kw: kw)
+    result = run_pipeline(image_path)
+    assert result["labels"] == native
+    assert reads == [True, False]
+    if count > 8:
+        assert searches == []
+        assert result["overview_crop"] is not None
+    else:
+        assert searches == ["full", "crop"]
