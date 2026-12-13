@@ -102,3 +102,38 @@ def test_wide_flat_area_chart_is_not_a_map():
     assert overlay_mask(rgb) is None
     rgb[120:400:32, 150:300] = (187, 80, 219)
     assert overlay_mask(rgb) is not None
+
+
+def test_tinted_shoreline_excludes_water_and_thin_roads(monkeypatch):
+    rgb = np.full((640, 960, 3), (35, 50, 53), np.uint8)
+    rgb[:, 530:] = (75, 97, 101)
+    polygon = np.array([(450, 230), (530, 230), (530, 410), (420, 410)])
+    cv2.fillPoly(rgb, [polygon], (68, 138, 120))
+    for y in range(250, 400, 24):
+        cv2.line(rgb, (80, y), (529, y), (92, 152, 140), 1)
+    monkeypatch.setattr(segment, "load_onnx_session", lambda *_: pytest.fail("unexpected inference"))
+    result = segment.segment_image(rgb)
+    assert result.style == "overlay"
+    assert result.mask[320, 490] and not result.mask[320, 600]
+    assert 0.025 < result.coverage_ratio < 0.031
+
+    from map_boundary_builder.overlay import contrast_overlay
+
+    rgb[:, 531:] = rgb[0, 0]
+    assert contrast_overlay(rgb) is None
+
+
+def test_printed_zone_can_be_paler_than_the_page_header():
+    from map_boundary_builder.overlay import contrast_overlay
+
+    vertices, truth = _region()
+    rgb = np.full((*truth.shape, 3), 255, np.uint8)
+    rgb[:44, :215] = (0, 96, 154)
+    cv2.fillPoly(rgb, [vertices], (255, 213, 144))
+    # A solid chart shape with no streets should defer to the model.
+    assert contrast_overlay(rgb) is None
+    for x in range(140, 387, 27):
+        cv2.line(rgb, (x, 85), (x, 300), (220, 178, 132), 1)
+    mask = contrast_overlay(rgb)
+    assert mask is not None and not mask[:44].any()
+    assert np.count_nonzero(mask & truth) / np.count_nonzero(mask | truth) > 0.98

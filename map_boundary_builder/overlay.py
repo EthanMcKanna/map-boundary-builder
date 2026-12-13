@@ -16,6 +16,17 @@ def _single_hue(hues: np.ndarray) -> int | None:
     return None
 
 
+def _hue_band(image, center, radius, min_sat, min_value):
+    """OpenCV hue wraps from 179 to zero at red."""
+    low, high = center - radius, center + radius
+    mask = cv2.inRange(image, (max(low, 0), min_sat, min_value), (min(high, 179), 255, 255))
+    if low < 0:
+        mask |= cv2.inRange(image, (low + 180, min_sat, min_value), (179, 255, 255))
+    if high >= 180:
+        mask |= cv2.inRange(image, (0, min_sat, min_value), (high - 180, 255, 255))
+    return mask
+
+
 def _light_overlay(rgb, sample):
     """Look for a saturated fill on neutral ground, or a clear area in a tinted map."""
     hue, sat, value = cv2.split(sample)
@@ -25,11 +36,7 @@ def _light_overlay(rgb, sample):
         if center is None or np.median(sat[~saturated]) > 40:
             return None
         image = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-        mask = cv2.inRange(image, (max(center - 14, 0), 85, 80), (min(center + 14, 179), 255, 255))
-        if center < 14:
-            mask |= cv2.inRange(image, (center + 166, 85, 80), (179, 255, 255))
-        if center >= 166:
-            mask |= cv2.inRange(image, (0, 85, 80), (center - 166, 255, 255))
+        mask = _hue_band(image, center, 14, 85, 80)
         return mask, False
     # An inverted overlay should have a dominant tinted background on all
     # sides. A white app panel on a mostly white street map isn't evidence.
@@ -185,4 +192,113 @@ def overlay_mask(rgb: np.ndarray) -> np.ndarray | None:
         if support < 0.95 * area or len(retained) != 1:
             return None
         region = _center_stroke(rgb, region)
+    return region.astype(bool)
+
+
+def contrast_overlay(rgb: np.ndarray) -> np.ndarray | None:
+    """Isolate a dominant fill on a white sheet or a tinted dark basemap.
+
+    Colorful headers can out-saturate a printed service zone. On a dark
+    basemap, water can be as bright as the zone but have much less chroma.
+    Estimate the ink from a thumbnail and verify its extent at full size.
+    """
+    h, w = rgb.shape[:2]
+    if min(h, w) < 192 or max(h, w) > 2.3 * min(h, w):
+        return None
+    step = max(1, max(w, h) // 320)
+    sample = cv2.cvtColor(rgb[::step, ::step], cv2.COLOR_RGB2HSV)
+    hue, sat, value = cv2.split(sample)
+    paper = np.mean((value >= 248) & (sat < 12)) > 0.40
+    if paper:
+        vivid = (sat >= 63) & (value >= 183)
+        minimum = 0.064
+    elif np.mean(value < 117) > 0.64 and np.mean(sat > 28) > 0.52:
+        vivid = (sat >= 75) & (value >= 118) & (sat.astype(np.uint16) * value > 11000)
+        minimum = 0.008
+    else:
+        return None
+    population = np.count_nonzero(vivid)
+    if population < minimum * hue.size:
+        return None
+    peak = int(np.bincount(hue[vivid]).argmax())
+    distance = np.abs(hue.astype(np.int16) - peak)
+    target = (np.minimum(distance, 180 - distance) < 8) & vivid
+    pixels = np.count_nonzero(target)
+    if not minimum * hue.size < pixels < 0.52 * hue.size:
+        return None
+    # A white sheet needs a second ink (e.g. the legend or page header).
+    # Single-color maps are handled by the existing hue or model paths.
+    if paper:
+        accent = (np.minimum(distance, 180 - distance) >= 15) & (sat >= 72) & (value >= 100)
+        if np.mean(accent) < 0.02:
+            return None
+        solid = cv2.erode(accent.astype(np.uint8), np.ones((5, 5), np.uint8))
+        if cv2.countNonZero(solid) < 0.005 * solid.size:
+            return None
+    else:
+        # Reserve this path for a muted fill close in hue to the dark
+        # ground. Strongly contrasting overlays often have a separate rim
+        # or multiple zones that benefit from model inference.
+        # Without a substantial second background shade there is no
+        # shoreline ambiguity. Preserve the model's usual edge placement.
+        if np.mean((sat < 88) & (value > 84) & (value < 118)) < 0.08:
+            return None
+        ground = hue[(sat > 28) & (value < 115)]
+        if not ground.size:
+            return None
+        offset = abs(int(np.bincount(ground).argmax()) - peak)
+        if not 5 <= min(offset, 180 - offset) <= 24:
+            return None
+    if pixels < (0.67 if paper else 0.85) * population:
+        return None
+
+    saturation = int(np.median(sat[target]))
+    brightness = int(np.median(value[target]))
+    if paper:
+        if brightness < 217 or saturation < 65:
+            return None
+        min_sat, min_value = max(44, saturation - 46), max(158, brightness - 70)
+    else:
+        if not 121 <= brightness <= 180 or saturation > 160:
+            return None
+        min_sat, min_value = max(55, saturation - 48), max(90, brightness - 50)
+
+    image = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    evidence = _hue_band(image, peak, 9, min_sat, min_value)
+    radius = max(2, round(min(h, w) / 220))
+    opened = cv2.morphologyEx(evidence, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    closed = cv2.morphologyEx(opened, cv2.MORPH_CLOSE, np.ones((2 * radius + 1,) * 2, np.uint8))
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    largest = max(contours, key=cv2.contourArea)
+    area = cv2.contourArea(largest)
+    x, y, width, height = cv2.boundingRect(largest)
+    if area < minimum * w * h * 0.85 or area > 0.94 * width * height:
+        return None
+    if min(x, y, w - x - width, h - y - height) <= 0:
+        return None
+    if area < 0.05 * h * w and (
+        abs(x + width / 2 - w / 2) > 0.16 * w or abs(y + height / 2 - h / 2) > 0.16 * h
+    ):
+        return None
+    retained = [c for c in contours if cv2.contourArea(c) > 0.035 * area]
+    if len(retained) > 4:
+        return None
+    region = cv2.drawContours(np.zeros_like(evidence), retained, -1, 255, -1)
+    # Check for both hollow regions and substantial unexplained ink.
+    support = cv2.countNonZero(region & evidence)
+    if support < 0.79 * cv2.countNonZero(region) or support < 0.86 * cv2.countNonZero(evidence):
+        return None
+    # A line, plot or solid-colored badge can also be contiguous.
+    # Probe away from the outline for streets crossing the interior.
+    interior = cv2.erode(region, np.ones((11, 11), np.uint8))
+    inner_area = cv2.countNonZero(interior)
+    if inner_area < 0.35 * cv2.countNonZero(region):
+        return None
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    gradient = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, np.ones((5, 5), np.uint8))
+    detail = cv2.threshold(gradient, 12, 255, cv2.THRESH_BINARY)[1]
+    if cv2.countNonZero(interior & detail) < 0.045 * inner_area:
+        return None
     return region.astype(bool)
