@@ -210,6 +210,14 @@ screenshots it can exclude a dark bottom panel. Both paths preserve the
 original image coordinates and require at least seven matching patches
 when using a cropped window. A verified road fit can finish the run
 directly. Otherwise OCR retries at normal resolution.
+
+For a thin outline on a muted map, the matcher checks streets inside
+the outline. When light and dark details are both common, it first
+looks for both street colors at a consistent resolution and suppresses
+bold text. Otherwise, it first looks for a single street color. If the
+first search lacks support, it tries the other. Both searches require
+nine matching patches and map them back to the original screenshot.
+
 On clear overlays with a nearly north-up label fit, the atlas can also refine
 scale and position. The correction requires at least ten spatially distributed
 patches and agreement with the original labels. A fitted area without a name

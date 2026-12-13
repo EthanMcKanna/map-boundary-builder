@@ -255,7 +255,7 @@ def _bridge_stroke(stroke: np.ndarray, contour: np.ndarray) -> bool:
 def _isolated_outline(rgb: np.ndarray) -> np.ndarray | None:
     """Recover a thin, mostly continuous boundary on a muted street map."""
     h, w = rgb.shape[:2]
-    if min(h, w) < 176 or max(h, w) > 3000:
+    if min(h, w) < 128 or max(h, w) > 3000:
         return None
     step = max(1, max(h, w) // 192)
     sample = rgb[::step, ::step]
@@ -271,8 +271,8 @@ def _isolated_outline(rgb: np.ndarray) -> np.ndarray | None:
     # Compression can fragment the darkest part of the stroke. Stop
     # lowering contrast before ordinary pale roads dominate the mask.
     # Thin strokes on thumbnails have fewer fully covered pixels.
-    decrement = 10 if min(h, w) < 320 else 20
-    for contrast in range(100, 59, -decrement):
+    contrasts = (100, 90, 80, 70, 60, 50) if min(h, w) < 480 else (100, 80, 60)
+    for contrast in contrasts:
         ink = cv2.inRange(gray, 0, ground - contrast)
         if not min(h, w) < cv2.countNonZero(ink) < 0.14 * ink.size:
             continue

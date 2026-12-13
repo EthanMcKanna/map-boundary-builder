@@ -68,9 +68,13 @@ def _mask_empty_windows(scores, city, w, h):
     scores[counts < w * h * 0.01] = -1
 
 
-def _features(rgb: np.ndarray, *, mixed: bool = False) -> np.ndarray:
-    scale = min(1.0, 512 / max(rgb.shape[:2]))
-    small = cv2.resize(rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+def _features(rgb: np.ndarray, *, mixed: bool = False, suppress_ink: bool = False) -> np.ndarray:
+    # Small map cards need a consistent stroke scale. Only resample the
+    # feature raster so the transform still uses native pixel centers.
+    size = max(rgb.shape[:2])
+    scale = 352 / size if suppress_ink else min(1.0, 512 / size)
+    method = cv2.INTER_LINEAR if scale > 1 else cv2.INTER_AREA
+    small = cv2.resize(rgb, None, fx=scale, fy=scale, interpolation=method)
     gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
     # Thin strokes stand out against either polarity of slowly varying fill.
     # Clipping limits the influence of text, badges and the service outline.
@@ -80,7 +84,17 @@ def _features(rgb: np.ndarray, *, mixed: bool = False) -> np.ndarray:
         # where the same road becomes darker than the background.
         light = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
         dark = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel)
-        return np.minimum(cv2.max(light, dark), 18).astype(np.float32)
+        response = cv2.max(light, dark)
+        if suppress_ink:
+            # Limit the response along street edges by local contrast,
+            # then suppress bold text and the rim, including antialiasing.
+            background = cv2.GaussianBlur(gray, (15, 15), 3)
+            local = cv2.min(response, cv2.absdiff(gray, background))
+            response = cv2.addWeighted(response, 0.5, local, 0.5, 0)
+            ground = int(np.median(gray))
+            ink = gray < ground - 58 if ground >= 128 else gray > ground + 58
+            response[cv2.dilate(ink.view(np.uint8), np.ones((3, 3), np.uint8)) > 0] = 0
+        return np.minimum(response, 18).astype(np.float32)
     op = cv2.MORPH_TOPHAT if gray.mean() < 128 else cv2.MORPH_BLACKHAT
     return np.minimum(cv2.morphologyEx(gray, op, kernel), 18).astype(np.float32)
 
@@ -313,14 +327,15 @@ def fit_roads(
     return _fit_roads(rgb, labels, city, mixed=False)
 
 
-def _fit_roads(rgb, labels, city, *, mixed):
+def _fit_roads(rgb, labels, city, *, mixed, suppress_ink=False):
     height, width = rgb.shape[:2]
-    if min(height, width) < 192 or min(height, width) < 0.4 * max(width, height):
+    minimum = 96 if suppress_ink else 192
+    if min(height, width) < minimum or min(height, width) < 0.4 * max(width, height):
         return None
     candidates = _candidates(labels, city)
     if not candidates:
         return None
-    features = _features(rgb, mixed=mixed)
+    features = _features(rgb, mixed=mixed, suppress_ink=suppress_ink)
     if np.count_nonzero(features >= 5) < features.size * 0.015:
         return None
     matches = [_refine(features, p) for p in _search(features, candidates, wide=mixed)]
@@ -369,23 +384,25 @@ def fit_window(
     """Register the visible streets, keeping the original image coordinate system."""
     x, y, w, h = window
     frame = rgb[y:y + h, x:x + w]
-    # On pale maps a road can change contrast at the boundary of a dark
-    # fill. Inside an unfilled outline the road polarity is usually uniform.
-    mixed = not outline and frame[::16, ::16].mean() > 128
-    scale = 1
-    fit = _fit_roads(frame, labels, city, mixed=mixed)
-    if outline and fit is None and min(w, h) >= 112 and max(w, h) < 360:
-        # At low resolution the fixed-width stroke filter can pick up
-        # adjacent streets. Resample once and undo the scale below.
-        scale = 2
-        enlarged = cv2.resize(frame, (scale * w, scale * h), interpolation=cv2.INTER_LINEAR)
-        fit = _fit_roads(enlarged, labels, city, mixed=True)
-    if fit is None or fit.road_match is None or fit.road_match.tie_points < (9 if outline else 7):
-        return None
+    if outline:
+        # If both light and dark details are common, start with the mixed
+        # street response. Avoid paying for two atlas searches on these maps.
+        sample = frame[::4, ::4, 1]
+        ground = int(np.median(sample))
+        mixed = np.mean(sample > ground + 10) > 0.04 and np.mean(sample < ground - 10) > 0.04
+        for both in (mixed, not mixed):
+            fit = _fit_roads(frame, labels, city, mixed=both, suppress_ink=both)
+            if fit and fit.road_match and fit.road_match.tie_points >= 9:
+                break
+        else:
+            return None
+    else:
+        fit = _fit_roads(frame, labels, city, mixed=frame[::16, ::16].mean() > 128)
+        if fit is None or fit.road_match is None or fit.road_match.tie_points < 7:
+            return None
     height, width = rgb.shape[:2]
     transform = replace(
         fit.transform,
-        meters_per_pixel=fit.transform.meters_per_pixel * scale,
         origin_x_ratio=(x + (w - 1) / 2) / width,
         origin_y_ratio=(y + (h - 1) / 2) / height,
     )
