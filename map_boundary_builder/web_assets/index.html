@@ -3,79 +3,45 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#f8f6ee" />
+    <meta name="theme-color" content="#0a0a0a" />
     <title>Map Boundary Builder</title>
     <script>
       (() => {
+        document.documentElement.dataset.theme = "dark";
         try {
           const mode = localStorage.getItem("mapBoundaryBuilder.theme.v1");
           if (mode === "light" || mode === "dark" || mode === "system") {
             document.documentElement.dataset.theme = mode;
           }
         } catch (error) {
-          document.documentElement.dataset.theme = "system";
+          document.documentElement.dataset.theme = "dark";
         }
       })();
       window.__MAP_BOUNDARY_PIPELINE_VERSION__ = "__MAP_BOUNDARY_PIPELINE_VERSION__";
     </script>
-    <link rel="icon" type="image/png" href="/static/boundary-builder-icon.png" />
-    <link rel="apple-touch-icon" href="/static/boundary-builder-icon.png" />
-    <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.0/dist/maplibre-gl.css" />
+    <link rel="icon" type="image/svg+xml" href="/static/mark.svg" />
+    <link rel="preload" href="/static/geist-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/static/app.css?v=__MAP_BOUNDARY_ASSET_VERSION__" />
-    <style>
-      .needs-city-panel {
-        display: grid;
-        gap: 8px;
-        border: 1px solid var(--line);
-        border-radius: 8px;
-        background: var(--panel);
-        padding: 10px;
-      }
-      .needs-city-panel[hidden] {
-        display: none;
-      }
-      .needs-city-panel p {
-        margin: 0;
-        color: var(--ink);
-        font-size: 0.78rem;
-        line-height: 1.25;
-      }
-      .needs-city-panel .needs-city-labels {
-        color: var(--muted);
-      }
-      .needs-city-button {
-        min-height: 40px;
-        border: 1px solid var(--green);
-        border-radius: 8px;
-        background: var(--green);
-        color: #ffffff;
-        cursor: pointer;
-        font-size: 0.78rem;
-        font-weight: 850;
-      }
-      .needs-city-button:disabled {
-        cursor: not-allowed;
-        opacity: 0.62;
-      }
-    </style>
   </head>
   <body>
     <div class="app-shell">
-      <aside class="control-panel">
-        <header class="brand">
+      <header class="topbar">
+        <div class="brand">
           <button id="brandButton" class="brand-mark-button" type="button" aria-label="Start a new run" title="Start a new run">
-            <img class="brand-mark" src="/static/boundary-builder-icon.png" alt="" width="48" height="48" aria-hidden="true" />
+            <img class="brand-mark" src="/static/mark.svg" alt="" width="32" height="32" aria-hidden="true" />
           </button>
           <a id="brandHomeLink" class="brand-copy-link" href="/" title="Start a new run">
             <h1>Boundary Builder</h1>
-            <p>Image to GeoJSON</p>
           </a>
-        </header>
+        </div>
 
         <form id="runForm" class="run-form">
           <input type="hidden" name="include_overlay" value="0" />
           <input type="hidden" name="normalized_cache_lookup" value="0" />
           <div class="run-actions">
+            <button id="replaceButton" type="button" title="Choose another image" aria-label="Choose another image">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
             <button id="runButton" class="primary-action" type="submit" data-state="empty" title="Choose a map screenshot">
               <svg class="primary-action-icon" viewBox="0 0 24 24" aria-hidden="true">
                 <g class="primary-action-icon-state primary-action-icon-empty">
@@ -93,7 +59,7 @@
               <span class="primary-action-label">Choose image</span>
             </button>
 
-            <button id="settingsButton" class="settings-button" type="button" aria-haspopup="dialog" aria-controls="settingsDialog">
+            <button id="settingsButton" aria-label="Settings" class="settings-button" type="button" aria-haspopup="dialog" aria-controls="settingsDialog">
               <svg class="settings-icon" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M4 7h4"></path>
                 <circle cx="10.5" cy="7" r="2.25"></circle>
@@ -109,8 +75,9 @@
             </button>
           </div>
         </form>
+      </header>
 
-        <section id="progressPanel" class="progress-panel" aria-live="polite" hidden>
+      <section id="progressPanel" class="progress-panel" aria-live="polite" hidden>
           <div class="progress-head">
             <div>
               <span class="eyebrow">Run</span>
@@ -139,31 +106,18 @@
           </div>
         </section>
 
-        <section class="history-panel" aria-labelledby="historyTitle">
-          <div class="history-head">
-            <h2 id="historyTitle">History</h2>
-          </div>
-          <p id="historyEmpty" class="history-empty">No saved generations yet.</p>
-          <ol id="historyList" class="history-list"></ol>
-        </section>
-
-        <p class="project-credit">
-          A project by <a href="https://ethanmckanna.com" target="_blank" rel="noreferrer">Ethan McKanna</a>
-        </p>
-      </aside>
-
       <main class="workspace">
         <h2 id="workspaceTitle" class="sr-only">Ready for a screenshot</h2>
 
         <section class="preview-stage">
           <div class="preview-header">
             <nav class="tabs" aria-label="Preview tabs">
-              <button class="tab active" type="button" data-tab="input">Image</button>
+              <button class="tab active" type="button" aria-pressed="true" data-tab="input">Image</button>
               <button class="tab" type="button" data-tab="boundary">Boundary</button>
               <button class="tab" type="button" data-tab="geojson">GeoJSON</button>
             </nav>
             <div id="outputActions" class="output-actions" aria-label="Output actions" hidden>
-              <a id="downloadLink" class="output-action disabled" href="#" aria-disabled="true" title="Download GeoJSON">
+              <a id="downloadLink" class="output-action disabled" href="#" aria-disabled="true" aria-label="Download GeoJSON" title="Download GeoJSON">
                 <svg class="output-action-icon" viewBox="0 0 24 24" aria-hidden="true">
                   <path d="M12 4v10"></path>
                   <path d="m7.5 10.5 4.5 4.5 4.5-4.5"></path>
@@ -171,14 +125,14 @@
                 </svg>
                 <span class="output-action-label">Download</span>
               </a>
-              <button id="copyButton" class="output-action" type="button" title="Copy GeoJSON" disabled>
+              <button id="copyButton" class="output-action" type="button" aria-label="Copy GeoJSON" title="Copy GeoJSON" disabled>
                 <svg class="output-action-icon" viewBox="0 0 24 24" aria-hidden="true">
                   <rect x="8" y="8" width="11" height="11" rx="2.5"></rect>
                   <path d="M5 15.5v-9A1.5 1.5 0 0 1 6.5 5h9"></path>
                 </svg>
                 <span class="output-action-label">Copy</span>
               </button>
-              <button id="reportTrigger" class="output-action output-action-report" type="button" title="Report issue" disabled>
+              <button id="reportTrigger" class="output-action output-action-report" type="button" aria-label="Report issue" title="Report issue" disabled>
                 <svg class="output-action-icon" viewBox="0 0 24 24" aria-hidden="true">
                   <path d="M6 21V5.5"></path>
                   <path d="M7 5.5h10.5l-2 4 2 4H7"></path>
@@ -190,13 +144,17 @@
 
           <div class="pane active" id="inputPane" data-pane="input">
             <label id="dropZone" class="drop-zone primary-drop" data-drop-target for="imageInput">
-              <input id="imageInput" name="image" type="file" accept="image/*" form="runForm" />
-              <span class="drop-mark" aria-hidden="true"></span>
+              <input id="imageInput" aria-label="Choose image" name="image" type="file" accept="image/*" form="runForm" />
               <span class="drop-copy">
-                <span class="eyebrow drop-eyebrow">Image Upload</span>
-                <strong id="dropTitle" class="drop-title">Drop or paste map screenshot</strong>
+                <strong id="dropTitle" class="drop-title">Map to GeoJSON</strong>
+                <span class="drop-description">Drop or paste a screenshot to trace the map boundary.</span>
+                <span class="choose-image">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m-5 5 5-5 5 5M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></svg>
+                  Choose image
+                </span>
                 <span id="dropMeta" class="drop-meta">PNG, JPG, WebP, AVIF, GIF, BMP, TIFF, SVG</span>
               </span>
+              <img src="/static/atlas.svg" class="atlas" alt="" width="650" height="420" />
             </label>
             <div id="imageToggle" class="image-toggle" aria-label="Image preview mode" hidden>
               <button class="image-mode active" type="button" data-image-mode="original">Original</button>
@@ -212,61 +170,48 @@
             <div id="boundaryMap" class="boundary-map" role="img" aria-label="Generated GeoJSON boundary on OpenFreeMap"></div>
             <svg id="boundarySvg" class="boundary-fallback" role="img" aria-label="Generated GeoJSON boundary preview"></svg>
             <div id="boundaryEmpty" class="preview-placeholder boundary-placeholder" aria-label="Boundary preview placeholder">
-              <div class="boundary-preview-art" aria-hidden="true">
-                <img class="boundary-preview-image boundary-preview-image-light" src="/static/boundary-preview-placeholder.jpg" alt="" loading="lazy" decoding="async" />
-                <img class="boundary-preview-image boundary-preview-image-dark" src="/static/boundary-preview-placeholder-dark.jpg" alt="" loading="lazy" decoding="async" />
-              </div>
               <div class="placeholder-copy">
                 <span class="eyebrow">Boundary</span>
-                <strong>Polygon on map</strong>
-                <span>Exported area with fit, fill, and outline.</span>
+                <strong>Boundary preview</strong>
+                <span>Build a boundary to see it on the map.</span>
               </div>
             </div>
           </div>
 
           <div class="pane geojson-pane" id="geojsonPaneWrapper" data-pane="geojson">
             <div id="geojsonEmpty" class="preview-placeholder geojson-placeholder" aria-label="GeoJSON preview placeholder">
-              <div class="geojson-preview-art" aria-hidden="true">
-                <div class="preview-code-bar">
-                  <span></span>
-                  <span></span>
-                  <span></span>
-                </div>
-                <pre>{
-  "type": "FeatureCollection",
-  "features": [
-    {
-      "geometry": {
-        "type": "Polygon",
-        "coordinates": [...]
-      },
-      "properties": {
-        "source": "map screenshot"
-      }
-    }
-  ]
-}</pre>
-              </div>
               <div class="placeholder-copy">
                 <span class="eyebrow">GeoJSON</span>
-                <strong>FeatureCollection</strong>
-                <span>Coordinates and source properties.</span>
+                <strong>GeoJSON preview</strong>
+                <span>Build a boundary to inspect its coordinates.</span>
               </div>
             </div>
             <pre class="code-pane" id="geojsonPane" aria-label="Generated GeoJSON output"></pre>
           </div>
         </section>
       </main>
+
+      <section class="history-panel" aria-labelledby="historyTitle">
+          <div class="history-head">
+            <h2 id="historyTitle">History</h2>
+            <span>Saved in this browser</span>
+          </div>
+          <p id="historyEmpty" class="history-empty">Your saved boundaries will appear here.</p>
+          <ol id="historyList" class="history-list"></ol>
+        </section>
+
+        <p class="project-credit">
+          A project by <a href="https://ethanmckanna.com" target="_blank" rel="noreferrer">Ethan McKanna</a>
+        </p>
     </div>
 
     <dialog id="settingsDialog" class="settings-dialog" aria-labelledby="settingsTitle">
       <div class="settings-sheet">
         <div class="settings-head">
           <div>
-            <span class="eyebrow">Settings</span>
-            <h2 id="settingsTitle">Run Settings</h2>
+            <h2 id="settingsTitle">Settings</h2>
           </div>
-          <button id="settingsCloseButton" class="icon-action" type="button" title="Close settings" aria-label="Close settings">x</button>
+          <button id="settingsCloseButton" class="icon-action" type="button" title="Close settings" aria-label="Close settings">×</button>
         </div>
 
         <section class="settings-section" aria-labelledby="fitSettingsTitle">
@@ -289,15 +234,15 @@
               <input id="seedYInput" form="runForm" name="seed_y" type="number" min="0" step="1" placeholder="pixel y" />
             </label>
             <label class="field compact">
-              <span>Confidence Floor</span>
+              <span>Confidence floor</span>
               <input id="confidenceInput" form="runForm" name="min_confidence" type="number" min="0" max="1" step="0.01" value="0.55" />
             </label>
             <label class="field compact">
-              <span>Control Points</span>
+              <span>Control points</span>
               <input id="controlInput" form="runForm" name="min_control_points" type="number" min="0" max="12" step="1" value="3" />
             </label>
             <label class="field compact">
-              <span>Simplify PX</span>
+              <span>Simplify (px)</span>
               <input id="simplifyInput" form="runForm" name="simplify_px" type="number" min="0" max="10" step="0.05" value="6" />
             </label>
           </div>
@@ -343,10 +288,9 @@
       <form id="reportForm" class="report-form" method="dialog">
         <div class="report-dialog-head">
           <div>
-            <span class="eyebrow">Report</span>
-            <h2 id="reportDialogTitle">Generation Issue</h2>
+            <h2 id="reportDialogTitle">Report an issue</h2>
           </div>
-          <button id="reportCloseButton" class="icon-action" type="button" title="Close report form" aria-label="Close report form">x</button>
+          <button id="reportCloseButton" class="icon-action" type="button" title="Close report form" aria-label="Close report form">×</button>
         </div>
 
         <label class="field">
@@ -376,7 +320,6 @@
       </form>
     </dialog>
 
-    <script src="https://unpkg.com/maplibre-gl@5.24.0/dist/maplibre-gl.js" defer></script>
     <script src="/static/app.js?v=__MAP_BOUNDARY_ASSET_VERSION__" defer></script>
   </body>
 </html>
