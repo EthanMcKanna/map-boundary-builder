@@ -1,9 +1,7 @@
-"""Model-first service-area segmentation.
+"""Trace clear overlays directly and use the packaged model for ambiguous maps.
 
-One packaged ONNX model produces the mask for every input style. The LAB
-auto-fill clusterer remains as the single deterministic fallback, used only
-when the model output is degenerate. There are no style branches and no
-referee re-runs.
+Explicit model settings and guidance always use the model path. LAB clustering
+provides a final fallback for degenerate predictions.
 """
 
 from __future__ import annotations
@@ -27,6 +25,7 @@ from .extract import (
     mask_to_geometry,
     resolve_extraction_hints,
 )
+from .overlay import overlay_mask
 from .model_extract import (
     ModelExtractionConfig,
     load_onnx_session,
@@ -90,11 +89,28 @@ def segment_image(
     threshold: float | None = None,
     hints: ExtractionHints | dict[str, object] | None = None,
 ) -> ExtractionResult:
-    """Extract the service-area mask, model first, auto-fill fallback.
+    """Extract the service-area mask with an optional model or user hint.
 
     Raises ValueError when neither producer yields a usable boundary.
     """
     extraction_hints = resolve_extraction_hints(hints)
+    if model_path is None and threshold is None and not (extraction_hints.seed_point or extraction_hints.target_rgb):
+        mask = overlay_mask(rgb)
+        if mask is not None:
+            try:
+                geometry, count = mask_to_geometry(mask, simplify_px)
+            except ValueError:
+                pass
+            else:
+                return ExtractionResult(
+                    mask=mask,
+                    style="overlay",
+                    pixel_geometry=geometry,
+                    coverage_ratio=float(mask.mean()),
+                    contour_count=count,
+                    confidence=extraction_confidence(mask, "overlay", count),
+                    diagnostics={"segmentation_engine": "overlay"},
+                )
     model_result = _model_segmentation(
         rgb,
         model_path=model_path,

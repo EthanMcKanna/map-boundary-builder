@@ -35,6 +35,7 @@ PIPELINE_VERSION_FILES = (
     "osm_places_seed.json.gz",
     "osm_road_points_seed.npz",
     "osm_roads.py",
+    "overlay.py",
     "pipeline.py",
     "place_match.py",
     "road_match.py",

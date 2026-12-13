@@ -1,6 +1,7 @@
 import os
 import unittest
 from http import HTTPStatus
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -45,6 +46,21 @@ class LocalWebHandlerTests(unittest.TestCase):
             ):
                 request.handle_create_run()
         return captured_response, captured_threads
+
+    def test_terminal_event_has_bounded_inline_geometry(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            state = web.RunState("test", None, "map.png", root, root / "in.png", root / "out.json", root)
+            web.record_event(state, {"status": "complete", "details": {"city": "Phoenix"}})
+            state.output_path.write_text('{"type":"FeatureCollection","features":[]}')
+            payload = web.completed_result(state)
+            self.assertEqual(payload["geojson"]["features"], [])
+            self.assertEqual(payload["city"], "Phoenix")
+            self.assertNotIn("events", payload)
+            state.output_path.write_text(" " * (512 * 1024) + "{}")
+            fallback = web.completed_result(state)
+            self.assertNotIn("geojson", fallback)
+            self.assertEqual(fallback["artifacts"]["geojson"], "/api/runs/test/artifact/geojson")
 
     def test_create_run_builds_pipeline_options(self) -> None:
         response, threads = self.create_run(

@@ -51,7 +51,7 @@ def prewarm_generation_runtime() -> dict[str, Any]:
 def warm_segmentation_runtime() -> dict[str, Any]:
     import numpy as np
 
-    from .segment import segment_image
+    from .segment import default_model_path, segment_image
 
     # A textured basemap with a translucent-style blue fill sub-region, so the
     # warmup loads the ONNX session and exercises the same threshold, repair,
@@ -64,7 +64,7 @@ def warm_segmentation_runtime() -> dict[str, Any]:
     blended = rgb.astype(np.float32)
     blended[fill] = blended[fill] * 0.45 + np.array([40, 150, 230], dtype=np.float32) * 0.55
     rgb = np.clip(blended, 0, 255).astype(np.uint8)
-    result = segment_image(rgb)
+    result = segment_image(rgb, model_path=default_model_path())
     diagnostics = result.diagnostics or {}
     return {
         "engine": diagnostics.get("segmentation_engine", result.style),
