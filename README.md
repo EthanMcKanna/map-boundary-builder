@@ -104,10 +104,14 @@ Supplying a seed point also preserves native SVG coordinates. Raster inputs
 keep their source dimensions. Low-support predictions on trip itineraries
 and very small diffuse masks are rejected unless a seed or color is supplied.
 
-`MAP_BOUNDARY_LOOKUP_SECONDS` defaults to 12. Live geocoder and Overpass
-calls share this budget. Each new socket timeout is capped by the remaining
-time, so this is not a hard deadline for the entire request. Setting it to
-zero or setting `MAP_BOUNDARY_BLOCK_NETWORK=1` disables live lookups.
+`MAP_BOUNDARY_LOOKUP_SECONDS` defaults to 12. After local matching, the
+pipeline waits up to that many seconds for the entire live fallback,
+including geocoding, Overpass and any extra matching work. Local extraction
+and fitting run outside this budget. On timeout the pipeline keeps the
+pixel outline, sets `live_lookup_timeout` in the summary and skips result
+caching. A blocked provider may finish in the background. Failed provider
+queries can be retried on the next run. Setting the budget to zero or
+setting `MAP_BOUNDARY_BLOCK_NETWORK=1` disables live lookups.
 The packaged place data has limited geographic coverage and live geocoding
 defaults to the US.
 

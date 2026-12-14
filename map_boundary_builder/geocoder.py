@@ -87,10 +87,10 @@ def _geocode_cached(query: str, limit: int, country_codes: str, allow_network: b
                 },
             )
             try:
-                with urlopen(request, timeout=lookup_timeout(NOMINATIM_TIMEOUT_SECONDS)) as response:
+                with urlopen(request, timeout=lookup_timeout(NOMINATIM_TIMEOUT_SECONDS, cache_path)) as response:
                     payload = json.loads(response.read().decode("utf-8"))
             except Exception:
-                record_lookup_failure()
+                record_lookup_failure(cache_path)
                 payload = []
             else:
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -153,10 +153,10 @@ def geocode_photon(query: str, *, limit: int, country_codes: str, allow_network:
                 },
             )
             try:
-                with urlopen(request, timeout=lookup_timeout(5)) as response:
+                with urlopen(request, timeout=lookup_timeout(5, cache_path)) as response:
                     payload = json.loads(response.read().decode("utf-8"))
             except Exception:
-                record_lookup_failure()
+                record_lookup_failure(cache_path)
                 return []
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             cache_path.write_text(json.dumps(payload, indent=2) + "\n")

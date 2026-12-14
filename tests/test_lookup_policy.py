@@ -48,6 +48,32 @@ def test_local_misses_cannot_poison_live_geocodes_or_derived_arrays(services, mo
     assert not budget.failed
 
 
+def test_ambiguous_street_fragment_does_not_invent_a_city():
+    assert "Willowbrook" not in georeference.place_query_text("Ook Ave")
+    assert georeference.place_query_text("Willowbrook") == "Willowbrook"
+
+
+def test_failed_provider_queries_are_only_skipped_for_the_current_run(services, monkeypatch):
+    calls = []
+
+    def request(req, timeout):
+        calls.append(req.host)
+        if len(calls) <= 2:
+            raise TimeoutError
+        return BytesIO(b'[{"lon":1,"lat":2}]')
+
+    monkeypatch.setattr(geocoder, "urlopen", request)
+    with live_lookups(1) as budget:
+        assert not geocoder.geocode("Retry Island")
+        assert not geocoder.geocode("Retry Island")
+        assert budget.failed
+    assert len(calls) == len(set(calls)) == 2
+    with live_lookups(1) as retry:
+        assert geocoder.geocode("Retry Island")
+        assert not retry.failed
+    assert len(calls) == 3
+
+
 def test_expired_budget_reaches_threads_and_misses_are_retryable(services, monkeypatch):
     calls = []
 
