@@ -269,7 +269,17 @@ def overlay_mask(rgb: np.ndarray) -> np.ndarray | None:
         if support < 0.95 * area or cv2.countNonZero(region & midtone) < 0.28 * area:
             return None
         region = cv2.erode(region, np.ones((3, 3), np.uint8))
-    elif not dark and not inverted:
+    elif inverted:
+        # A fixed white threshold can split a shaded cutout where the
+        # basemap darkens. Only expand it if the locally calibrated fill
+        # also explains almost all of the original bright region.
+        dim = cv2.inRange(hsv, (0, 0, 180), (179, 16, 231))
+        if cv2.countNonZero(dim) > .05 * dim.size:
+            zone = _clear_zone(rgb, hsv)
+            if (zone is not None and np.count_nonzero(zone) > 1.10 * area
+                    and np.count_nonzero(zone & (region > 0)) > .90 * area):
+                return zone
+    elif not dark:
         # Closing gaps must not silently absorb whole unshaded blocks.
         # A single stroke width also cannot describe disconnected fills.
         if support < 0.95 * area or len(retained) != 1:

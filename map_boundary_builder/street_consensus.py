@@ -331,7 +331,7 @@ def fit_consensus(
 
 
 def fit_card_detail(rgb: np.ndarray, city: str | None) -> GeoreferenceResult | None:
-    """Check one high-resolution upright proposal for an outlined dark card."""
+    """Check one high-resolution upright proposal for a muted, outlined card."""
     h, w = rgb.shape[:2]
     if not 180 <= min(h, w) <= 512 or min(h, w) < .45 * max(h, w):
         return None

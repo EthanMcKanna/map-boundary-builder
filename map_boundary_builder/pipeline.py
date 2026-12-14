@@ -409,8 +409,12 @@ def _fit_card(rgb, opts, city):
         return None
     fit = fit_consensus(frame, (), city)
     detail = fit is None
-    if detail and sample.mean() < 125 and rich < .10:
+    if detail and rich < .10:
         fit = fit_card_detail(frame, city)
+        # A pale panel often has text with stronger contrast than the
+        # streets. Require the full small-map support on those panels.
+        if fit and sample.mean() >= 125 and fit.road_match.tie_points < 24:
+            return None
     if fit is None:
         return None
     extraction = bordered_extraction(frame, opts.simplify_px)
