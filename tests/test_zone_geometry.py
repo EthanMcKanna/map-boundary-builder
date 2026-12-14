@@ -137,3 +137,22 @@ def test_road_crossing_an_island_does_not_promote_matching_legend_symbol():
     assert mask is not None
     assert mask[350, 350] and mask[211, 350]
     assert not mask[60, 60] and not mask[385, 350]
+
+
+def test_clipped_road_does_not_hide_exclusions_or_remove_a_matching_satellite():
+    from map_boundary_builder.zone_fill import _regions
+
+    image = np.full((520, 520, 3), 245, np.uint8)
+    evidence = np.zeros(image.shape[:2], np.uint8)
+    for region, ink in (
+        (np.s_[100:421, 50:421], (245, 195, 109)),
+        (np.s_[486:, :157], (249, 213, 143)),
+        (np.s_[:45, 450:495], (247, 192, 108)),
+    ):
+        image[region] = ink
+        evidence[region] = 255
+    cv2.circle(evidence, (200, 220), 54, 0, -1)
+    mask = _regions(image, evidence, 5, "translucent")
+    assert mask is not None
+    assert mask[30, 460] and mask[130, 100]
+    assert not mask[500, 90] and not mask[220, 200]

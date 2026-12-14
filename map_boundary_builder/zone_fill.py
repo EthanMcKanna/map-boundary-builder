@@ -92,6 +92,23 @@ def _regions(rgb, evidence, radius, style: _Style):
         keep &= areas > 0.02 * large
     if keep.sum() > 12:
         return None
+    if translucent and keep.sum() > 1:
+        # A clipped road can be wide enough to survive the opening and
+        # trip the frame check. Compare detached edge pieces against the
+        # main zone before rejecting a map with otherwise clear holes.
+        x, y = stats[:, :2].T
+        edge = (x == 0) | (y == 0) | (x + widths == joined.shape[1]) | (y + heights == joined.shape[0])
+        fragments = np.flatnonzero(keep & edge & (areas < .10 * large))
+        if fragments.size:
+            step = max(1, min(joined.shape) // 160)
+            patch = rgb[::step, ::step]
+            ids = labels[::step, ::step]
+            ink = np.median(patch[ids == 1 + np.argmax(areas[1:])], axis=0)
+            tolerance = max(16, .16 * np.ptp(ink))
+            for i in fragments:
+                pixels = patch[ids == i]
+                if len(pixels) and np.max(np.abs(np.median(pixels, axis=0) - ink)) > tolerance:
+                    keep[i] = False
     zone = keep[labels].astype(np.uint8)
     if style == "print" and keep.sum() > 1:
         # A station symbol can split a thin arm from a colored zone.
