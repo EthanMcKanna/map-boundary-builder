@@ -19,7 +19,7 @@ def _disk(radius):
 def _regions(rgb, evidence, radius, style: _Style):
     """Bridge interrupted streets, keeping sizeable voids and nested islands."""
     translucent = style == "translucent"
-    opening = 7 if translucent else 3
+    opening = 9 if translucent else 3
     if translucent:
         red, _, blue, _ = cv2.mean(rgb, mask=evidence)
         if blue > red:
@@ -40,10 +40,12 @@ def _regions(rgb, evidence, radius, style: _Style):
         # road. Bridge spans supported from opposite sides along either axis.
         span = radius * 4
         vertical = cv2.morphologyEx(
-            joined, cv2.MORPH_CLOSE, np.ones((span * 2 + 1, 1), np.uint8)
+            joined, cv2.MORPH_CLOSE, np.ones((span * 2 + 1, 1), np.uint8),
+            borderType=cv2.BORDER_CONSTANT, borderValue=0,
         )
         horizontal = cv2.morphologyEx(
-            joined, cv2.MORPH_CLOSE, np.ones((1, span * 2 + 1), np.uint8)
+            joined, cv2.MORPH_CLOSE, np.ones((1, span * 2 + 1), np.uint8),
+            borderType=cv2.BORDER_CONSTANT, borderValue=0,
         )
         white = cv2.inRange(rgb, (251,) * 3, (255,) * 3)
         content = cv2.blur(white, (span, span))
@@ -71,11 +73,37 @@ def _regions(rgb, evidence, radius, style: _Style):
             (np.minimum(widths, heights) > 0.027 * min(joined.shape))
             & ((areas < 0.86 * widths * heights) | (areas > 0.011 * large))
         )
-    if style in {"muted", "gradient"}:
+    if style == "gradient":
+        # A smaller satellite in the same faint wash can be valid. Keep
+        # compact, irregular patches away from the mainland. A small chip
+        # just off the rim is often a fragment behind a shield or road.
+        mainland = keep & (areas > 0.02 * large)
+        satellites = (
+            keep & ~mainland
+            & (np.minimum(widths, heights) > 0.55 * np.maximum(widths, heights))
+            & (areas > 0.31 * widths * heights)
+        )
+        if satellites.any():
+            zone = mainland[labels].astype(np.uint8)
+            near = cv2.dilate(zone, np.ones((radius * 10 + 1,) * 2, np.uint8))
+            satellites[np.bincount(labels[near > 0], minlength=n) > 0] = False
+        keep = mainland | satellites
+    elif style == "muted":
         keep &= areas > 0.02 * large
     if keep.sum() > 12:
         return None
     zone = keep[labels].astype(np.uint8)
+    if style == "print" and keep.sum() > 1:
+        # A station symbol can split a thin arm from a colored zone.
+        # Reconnect only through visible ink within reach of both pieces.
+        smaller = keep & (areas < large)
+        other = smaller[labels].astype(np.uint8)
+        window = np.ones((radius * 4 + 1,) * 2, np.uint8)
+        gap = cv2.dilate(zone ^ other, window) & cv2.dilate(other, window)
+        if cv2.countNonZero(gap):
+            symbols = cv2.inRange(rgb, (0,) * 3, (230,) * 3)
+            bridge = cv2.morphologyEx(zone, cv2.MORPH_CLOSE, window)
+            zone |= cv2.dilate(gap, window) & bridge & cv2.dilate(symbols, _disk(1))
     if translucent:
         compact = (np.minimum(widths, heights) > 0.53 * np.maximum(widths, heights)) & (
             areas > 0.5 * widths * heights
@@ -114,6 +142,62 @@ def _regions(rgb, evidence, radius, style: _Style):
     return zone
 
 
+def _refine_muted(rgb, zone, evidence, radius):
+    """Separate the tint from gray ground and overprinted features.
+
+    Estimate a flat background mode. Only peel material that matches the
+    background. Darker streets, captions and white lines are occluders.
+    """
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    hist = cv2.calcHist([gray], [0], None, [256], [0, 256]).ravel()
+    mode = 160 + int(hist[160:235].argmax())
+    if hist[mode] < 0.035 * zone.size:
+        return zone
+    ground = cv2.inRange(rgb, (mode - 14,) * 3, (mode + 14,) * 3)
+    kernel = np.ones((3, 3), np.uint8)
+    size = (radius * 2 + 1,) * 2
+    ink = cv2.blur(cv2.morphologyEx(evidence, cv2.MORPH_OPEN, kernel), size)
+    clear = cv2.blur(cv2.morphologyEx(ground, cv2.MORPH_OPEN, kernel), size)
+    contact = cv2.blur(zone * 255, size)
+    zone[(ink >= clear) & (ink > 22) & (contact > 20)] = 1
+    zone[ground > 0] = 0
+    zone = cv2.medianBlur(zone, 5)
+
+    # In some print styles parks replace the tint right up to the edge.
+    # Only admit small patches supported by a substantial part of the zone,
+    # and never treat a green service area as an overprinted park.
+    red, green, blue, _ = cv2.mean(rgb, mask=evidence)
+    if blue > green > red:
+        parks = cv2.inRange(cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV), (25, 40, 120), (82, 175, 249))
+        parks = cv2.morphologyEx(parks, cv2.MORPH_CLOSE, _disk(3))
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(parks)
+        if n > 1:
+            near = cv2.dilate(zone, _disk(radius))
+            counts = np.bincount(labels[near > 0], minlength=n)
+            area = stats[:, cv2.CC_STAT_AREA]
+            keep = (counts > 0.35 * area) & (area > 0.0004 * zone.size) & (area < 0.04 * zone.size)
+            keep[0] = False
+            zone |= keep[labels].astype(np.uint8)
+    return cv2.morphologyEx(zone, cv2.MORPH_CLOSE, _disk(3))
+
+
+def _clear_inlets(rgb, zone):
+    """Undo bridges across blue inlets that continue into exterior water."""
+    r, _, b = cv2.split(rgb)
+    water = cv2.inRange(rgb, (180, 210, 225), (245, 255, 255)) & cv2.inRange(
+        cv2.subtract(b, r), 8, 65
+    )
+    if cv2.countNonZero(water) <= 0.008 * zone.size:
+        return
+    water = cv2.morphologyEx(water, cv2.MORPH_OPEN, _disk(3))
+    water = cv2.morphologyEx(water, cv2.MORPH_CLOSE, _disk(5))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(water)
+    hits = np.bincount(labels[zone > 0], minlength=n)
+    inlet = (hits > 0.005 * cv2.countNonZero(zone)) & (hits < 0.84 * stats[:, cv2.CC_STAT_AREA])
+    inlet[0] = False
+    zone[inlet[labels]] = 0
+
+
 def _clear_gaps(rgb, zone, style: _Style, night):
     """Fill lettering and swatches. Only keep gaps that expose the base map."""
     contours, tree = cv2.findContours(zone, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
@@ -124,11 +208,11 @@ def _clear_gaps(rgb, zone, style: _Style, night):
         return 0
     translucent = style == "translucent"
     level = 226 if style in {"translucent", "muted"} else 249
+    if style == "gradient":
+        level = 251
     if night:
         level = 205
     ground = cv2.inRange(rgb, (level,) * 3, (255,) * 3)
-    if style == "gradient":
-        ground = cv2.inRange(rgb, (251,) * 3, (255,) * 3)
     # Small breaks in a gradient are often tile seams or a white
     # station label. Revisit significant occluded cells separately.
     minimum = max(100, (0.004 if style == "gradient" else 0.00042) * zone.size)
@@ -251,6 +335,11 @@ def _dominant_ink(sample):
     palette = np.bincount(bins, minlength=32768)
     candidates = np.flatnonzero(palette >= 0.018 * len(flat))
     for i in candidates[palette[candidates].argsort()[::-1][:8]]:
+        # Even the furthest colors in these bins cannot reach a 27-level
+        # channel separation. Skip costly medians of paper and gray streets.
+        channels = (i >> 10, (i >> 5) & 31, i & 31)
+        if max(channels) - min(channels) < 3:
+            continue
         color = np.median(flat[bins == i], axis=0).astype(int)
         if max(color) < 145 or min(color) >= 250:
             continue
@@ -269,17 +358,18 @@ def printed_zone(rgb: np.ndarray) -> np.ndarray | None:
     sample = np.ascontiguousarray(rgb[::stride, ::stride])
     # Negating a dark map preserves chroma distances. Only admit the
     # result if we can verify actual cutouts, never an inverted UI panel.
-    center = sample[len(sample) // 4 : 3 * len(sample) // 4]
-    night = (center.max(axis=2) < 58).mean() > 0.12 and (
-        sample.min(axis=2) > 250
-    ).mean() < 0.015
+    r, g, b = cv2.split(sample)
+    low = cv2.min(cv2.min(r, g), b)
+    high = cv2.max(cv2.max(r, g), b)
+    center = high[len(high) // 4 : 3 * len(high) // 4]
+    night = (center < 58).mean() > 0.12 and (low > 250).mean() < 0.015
     if night:
         sample = cv2.bitwise_not(sample)
         rgb = cv2.bitwise_not(rgb)
-    low = sample.min(axis=2)
-    neutral = sample.max(axis=2) - low <= 9
+        low, high = cv2.bitwise_not(high), cv2.bitwise_not(low)
+    neutral = high - low <= 9
     white = np.mean(low >= 251)
-    if 0.006 < np.mean(sample.max(axis=2) < 110) < 0.34 and white < 0.10:
+    if 0.006 < np.mean(high < 110) < 0.34 and white < 0.10:
         enclosed = _enclosed_wash(rgb)
         if enclosed is not None:
             return enclosed
@@ -293,14 +383,29 @@ def printed_zone(rgb: np.ndarray) -> np.ndarray | None:
     if proposal is None:
         return None
     evidence, radius, style = proposal
+    if style == "gradient":
+        # Exclude substantial dark letterboxing from the estimate of
+        # typical street width. The original pixel frame is preserved.
+        sheet = high > 110
+        height = np.count_nonzero(sheet.mean(axis=1) > 0.55) * stride
+        width = np.count_nonzero(sheet.mean(axis=0) > 0.55) * stride
+        if 0.35 * short < min(height, width) < 0.8 * short:
+            radius = max(6, round((2 * min(height, width) + short) / 180))
     zone = _regions(rgb, evidence, radius, style)
     if zone is None:
         return None
+    if style == "muted":
+        zone = _refine_muted(rgb, zone, evidence, radius)
+    elif style == "gradient":
+        _clear_inlets(rgb, zone)
     holes = _clear_gaps(rgb, zone, style, night)
     if style == "gradient":
         _restore_occluded_gaps(rgb, zone)
     if (night or style == "translucent") and not holes:
         return None
+    if style == "print" and holes:
+        # Remove hairline bridges that seal narrow mouths into false holes.
+        zone = cv2.morphologyEx(zone, cv2.MORPH_OPEN, _disk(2))
     area = cv2.countNonZero(zone)
     if not 0.05 * zone.size < area < 0.77 * zone.size or holes > 20:
         return None
@@ -320,7 +425,12 @@ def printed_zone(rgb: np.ndarray) -> np.ndarray | None:
         # Reject only small fragments outside every retained shell.
         outlines = cv2.findContours(zone, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
         for c in outlines:
-            if cv2.contourArea(c) < 0.004 * area:
+            x, y, width, height = cv2.boundingRect(c)
+            at_edge = min(x, y, w - x - width, h - y - height) <= 0
+            narrow = min(width, height) < 0.4 * max(width, height)
+            # Thin detached tails at the frame are typically cut-off roads.
+            limit = 0.012 if at_edge and narrow else 0.004
+            if cv2.contourArea(c) < limit * area:
                 cv2.drawContours(zone, [c], 0, 0, -1)
     return _textured_fill(rgb, zone * 255, min_gradient=7 if holes else 12)
 
@@ -383,6 +493,12 @@ def _ink_mask(
         # across the fill, so bridge the interruption before opening.
         if ink[2] > 0:
             evidence = cv2.morphologyEx(evidence, cv2.MORPH_CLOSE, _disk(3))
+        elif ink[0] > 0:
+            # A road in the same hue as the fill can overshoot its
+            # chroma range. Recover it only next to a stable patch of ink.
+            core = cv2.morphologyEx(evidence, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+            near = cv2.dilate(core, np.ones((11, 11), np.uint8))
+            evidence |= near & cv2.inRange(response, 135, 255)
         return evidence, max(4, round(short / 103)), "translucent"
     return evidence, max(5, round(short / 72)), "muted"
 

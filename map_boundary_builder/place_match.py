@@ -142,8 +142,9 @@ def inferred_area_name(controls: list[ControlPoint]) -> str | None:
         return None
     kind = "region" if regional else "city"
     names = set()
+    observed_cities = set()
     for area, name, lon, lat, west, south, east, north in _named_areas():
-        if area != kind:
+        if area != kind and not regional:
             continue
         if not all(west <= c.geocode.lon <= east and south <= c.geocode.lat <= north for c in controls):
             continue
@@ -151,9 +152,19 @@ def inferred_area_name(controls: list[ControlPoint]) -> str | None:
         # major city. Require an observed place near the area's own center.
         cx, cy = lonlat_to_mercator(lon, lat)
         distances = np.hypot(x - cx, y - cy)
+        if regional and area == "city":
+            # A large municipality may span a regional-sized crop. Require
+            # a direct city label matched to its own center inside the fit.
+            if np.max(distances) <= 40_000 and any(
+                distance < 150 and _key(c.label.text) == _key(name)
+                for distance, c in zip(distances, controls)
+            ):
+                observed_cities.add(name)
+            continue
         if np.min(distances) > (min(12_000, span * 0.25) if regional else 4_000):
             continue
         if np.max(distances) > (100_000 if regional else 18_000):
             continue
         names.add(name)
+    names = names or observed_cities
     return names.pop() if len(names) == 1 else None

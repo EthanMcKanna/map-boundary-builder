@@ -99,6 +99,26 @@ def _locations(features, cities, *, side=SIDE, zooms=ZOOMS, strength=.65):
     return selected
 
 
+def _area_average(crop, size):
+    """Pool wide atlas windows using a summed-area table at fractional edges."""
+    height, width = crop.shape
+    w, h = size
+    # The standard resampler is faster for small reductions. Bound the
+    # temporary table at 32 MB and its signed 32-bit sums below 2**31.
+    if crop.dtype != np.uint8 or width < 4 * w or height < 4 * h or crop.size > 8_000_000:
+        return cv2.resize(crop, size, interpolation=cv2.INTER_AREA).astype(np.float32)
+    integral = cv2.integral(crop)
+    # Bilinearly interpolate the integral using integer weights. The
+    # factors w*h cancel against the pixel area when taking differences.
+    x, wx = np.divmod(np.arange(w + 1, dtype=np.int64) * width, w)
+    y, wy = np.divmod(np.arange(h + 1, dtype=np.int64)[:, None] * height, h)
+    nx, ny = np.minimum(x + 1, width), np.minimum(y + 1, height)
+    top = integral[y, x] * (w - wx) + integral[y, nx] * wx
+    bottom = integral[ny, x] * (w - wx) + integral[ny, nx] * wx
+    values = top * (h - wy) + bottom * wy
+    return np.rint(np.diff(np.diff(values, axis=1), axis=0) / crop.size).astype(np.float32)
+
+
 def _rectify(features, peak, side, margin):
     tile = roads._tile(peak.city)
     factor = len(tile) / roads.GRID
@@ -111,7 +131,7 @@ def _rectify(features, peak, side, margin):
     center = (peak.x * factor - .5, peak.y * factor - .5)
     size = (u + 2 * margin, v + 2 * margin)
     crop = cv2.getRectSubPix(tile, tuple(round(n * step) for n in size), center)
-    ref = cv2.resize(crop, size, interpolation=cv2.INTER_AREA).astype(np.float32)
+    ref = _area_average(crop, size)
 
     def detail(a):
         smooth = cv2.GaussianBlur(a, (5, 5), 1)
@@ -166,7 +186,7 @@ def _correct(features, peak, side, margin, grid, patch):
     return updated, errors[keep], samples
 
 
-def _verify(features, coarse, peak):
+def _verify(features, coarse, peak, *, compare_prior=False):
     initial = _correct(coarse, peak, 144, 16, 6, 27)
     if initial is None:
         return None
@@ -189,9 +209,23 @@ def _verify(features, coarse, peak):
     _, score, _, (x, y) = cv2.minMaxLoc(scores)
     if score < .32 or max(abs(x - 8), abs(y - 8)) > 1:
         return None
+    final_score = scores[8, 8]
     scores[6:11, 6:11] = -1
     if score - scores.max() < .1:
         return None
+    if compare_prior:
+        # Many accurate labels may already give a good pose. Compare
+        # whole-frame correlation *at* each pose, without applying the
+        # template matching offset to either of them.
+        if (len(errors) < 18 or best.score < .48
+                or abs(best.rotation - peak.rotation) > .06
+                or abs(best.span / peak.span - 1) > .07
+                or np.hypot(best.x - peak.x, best.y - peak.y) > .04 * peak.span):
+            return None
+        before, atlas, _ = _rectify(features, peak, DETAIL, 8)
+        initial_score = cv2.matchTemplate(atlas, before, cv2.TM_CCOEFF_NORMED)[8, 8]
+        if final_score < max(.32, initial_score + .035):
+            return None
     return best, errors * best.span / DETAIL, samples
 
 
@@ -290,17 +324,25 @@ def _reflected(field, score, rotation=0.):
     return False
 
 
-def _fit_candidates(field, proposals, w, h):
+def _fit_candidates(field, proposals, w, h, *, compare_prior=False):
     coarse = cv2.GaussianBlur(field, (7, 7), 1.4)
     for proposal in proposals:
-        verified = _verify(field, coarse, proposal)
+        verified = _verify(field, coarse, proposal, compare_prior=compare_prior)
         if not verified:
             continue
         peak, errors, samples = verified
         if peak.score < .39 or (peak.score < .50 and len(errors) < 18):
             continue
-        if peak.score < .70 and _reflected(field, peak.score, peak.rotation):
-            return None
+        if peak.score < .70:
+            if compare_prior:
+                # Ten or more label controls already identify the region.
+                # Test the mirrored road network in that same window.
+                mirror = _verify(cv2.flip(field, 1), cv2.flip(coarse, 1),
+                                 replace(peak, rotation=-peak.rotation))
+                if mirror and mirror[0].score >= peak.score - .04:
+                    continue
+            elif _reflected(field, peak.score, peak.rotation):
+                return None
         result = roads._registration(peak, errors, samples, w, h, patches=49)
         # cv2.resize rounds only the short axis to an integral sample count.
         # Restore that fractional pixel before moving into screenshot space.
@@ -411,11 +453,14 @@ def fit_nearby(rgb, prior):
     return None
 
 
-def refine_pose(rgb, prior):
+def refine_pose(rgb, prior, *, compare_prior=False):
     """Use the label fit as a proposal, without a new global search."""
     h, w = rgb.shape[:2]
     if not 10 <= prior.span <= 2.2 * roads.GRID:
         return None
+    if compare_prior:
+        # The labels constrain the region. Only test that one window.
+        return _fit_candidates(roads._street_field(rgb), (prior,), w, h, compare_prior=True)
     # Prefer unmasked streets in regional views, where individual road
     # lines can be as thin as a single pixel.
     field = roads._street_field(rgb) if prior.span > roads.GRID else _strokes(rgb)

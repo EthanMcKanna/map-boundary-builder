@@ -47,12 +47,28 @@ def _index(path):
             return data["records"], data["regions"].tolist()
 
 
-def lookup(labels, streets=False):
+# OCR can append a parking pictogram (P) and adjacent transit symbols.
+# Keep designators like "Station B" and avoid broad fuzzy name matching.
+_PARKING = re.compile(r"(?i:\b(?:station|park\s*(?:and|&)\s*ride))((?:\s+[A-Z]){0,2}\s+P)$")
+
+
+def _site_key(text):
+    symbols = _PARKING.search(text)
+    if symbols:
+        text = text[:symbols.start(1)]
+    return normalize(text)
+
+
+def lookup(labels, streets=False, *, implicit=False):
     keys = {}
     for i, label in enumerate(labels[:400]):
         if label.confidence < 75:
             continue
-        key = street_key(label.text) if streets else normalize(label.text)
+        text = label.text
+        # Preserve the case clue when OCR joins "E" and "Fairview Rd".
+        if streets and re.match(r"^[NSEW][A-Z][a-z]{2,}", text) and _ROAD_SUFFIX.search(text.lower().strip()):
+            text = text[1:]
+        key = street_key(text, implicit=implicit) if streets else _site_key(text)
         if not key:
             continue
         if (
@@ -173,24 +189,34 @@ def _hypotheses(pairs, short, pinned):
     # markers should not overwhelm a smaller, much more precise consensus.
     support = np.maximum(0, 1 - (distance / radius) ** 2).sum(axis=1)
     spacing = (0.024 if pinned else 0.04) * short
+    # Road samples repeatedly share coordinates and labels. Keep the
+    # scalar duplicate checks in Python rather than boxing NumPy scalars
+    # inside the innermost pair loop.
+    pixels = source.tolist()
+    coords = target.tolist()
+    words = [m.key.lstrip("@") for m in matches]
     seen = set()
     for row in np.argsort(-support)[:64]:
         ids = []
         keys = set()
-        for n in np.argsort(distance[row]):
+        separation = float(spacing * abs(gain[row]))
+        for n in np.argsort(distance[row]).tolist():
             if distance[row, n] >= radius:
                 break
-            m = matches[n]
-            if any(
-                abs(source[n] - source[k]) < spacing or abs(target[n] - target[k]) < spacing * abs(gain[row])
-                for k in ids
-            ):
+            word = words[n]
+            if word in keys:
                 continue
-            word = m.key.lstrip("@")
-            if any(key in word or word in key for key in keys):
-                continue
-            keys.add(word)
-            ids.append(n)
+            for k in ids:
+                if (
+                    abs(pixels[n] - pixels[k]) < spacing
+                    or abs(coords[n] - coords[k]) < separation
+                    or words[k] in word
+                    or word in words[k]
+                ):
+                    break
+            else:
+                keys.add(word)
+                ids.append(n)
         # Text can sit between two adjacent symbols. Also score the
         # tight core so extra, mispaired symbols cannot pull its scale.
         tight = [n for n in ids if distance[row, n] < 0.012 * short] if pinned else []
@@ -204,15 +230,18 @@ def _hypotheses(pairs, short, pinned):
             yield [matches[n] for n in group]
 
 
-def _fit(points, short):
+def _fit(points, short, shape=None):
     s = np.array([complex(*m.point.pixel) for m in points])
     t = np.array([complex(*m.point.mercator) for m in points])
     center = s - s.mean()
     ss = (abs(center) ** 2).sum()
-    if ss / len(s) < (0.105 * short) ** 2:
+    # The minor eigenvalue of a 2D covariance matrix is the spread
+    # across the long axis. Compute it directly from the complex moments.
+    minor = (ss - abs(center @ center)) / (2 * (len(s) - 1))
+    clustered = ss < len(s) * (0.105 * short) ** 2 or minor < (0.04 * short) ** 2
+    if clustered and (shape is None or len(s) < 5 or minor < (0.018 * short) ** 2):
         return
-    axes = np.linalg.eigvalsh(np.cov([s.real, s.imag]))
-    if axes[0] < (0.04 * short) ** 2:
+    if clustered and sum(m.explicit and len(m.key) >= 7 for m in points) < 3:
         return
     k = (t - t.mean()) @ center.conj() / ss
     offset = t.mean() - k * s.mean()
@@ -220,16 +249,33 @@ def _fit(points, short):
     if abs(k) < 0.5 or abs(k) > 100:
         return
     leverage = 1 / len(s) + abs(center) ** 2 / ss
-    omission = (errors / (1 - leverage)).max() / abs(k) / short
+    heldout = errors / (1 - leverage)
+    omission = heldout.max() / abs(k) / short
+    if clustered:
+        # A handful of points can fit tightly while implying a very
+        # uncertain pose at the opposite corner. Compute every corner's
+        # change under every leave-one-out refit via the hat matrix.
+        h, w = shape
+        if omission > 0.011 or minor < 36 * np.mean(errors**2) / abs(k)**2:
+            return
+        corners = np.array([0, w, -h * 1j, w - h * 1j]) - s.mean()
+        if abs(corners).max() > 3.25 * np.sqrt(ss):
+            return
+        influence = 1 / len(s) + np.outer(corners, center.conj()) / ss
+        shifts = abs(influence) * heldout / abs(k)
+        if np.linalg.norm(shifts, axis=1).max() > 0.012 * short:
+            return
     median = float(np.median(errors))
     return k, offset, errors, omission, median / abs(k) / short
 
 
-def proposals(rgb, labels, city=None, markers=None):
+def proposals(rgb, labels, city=None, markers=None, *, implicit=False):
     hits = lookup(labels)
-    roads = lookup(labels, streets=True)
+    roads = lookup(labels, streets=True, implicit=implicit)
+    if implicit:
+        hits = {r: sites for r, sites in hits.items() if len(sites) >= 2 and len(roads.get(r, ())) >= 2}
     for region, streets in roads.items():
-        if region in hits or len(streets) >= 7:
+        if region in hits or (not implicit and len(streets) >= 7):
             for key, row in streets.items():
                 hits.setdefault(region, {})["@" + key] = row
     short = min(rgb.shape[:2])
@@ -249,7 +295,7 @@ def proposals(rgb, labels, city=None, markers=None):
             pinned = bool(group)
             pairs = _candidates(hits[region], labels, group)
             for subset in _hypotheses(pairs, short, pinned):
-                fit = _fit(subset, short)
+                fit = _fit(subset, short, rgb.shape[:2] if pinned else None)
                 if fit:
                     yield region, pinned, subset, fit
 
@@ -259,12 +305,13 @@ _ROAD_SUFFIX = re.compile(
 )
 
 
-def street_key(text):
+def street_key(text, *, implicit=False):
     text = re.sub(r"^(?:north|south|east|west|[nsew]) +", "", text.lower().replace(".", "").strip())
-    if not _ROAD_SUFFIX.search(text):
+    suffix = _ROAD_SUFFIX.search(text)
+    if not suffix and not implicit:
         return None
-    key = normalize(_ROAD_SUFFIX.sub("", text))
-    if len(key) >= 4 and key not in _GENERIC and not key[0].isdigit():
+    key = normalize(text[: suffix.start()] if suffix else text)
+    if len(key) >= (5 if implicit else 4) and key not in _GENERIC and not key[0].isdigit():
         return key
 
 
@@ -343,16 +390,17 @@ def _station_controls(rgb, labels, region, subset, k, origin):
     return result
 
 
-def locate(rgb, labels, city, minimum, *, markers=None):
-    """Return a reliable marker fit or an approximate starting view for manual review."""
+def _options(rgb, labels, city, minimum, markers, *, implicit=False):
     options = []
     h, w = rgb.shape[:2]
     for region, pinned, subset, (k, origin, residuals, omission, fraction) in proposals(
-        rgb, labels, city, markers
+        rgb, labels, city, markers, implicit=implicit
     ):
         n = len(subset)
         precise = sum(m.explicit and len(m.key) >= 7 for m in subset)
         road_count = sum(m.key.startswith("@") for m in subset)
+        if implicit and (n < 6 or road_count < 2 or n - road_count < 2):
+            continue
         street_support = not pinned and n >= 7 and road_count >= 4 and abs(np.angle(k)) <= 0.14
         if n < max(4, minimum) or omission > 0.15 or fraction > 0.05:
             continue
@@ -386,6 +434,18 @@ def locate(rgb, labels, city, minimum, *, markers=None):
                 )
             )
         options.append((pinned, score, -fraction, region, k, origin, residuals, subset, accepted))
+    return options
+
+
+def locate(rgb, labels, city, minimum, *, markers=None):
+    """Return a reliable marker fit or an approximate starting view for manual review."""
+    h, w = rgb.shape[:2]
+    options = _options(rgb, labels, city, minimum, markers)
+    if not options and len(labels) >= 12:
+        # Some transit maps omit road suffixes, e.g. "Mainland" for
+        # "Mainland Drive". Only use these names for a draft with separate
+        # POI support. Never replace or break a tie between existing fits.
+        options = _options(rgb, labels, city, minimum, [], implicit=True)
     if not options:
         return None
     options.sort(key=lambda option: option[:3], reverse=True)

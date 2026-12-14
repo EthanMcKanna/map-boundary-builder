@@ -72,3 +72,23 @@ def test_inferred_name_requires_one_supported_area(monkeypatch):
     neighbor = ("city", "Neighbor", -99.95, *area[3:])
     monkeypatch.setattr(place_match, "_named_areas", lambda: (area, neighbor))
     assert place_match.inferred_area_name(points) is None
+
+
+def test_wide_city_requires_direct_center_label_and_preserves_region(monkeypatch):
+    area = ("city", "Central", -100, 32, -100.2, 31.8, -99.8, 32.2)
+    monkeypatch.setattr(place_match, "_named_areas", lambda: (area,))
+
+    def point(text, lon):
+        label = OcrLabel(text, lon * 100, 200, 30, 18, 95)
+        place = place_match.GeocodeResult(text, lon, 32, text, None, .8)
+        return place_match.ControlPoint(label, place)
+
+    others = [point(str(i), -100 + i * .04) for i in [-4, -3, -2, -1, 1, 2, 3, 4]]
+    assert place_match.inferred_area_name(others) is None
+    assert place_match.inferred_area_name(others + [point("Central", -99.97)]) is None
+    support = others + [point("Central", -100)]
+    assert place_match.inferred_area_name(support) == "Central"
+    assert place_match.inferred_area_name(support + [point("Edge", -99.79)]) is None
+    region = ("region", "Metro", *area[2:])
+    monkeypatch.setattr(place_match, "_named_areas", lambda: (area, region))
+    assert place_match.inferred_area_name(support) == "Metro"

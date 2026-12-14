@@ -271,5 +271,33 @@
     "query": "[out:json][timeout:80];nw[\"name\"][~\"^(amenity|shop|leisure|public_transport|station|tourism|railway|place)$\"~\".\"](32.61,-97.12,32.96,-97.05);out tags center;",
     "timestamp": "2026-12-13T23:46:49Z",
     "sha256": "3106cb82e79c5ca4d69bb1dc57409514d70ecd978001f50332faf89b5d0dc39d"
+  },
+  {
+    "name": "FoxValley",
+    "region": "Chicago",
+    "query": "[out:json][timeout:45];nw[\"name\"][~\"^(amenity|shop|leisure|public_transport|station|tourism|railway|place)$\"~\".\"](41.68,-88.39,41.85,-88.09);out tags center;",
+    "timestamp": "2026-12-12T21:21:21Z",
+    "sha256": "7fe4ee01eb058f3438de57d34c59d76922a69590b9697e46fbc6dc1b3ce1b886"
+  },
+  {
+    "name": "Joliet",
+    "region": "Chicago",
+    "query": "[out:json][timeout:45];nw[\"name\"][~\"^(amenity|shop|leisure|public_transport|station|tourism|railway|place)$\"~\".\"](41.44,-88.32,41.63,-88.04);out tags center;",
+    "timestamp": "2026-12-14T00:45:43Z",
+    "sha256": "d2fc4a42ed295dc7945da93fcae0cc2913af158258110ed114ab0a2646f2a6c9"
+  },
+  {
+    "name": "NorthwestCook",
+    "region": "Chicago",
+    "query": "[out:json][timeout:45];nw[\"name\"][~\"^(amenity|shop|leisure|public_transport|station|tourism|railway|place)$\"~\".\"](41.97,-88.22,42.21,-87.94);out tags center;",
+    "timestamp": "2026-12-12T21:21:21Z",
+    "sha256": "d7d18b8f797281d7244410e646662325b67c6e34b4341051a551962a96f093ee"
+  },
+  {
+    "name": "RoundLake",
+    "region": "Chicago",
+    "query": "[out:json][timeout:45];nw[\"name\"][~\"^(amenity|shop|leisure|public_transport|station|tourism|railway|place)$\"~\".\"](42.25,-88.21,42.48,-87.97);out tags center;",
+    "timestamp": "2026-12-14T00:45:43Z",
+    "sha256": "1f4d9a852d9635186b7739888c77f8797e20ad3102f199c2d198cc9ca803fd46"
   }
 ]
