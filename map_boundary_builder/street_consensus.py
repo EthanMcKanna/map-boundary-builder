@@ -394,7 +394,12 @@ def card_window(rgb: np.ndarray) -> tuple[int, int, int, int] | None:
         if threshold == 7 and windows:
             break
         active = delta >= threshold
-        rows = np.mean(active, axis=1) > .61
+        coverage = np.mean(active, axis=1)
+        rows = coverage > .61
+        if threshold == 2:
+            # Faint JPEGs can dip just below the row cutoff for one sample.
+            # Bridge only a majority-active row, never a blank divider.
+            rows[1:-1] |= rows[:-2] & rows[2:] & (coverage[1:-1] > .50)
         runs = np.flatnonzero(np.diff(np.r_[0, rows, 0])).reshape(-1, 2)
         candidates = []
         for top, bottom in runs:
