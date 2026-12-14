@@ -92,6 +92,23 @@ def _regions(rgb, evidence, radius, style: _Style):
         keep &= areas > 0.02 * large
     if keep.sum() > 12:
         return None
+    if translucent and keep.sum() > 1:
+        # A clipped road can be wide enough to survive the opening and
+        # trip the frame check. Compare detached edge pieces against the
+        # main zone before rejecting a map with otherwise clear holes.
+        x, y = stats[:, :2].T
+        edge = (x == 0) | (y == 0) | (x + widths == joined.shape[1]) | (y + heights == joined.shape[0])
+        fragments = np.flatnonzero(keep & edge & (areas < .10 * large))
+        if fragments.size:
+            step = max(1, min(joined.shape) // 160)
+            patch = rgb[::step, ::step]
+            ids = labels[::step, ::step]
+            ink = np.median(patch[ids == 1 + np.argmax(areas[1:])], axis=0)
+            tolerance = max(16, .16 * np.ptp(ink))
+            for i in fragments:
+                pixels = patch[ids == i]
+                if len(pixels) and np.max(np.abs(np.median(pixels, axis=0) - ink)) > tolerance:
+                    keep[i] = False
     zone = keep[labels].astype(np.uint8)
     if style == "print" and keep.sum() > 1:
         # A station symbol can split a thin arm from a colored zone.
@@ -110,6 +127,10 @@ def _regions(rgb, evidence, radius, style: _Style):
         )
         tiny = compact & ~keep & (areas > 0.00020 * source.size)
         tiny[0] = False
+        # A junction in the same hue as a warm fill can survive the
+        # opening. Require ink wider than the road on both axes.
+        if opening > 3:
+            tiny &= np.minimum(widths, heights) > opening + 2
         if tiny.any():
             outer = cv2.findContours(zone, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[
                 0
@@ -492,10 +513,12 @@ def _ink_mask(
         # removes narrow roads. With a contrasting hue it instead cuts
         # across the fill, so bridge the interruption before opening.
         if ink[2] > 0:
-            evidence = cv2.morphologyEx(evidence, cv2.MORPH_CLOSE, _disk(3))
+            evidence = cv2.morphologyEx(evidence, cv2.MORPH_CLOSE, _disk(4))
         elif ink[0] > 0:
             # A road in the same hue as the fill can overshoot its
             # chroma range. Recover it only next to a stable patch of ink.
+            # Suppress isolated JPEG artifacts before estimating that patch.
+            evidence = cv2.medianBlur(evidence, 3)
             core = cv2.morphologyEx(evidence, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
             near = cv2.dilate(core, np.ones((11, 11), np.uint8))
             evidence |= near & cv2.inRange(response, 135, 255)
@@ -552,6 +575,34 @@ def _enclosed_wash(rgb):
     painted = cells & (votes > 0.54 * mass)
     if not painted[large[0]]:
         return None
+    # A small island may have most of its tint obscured by lettering.
+    # Require both a surrounding clear cell and a solid patch of the
+    # mainland's ink at native resolution before reinstating it.
+    compact = (area > .50 * width * height) & (
+        np.minimum(width, height) >= .60 * np.maximum(width, height)
+    )
+    uncertain = cells & ~painted & compact & (area < gray.size * .001) & (votes > .10 * mass)
+    for i in np.flatnonzero(uncertain):
+        pad = max(width[i], height[i]) // 2
+        neighbors = labels[
+            max(0, y[i] - pad):y[i] + height[i] + pad,
+            max(0, x[i] - pad):x[i] + width[i] + pad,
+        ]
+        clear = cells[neighbors] & ~painted[neighbors] & (area[neighbors] > 3 * area[i])
+        if np.mean(clear) < .40:
+            continue
+        crop = np.s_[y[i]:y[i] + height[i], x[i]:x[i] + width[i]]
+        interior = labels[crop] == i
+        # Ignore brightness but compare all chromatic components. A road
+        # can project onto the fill direction while having a different hue.
+        pigment = rgb[crop][interior] - base
+        pigment -= pigment.mean(axis=1, keepdims=True)
+        match = np.zeros(interior.shape, np.uint8)
+        match[interior] = np.sum((pigment - ink) ** 2, axis=1) < .40**2 * (ink @ ink)
+        if cv2.countNonZero(match) > .12 * area[i] and cv2.countNonZero(
+            cv2.erode(match, _disk(1), borderValue=0)
+        ):
+            painted[i] = True
     # Dark labels are part of the surrounding cell. Use a local majority
     # of non-ink neighbors to place the boundary midway through the stroke.
     field = painted[labels].astype(np.uint8)

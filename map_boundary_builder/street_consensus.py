@@ -256,6 +256,9 @@ def _small_map_peaks(field, cities):
         upright = _rotate(field, angle)
         for peak in _locations(upright, cities, side=128, zooms=(1,), strength=1.)[:1]:
             yield replace(peak, rotation=float(np.deg2rad(angle)))
+    # The initial north-up search used an unclipped field. On small,
+    # low-contrast crops the clipped grid can also reveal an upright fit.
+    yield from _locations(field, cities, side=80, zooms=(1,), strength=1.)[:1]
 
 
 def _tilted(field, cities, *, dark):

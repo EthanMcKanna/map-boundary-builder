@@ -116,3 +116,43 @@ def test_faint_wash_exclusion_beside_transit_line():
     assert not result.mask[222, 313]
     assert result.mask[222, 222] and result.mask[222, 460]
     assert len(result.pixel_geometry.interiors) == 1
+
+
+def test_road_crossing_an_island_does_not_promote_matching_legend_symbol():
+    from map_boundary_builder.zone_fill import _enclosed_wash
+
+    paper = (245, 244, 240)
+    tint = (239, 186, 155)
+    image = np.full((700, 700, 3), paper, np.uint8)
+    for radius, color in ((245, tint), (78, paper)):
+        cv2.circle(image, (350, 350), radius, color, -1)
+        cv2.circle(image, (350, 350), radius, (40,) * 3, 2)
+
+    # Same partially inked cell inside the exclusion and outside the map.
+    for x, y in ((350, 350), (60, 60)):
+        cv2.circle(image, (x, y), 12, tint, -1)
+        cv2.line(image, (x - 15, y), (x + 15, y), (190,) * 3, 9)
+        cv2.circle(image, (x, y), 12, (40,) * 3, 2)
+    mask = _enclosed_wash(image)
+    assert mask is not None
+    assert mask[350, 350] and mask[211, 350]
+    assert not mask[60, 60] and not mask[385, 350]
+
+
+def test_clipped_road_does_not_hide_exclusions_or_remove_a_matching_satellite():
+    from map_boundary_builder.zone_fill import _regions
+
+    image = np.full((520, 520, 3), 245, np.uint8)
+    evidence = np.zeros(image.shape[:2], np.uint8)
+    for region, ink in (
+        (np.s_[100:421, 50:421], (245, 195, 109)),
+        (np.s_[486:, :157], (249, 213, 143)),
+        (np.s_[:45, 450:495], (247, 192, 108)),
+    ):
+        image[region] = ink
+        evidence[region] = 255
+    cv2.circle(evidence, (200, 220), 54, 0, -1)
+    mask = _regions(image, evidence, 5, "translucent")
+    assert mask is not None
+    assert mask[30, 460] and mask[130, 100]
+    assert not mask[500, 90] and not mask[220, 200]

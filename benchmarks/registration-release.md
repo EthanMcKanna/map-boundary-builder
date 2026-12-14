@@ -85,3 +85,24 @@ passed and all 90 mirrored controls were declined without export.
 The final seed was run only after the changes were frozen. All 270
 additional views passed. Rerunning this seed now constitutes regression
 testing. Reserve a fresh seed to evaluate future changes.
+
+## Follow-up on occlusion and scale
+
+The run below adds 90 difficult originals and their mirror controls to
+the compressed street-map suite. Including the previous runs, 1,530/1,530
+originals met all three criteria and 180/180 mirrored controls declined.
+The new upright check recovered a 218 by 317 Atlanta thumbnail with
+97.7% geographic overlap and 13.4 projected meters of worst corner error.
+
+```sh
+python -m tools.evaluate_map_challenge --level 3 --seed 1770289545 --mirrors --out out/additional.jsonl
+for seed in 310756252 212037935 849207 227979 871153 20607121 214946377 82719844; do
+  python -m tools.evaluate_zone_geometry --count 480 --stress --seed "$seed" --out "out/zones-$seed.json"
+done
+```
+
+Treat these seeds as regression data. The last geometry seed prompted
+a fix for clipped roads that resembled a detached service area. In that
+batch, cases 34 and 477 still missed the ring criteria despite high area
+overlap. See [occluded islands](transit-geometry.md#occluded-islands) for
+a separate test that deliberately hides much of the small island's tint.
