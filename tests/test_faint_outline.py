@@ -43,6 +43,18 @@ def test_frame_sized_stroke_with_interior_notch_still_counts_as_second_zone():
     assert _isolated_outline(image) is None
 
 
+def test_corner_attachment_does_not_excuse_an_interior_branch():
+    from map_boundary_builder.segment import _panel_edge
+
+    labels = np.zeros((310, 350), np.int32)
+    labels[:, :3] = 1
+    labels[-3:, :] = 1
+    labels[18:23, :38] = 1
+    assert _panel_edge(labels, 1)
+    labels[145:150, :38] = 1
+    assert not _panel_edge(labels, 1)
+
+
 @pytest.mark.parametrize("dark", [False, True])
 def test_faint_crossing_streets_verify_a_loop_on_a_shaded_background(dark):
     ring = np.array([(40, 101), (300, 38), (340, 156), (492, 94), (557, 359), (240, 447), (64, 370)])
