@@ -330,6 +330,27 @@ def fit_consensus(
     return _fit_candidates(field, peaks, w, h)
 
 
+def fit_card_detail(rgb: np.ndarray, city: str | None) -> GeoreferenceResult | None:
+    """Check one high-resolution upright proposal for an outlined dark card."""
+    h, w = rgb.shape[:2]
+    if not 180 <= min(h, w) <= 512 or min(h, w) < .45 * max(h, w):
+        return None
+    resolution, entries = roads._metadata()
+    cities = [c for c in roads._candidates((), city) if entries[c].get("resolution", resolution) == resolution]
+    if not cities:
+        return None
+    # Capping the response reduces the weight of JPEG edges and lettering. Keep
+    # the original correlation, pose and reflection checks on the winner.
+    field = np.minimum(_strokes(rgb), 5)
+    if np.count_nonzero(field >= 5) < .012 * field.size:
+        return None
+    peaks = _locations(field, cities, side=128, strength=1.)[:1]
+    fit = _fit_candidates(field, peaks, w, h)
+    if fit is None or fit.road_match.tie_points < 18:
+        return None
+    return fit
+
+
 def _reflected(field, score, rotation=0.):
     # A reflected grid can resemble blocks in a different city at a
     # different zoom. Search across the atlas for a competing explanation.
@@ -383,7 +404,11 @@ def card_window(rgb: np.ndarray) -> tuple[int, int, int, int] | None:
     w = small.shape[1]
     rails = np.concatenate([small[:, :3], small[:, -3:]], axis=1).reshape(-1, 3)
     background = np.median(rails, axis=0).astype(np.int16)
-    if np.mean(np.max(np.abs(rails.astype(np.int16) - background), axis=1) <= 6) < .90:
+    noise = np.max(np.abs(rails.astype(np.int16) - background), axis=1)
+    quiet = np.mean(noise <= 6)
+    # A compressed card can tint a narrow margin. Permit small deviations
+    # only if nearly the entire rail is still close to one background tone.
+    if quiet < .80 or (quiet < .90 and np.mean(noise <= 12) < .97):
         return None
     delta = np.max(np.abs(small.astype(np.int16) - background), axis=2)
     # Some basemaps are only a few levels away from system gray.
@@ -410,7 +435,16 @@ def card_window(rgb: np.ndarray) -> tuple[int, int, int, int] | None:
                 continue
             left, right = cols[0], cols[-1] + 1
             if left < .015 * w or right > .985 * w:
-                continue
+                if quiet >= .90:
+                    continue
+                # Bleed reached the side of the screenshot. Preserve the
+                # faint row limits and use stronger contrast for the sides.
+                cols = np.flatnonzero(np.mean(delta[top:bottom] >= 14, axis=0) > .28)
+                if len(cols) < .62 * w:
+                    continue
+                left, right = cols[0], cols[-1] + 1
+                if left < .015 * w or right > .985 * w:
+                    continue
             pad = max(1, round(w * .008))
             rect = left + pad, top + pad, right - left - 2 * pad, bottom - top - 2 * pad
             candidates.append(tuple(int(n * step) for n in rect))

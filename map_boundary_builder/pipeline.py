@@ -391,7 +391,7 @@ def _fit_card(rgb, opts, city):
     from shapely.affinity import translate
 
     from .road_match import _in_image
-    from .street_consensus import card_window, fit_consensus
+    from .street_consensus import card_window, fit_card_detail, fit_consensus
 
     rect = card_window(rgb)
     if rect is None:
@@ -408,6 +408,9 @@ def _fit_card(rgb, opts, city):
     if white > .20 or rich > .80 or _letterboxed(rgb, x, y, w, h):
         return None
     fit = fit_consensus(frame, (), city)
+    detail = fit is None
+    if detail and sample.mean() < 125 and rich < .10:
+        fit = fit_card_detail(frame, city)
     if fit is None:
         return None
     extraction = bordered_extraction(frame, opts.simplify_px)
@@ -416,6 +419,8 @@ def _fit_card(rgb, opts, city):
             extraction = segment_image(frame, simplify_px=opts.simplify_px)
         except ValueError:
             return None
+    if detail and (extraction.diagnostics or {}).get("segmentation_engine") != "stroke":
+        return None
     if (_unsupported_map(extraction, (), frame)
             or fit.transform.confidence * extraction.confidence < opts.min_confidence):
         return None

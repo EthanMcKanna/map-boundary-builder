@@ -117,6 +117,35 @@ def test_phone_frame_and_markers_preserve_the_whole_outline(tmp_path, city, seed
     assert result["passed"] and result["iou"] >= .98, result
 
 
+@pytest.mark.parametrize(("city", "seed", "style"), [
+    ("Austin", 56626476, "night"),
+    ("Denver", 1009274283, "pale"),
+])
+def test_compression_tinted_margins_recover_without_accepting_busy_edges(tmp_path, city, seed, style):
+    scene = render(city, seed, style, 3, card=True)
+    image = cv2.cvtColor(cv2.imdecode(scene[0], cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+    assert street_consensus.card_window(image) is not None
+    result = evaluate(tmp_path / "card.jpg", city, scene)
+    assert result["passed"], result
+    image[::2, :5] = 0
+    assert street_consensus.card_window(image) is None
+
+
+@pytest.mark.parametrize(("city", "seed"), [
+    ("Miami", 1894035589),
+    ("Phoenix", 3382844974),
+    ("Los Angeles", 2293302029),
+    ("Denver", 2818692180),
+    ("Dallas", 1586111070),
+])
+def test_dark_outline_card_keeps_city_and_rejects_reflection(tmp_path, city, seed):
+    scene = render(city, seed, "outline", 3, card=True)
+    result = evaluate(tmp_path / "panel.jpg", city, scene)
+    assert result["passed"], result
+    rgb = cv2.cvtColor(cv2.imdecode(scene[0], cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+    assert pipeline._fit_card(cv2.flip(rgb, 1), pipeline.PipelineOptions(), None) is None
+
+
 def test_card_coordinates_and_explicit_city_limit():
     jpeg, _, _, _, _ = render("Dallas", 923837653, "muted", 1, card=True)
     screen = cv2.cvtColor(cv2.imdecode(jpeg, cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
