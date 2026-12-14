@@ -147,6 +147,10 @@ def _run(
     started = time.monotonic()
     timings: dict[str, float] = {}
     summary = _base_summary(image_path, city, timings)
+    if prior is not None and prior.summary.get("not_to_scale"):
+        # A detailed pass can recover a warning absent in the retained
+        # labels. Supplying a city does not make that diagram to scale.
+        summary["not_to_scale"] = True
     path = Path(image_path)
     debug = Path(debug_dir) if debug_dir is not None else None
 
@@ -175,6 +179,7 @@ def _run(
 
         road_fit = None
         overview_crop = None
+        detail_read = False
         if prior is None:
             emit("extract", 20, "Extracting boundary and reading labels")
             window = _road_window(rgb, opts)
@@ -202,12 +207,13 @@ def _run(
                     road_fit = candidate
                 timings["road_region_s"] = round(time.monotonic() - search_start, 3)
             if road_fit is None and _can_preview(opts) and height > width * 1.3:
+                probe = time.monotonic()
                 card = _fit_card(rgb, opts, city)
+                timings["card_s"] = round(time.monotonic() - probe, 3)
                 if card:
                     extraction, road_fit = card
                     if trace:
                         trace(extraction)
-                    timings["card_s"] = round(time.monotonic() - start, 3)
             if road_fit is None:
                 border = extraction
                 extraction, labels, error = _extract(
@@ -233,13 +239,24 @@ def _run(
             if extraction is not None and not paper and (preview or early_overview):
                 paper = _printed_transit_diagram(rgb, extraction, labels) or _unscaled(labels)
             native_labels = None
-            recover = (early_overview and not preview and not city and not labels
-                       and extraction is not None
-                       and (extraction.diagnostics or {}).get("segmentation_engine") == "zone-fill")
+            # Printed artwork can have a gray page and a colored fill. On
+            # small thumbnails its fine legends vanish, leaving only one or
+            # two large names. Read the native text before a global search.
+            zone = extraction is not None and (extraction.diagnostics or {}).get("segmentation_engine") == "zone-fill"
+            recover = zone and not city and (
+                (early_overview and not preview and not labels)
+                or ((early_overview or preview) and len(labels) <= 4 and _colored_ink(rgb))
+            )
             if (paper and (preview or early_overview)) or recover:
                 start = time.monotonic()
-                native_labels = _read_labels(normalized, rgb, opts, preview=False)
+                if recover and not paper and max(width, height) <= 720 and min(width, height) >= 400:
+                    native_labels = _read_labels(normalized, rgb, opts, preview=False, detail=True)
+                    detail_read = True
+                else:
+                    native_labels = _read_labels(normalized, rgb, opts, preview=False)
                 timings["ocr_retry_s"] = round(time.monotonic() - start, 3)
+                if not paper and recover:
+                    paper = _printed_transit_diagram(rgb, extraction, native_labels) or _unscaled(native_labels)
                 if paper or len(native_labels) > 8:
                     labels = native_labels
                     preview = early_overview = False
@@ -314,9 +331,12 @@ def _run(
                     or road_fit.transform.confidence * extraction.confidence < opts.min_confidence
                 ):
                     road_fit = None
-                    start = time.monotonic()
-                    labels = _read_labels(normalized, rgb, opts, preview=False)
-                    timings["ocr_retry_s"] = round(time.monotonic() - start, 3)
+                    if native_labels is not None:
+                        labels = native_labels
+                    else:
+                        start = time.monotonic()
+                        labels = _read_labels(normalized, rgb, opts, preview=False)
+                        timings["ocr_retry_s"] = round(time.monotonic() - start, 3)
             summary["ocr_label_count"] = len(labels)
             if extraction is None:
                 return _failed_result("no_boundary_found", str(error), summary=summary, labels=labels)
@@ -346,7 +366,24 @@ def _run(
             debug_dir=debug, options=opts, summary=summary, timings=timings,
             road_fit=road_fit, overview_crop=overview_crop, started=started, emit=emit,
             retry_ocr=prior is None and opts.allow_tesseract_fallback,
+            detail_read=detail_read or prior is not None,
         )
+
+
+def _letterboxed(rgb, x, y, w, h):
+    height, width = rgb.shape[:2]
+    if min(x, y, width - x - w, height - y - h) < 12:
+        return False
+    samples = (
+        rgb[:y // 2:3, ::4], rgb[(height + y + h) // 2::3, ::4],
+        rgb[::4, :x // 2:3], rgb[::4, (width + x + w) // 2::3],
+    )
+    return all(np.max(band) < 65 and np.ptp(band) < 12 for band in samples)
+
+
+def _colored_ink(rgb):
+    sample = rgb[::5, ::5]
+    return bool(np.mean(np.max(sample, axis=2) < 60) > .003 and np.mean(np.ptp(sample, axis=2) > 32) > .10)
 
 
 def _fit_card(rgb, opts, city):
@@ -361,11 +398,14 @@ def _fit_card(rgb, opts, city):
         return None
     x, y, w, h = rect
     frame = rgb[y:y + h, x:x + w]
-    # A large white print panel surrounded by app chrome is a poor road
-    # template. Trace the full page first instead of delaying its preview.
+    # Skip speculative atlas searches inside white print panels and
+    # isolated flat-color fills. The full image can still match roads.
     sample = frame[::5, ::5]
-    if (np.mean(np.min(sample, axis=2) >= 248) > .30
-            and np.mean(np.ptp(sample, axis=2) > 32) > .06):
+    white = np.mean(np.min(sample, axis=2) >= 248)
+    rich = np.mean(np.ptp(sample, axis=2) > 32)
+    # A scan displayed in a letterbox has uniform bands on all four
+    # sides. Keep real app cards with status text and controls eligible.
+    if white > .20 or rich > .80 or _letterboxed(rgb, x, y, w, h):
         return None
     fit = fit_consensus(frame, (), city)
     if fit is None:
@@ -446,8 +486,12 @@ def _use_road_preview(rgb: np.ndarray, opts: PipelineOptions) -> bool:
     return bool(high - low >= 28)
 
 
-def _read_labels(path: Path, rgb: np.ndarray, opts: PipelineOptions, *, preview: bool) -> tuple[OcrLabel, ...]:
+def _read_labels(
+    path: Path, rgb: np.ndarray, opts: PipelineOptions, *, preview: bool, detail: bool = False,
+) -> tuple[OcrLabel, ...]:
     limits = {"rapidocr_max_dimension": 352, "rapidocr_detector_limit_type": "max"} if preview else {}
+    if detail:
+        limits = {"rapidocr_detector_limit_side_len": 896}
     try:
         return tuple(extract_ocr_labels_from_rgb(
             str(path), rgb, allow_tesseract_fallback=False, cache=opts.ocr_cache, **limits,
@@ -572,6 +616,7 @@ def _georeference_and_export(
     started: float,
     emit: ProgressCallback,
     retry_ocr: bool,
+    detail_read: bool = False,
     road_fit: GeoreferenceResult | None = None,
     overview_crop: tuple[int, int, int, int] | None = None,
 ) -> PipelineResult:
@@ -624,8 +669,13 @@ def _georeference_and_export(
         return georeference
 
     paper = _paper_zone(rgb, extraction)
-    unscaled = _unscaled(labels)
+    unscaled = bool(summary.get("not_to_scale")) or _unscaled(labels)
     diagram = unscaled or _printed_transit_diagram(rgb, extraction, labels)
+    # Illustrated zones can have colored margins or gray basemaps and
+    # no legend. Let their own landmarks propose a reviewable placement.
+    dense_zone = (
+        len(labels) >= 18 and (extraction.diagnostics or {}).get("segmentation_engine") == "zone-fill"
+    )
     proposal = None
     if unscaled:
         summary["not_to_scale"] = True
@@ -636,7 +686,12 @@ def _georeference_and_export(
         # per-request policy also reaches nested place and geocode workers.
         with local_lookups():
             georeference = None if unscaled else road_fit
-            if georeference is None and (paper or diagram) and len(labels) >= 4:
+            tried_local = False
+            if georeference is None and dense_zone and not (paper or diagram):
+                # Preserve established geographic fits on labeled city maps.
+                georeference = local_fit()
+                tried_local = True
+            if georeference is None and (paper or diagram or dense_zone) and len(labels) >= 4:
                 from .civic import fit_landmarks, find_markers
                 from .landmarks import locate
 
@@ -669,14 +724,32 @@ def _georeference_and_export(
                     from .road_match import confirm_landmarks
 
                     candidate = confirm_landmarks(rgb, proposal)
-                if proposal and paper:
+                if (
+                    not proposal and not candidate and diagram and options.allow_manual_placement
+                    and not detail_read and len(labels) >= 10
+                    and (len(labels) >= 48 or unscaled or _colored_ink(rgb))
+                    and min(height, width) < 880 and max(height, width) <= 2 * min(height, width)
+                ):
+                    # A second sampling scale can separate names touching
+                    # roads. Restrict it to unresolved diagrams and require
+                    # a human review of every placement recovered here.
+                    detail = _read_labels(normalized_path, rgb, options, preview=False, detail=True)
+                    if _unscaled(detail):
+                        unscaled = True
+                        summary["not_to_scale"] = True
+                    if detail:
+                        proposal = locate(rgb, detail, city, options.min_control_points, markers=markers)
+                        if proposal:
+                            labels = detail
+                            summary["ocr_label_count"] = len(labels)
+                if proposal and (paper or dense_zone):
                     diagram = True
                 if candidate and candidate.transform.confidence * extraction.confidence >= options.min_confidence:
                     georeference = candidate
                 timings["landmarks_s"] = round(time.monotonic() - start, 3)
             # On schematics keep a reviewable draft. A street or destination
             # name alone must never place the entire service area.
-            if georeference is None and not unscaled and not proposal:
+            if georeference is None and not unscaled and not proposal and not tried_local:
                 georeference = local_fit()
             if road_fit and "street_field_s" in timings and len(labels) >= 3:
                 from .road_match import corroborate
@@ -1087,7 +1160,8 @@ def _unscaled(labels):
     # OCR often collapses spaces in narrow legends or splits the warning
     # across two lines. Require both fragments to be near one another.
     words = [(re.sub("[^a-z]", "", l.text.lower()), l) for l in labels if l.confidence >= 70]
-    if any("nottoscale" in word or "norepresentalaescala" in word for word, _ in words):
+    # A thin initial s is easily lost next to a line break in "to scale".
+    if any("nottoscale" in word or "mapnottocale" in word or "norepresentalaescala" in word for word, _ in words):
         return True
     for word, label in words:
         if not word.endswith(("mapnot", "not", "norepresenta")):
@@ -1111,6 +1185,9 @@ def _printed_transit_diagram(rgb: np.ndarray, extraction: ExtractionResult, labe
         r"see\s*inset\s*map|zonas?\s*de\s*servicio|rutas?\s*de\s*\w+|autobuses|transportation\s*center)\b",
         text, re.I,
     ):
+        return True
+    if (len(labels) >= 18 and (extraction.diagnostics or {}).get("segmentation_engine") == "zone-fill"
+            and any(re.fullmatch(r"(?:[a-z ]{1,5}\s+)?lin\s*k", label.text.strip(), re.I) for label in labels)):
         return True
     if len(labels) >= 40 and _paper_zone(rgb, extraction) and re.search(
         r"\b(?:station|hacia|servicio|bus|transit|pick\s*up)\b", text, re.I

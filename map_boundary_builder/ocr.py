@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from contextvars import ContextVar, copy_context
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -66,7 +67,7 @@ class OcrLabel:
 
 _CACHE_ROOT = Path(os.environ.get("MAP_BOUNDARY_CACHE_DIR", ".cache/map-boundary-builder"))
 OCR_CACHE_DIR = _CACHE_ROOT / "ocr-labels"
-OCR_CACHE_VERSION = "ocr-labels-v9"
+OCR_CACHE_VERSION = "ocr-labels-v10"
 OCR_VISUAL_CACHE_QUANTIZATION_MASK = 0xFC
 OCR_COARSE_VISUAL_CACHE_QUANTIZATION_MASK = 0xF8
 OCR_BORDER_COLOR_TOLERANCE = 6
@@ -1296,6 +1297,56 @@ def filter_ocr_labels_to_image_bounds(
     ]
 
 
+# Use the standard reader on sparse screenshots where a single misread
+# place can shift the whole map. For dense artwork the cost is dominated
+# by reading dozens of short captions, padded to the longest in each batch.
+_DENSE_MIN_BOXES = 24
+_DENSE_MODEL = Path(__file__).with_name("ocr_models") / "PP-OCRv6_rec_tiny.onnx"
+
+
+@lru_cache(maxsize=1)
+def _dense_reader():
+    from rapidocr_onnxruntime.ch_ppocr_rec import TextRecognizer
+
+    if not _DENSE_MODEL.is_file():
+        return None
+    return TextRecognizer({
+        "model_path": str(_DENSE_MODEL),
+        "rec_img_shape": [3, 48, 96],
+        "rec_batch_num": 1,
+        "intra_op_num_threads": 1,
+        "inter_op_num_threads": 1,
+    })
+
+
+@lru_cache(maxsize=1)
+def _caption_pool():
+    # Share the budget between requests. A one-CPU container stays inline.
+    return ThreadPoolExecutor(max_workers=min(4, OCR_THREADS), thread_name_prefix="caption")
+
+
+def _read_crops(engine, crops):
+    if len(crops) < _DENSE_MIN_BOXES or not getattr(engine, "adaptive_recognition", False):
+        return engine.text_rec(crops, False)
+    started = time.perf_counter()
+    try:
+        reader = _dense_reader()
+        if reader is not None:
+            if OCR_THREADS == 1:
+                return reader(crops, False)
+            # Each worker runs the same stateless session on one contiguous
+            # range. Keep the original ordering for the detector boxes.
+            chunks = [crops[i:i + 6] for i in range(0, len(crops), 6)]
+            batches = _caption_pool().map(lambda chunk: reader(chunk, False)[0], chunks)
+            results = [item for batch in batches for item in batch]
+            return results, time.perf_counter() - started
+    except Exception:
+        # ONNX Runtime has several independent exception types across
+        # supported versions. Retry the complete batch with the base reader.
+        pass
+    return engine.text_rec(crops, False)
+
+
 def run_rapidocr_filtered_items(
     engine,
     ocr_input: Path | np.ndarray,
@@ -1320,7 +1371,7 @@ def run_rapidocr_filtered_items(
     if not selected:
         return None, False
     crop_images = engine.get_crop_img_list(img, selected)
-    rec_res, _rec_elapsed = engine.text_rec(crop_images, False)
+    rec_res, _rec_elapsed = _read_crops(engine, crop_images)
     origin_boxes = engine._get_origin_points(selected, op_record, raw_h, raw_w)
     result, _elapsed = engine.get_final_res(origin_boxes, None, rec_res, 0.0, 0.0, 0.0)
     return result, False
@@ -1382,7 +1433,7 @@ def run_rapidocr_profiled_items(
     crop_started = time.perf_counter()
     crop_images = engine.get_crop_img_list(img, selected)
     profile["crop_s"] = time.perf_counter() - crop_started
-    rec_res, rec_elapsed = engine.text_rec(crop_images, False)
+    rec_res, rec_elapsed = _read_crops(engine, crop_images)
     profile["rec_elapsed_s"] = float(rec_elapsed or 0.0)
     final_started = time.perf_counter()
     origin_boxes = engine._get_origin_points(selected, op_record, raw_h, raw_w)
@@ -1982,10 +2033,22 @@ def configure_rapidocr_onnxruntime_session_options() -> None:
     _RAPIDOCR_SESSION_OPTIONS_PATCHED = True
 
 
+@lru_cache(maxsize=3)
+def _detector_template(settings: str):
+    from rapidocr_onnxruntime.ch_ppocr_det import TextDetector
+
+    return TextDetector(json.loads(settings))
+
+
+@lru_cache(maxsize=4)
+def _recognizer(settings: str):
+    from rapidocr_onnxruntime.ch_ppocr_rec import TextRecognizer
+
+    return TextRecognizer(json.loads(settings))
+
+
 def rapidocr_engine_without_classifier(**kwargs):
     from rapidocr_onnxruntime.cal_rec_boxes import CalRecBoxes
-    from rapidocr_onnxruntime.ch_ppocr_det import TextDetector
-    from rapidocr_onnxruntime.ch_ppocr_rec import TextRecognizer
     from rapidocr_onnxruntime.main import DEFAULT_CFG_PATH, RapidOCR
     from rapidocr_onnxruntime.utils import LoadImage, UpdateParameters, read_yaml, update_model_path
 
@@ -2003,7 +2066,15 @@ def rapidocr_engine_without_classifier(**kwargs):
             self.min_height = global_config["min_height"]
             self.width_height_ratio = global_config["width_height_ratio"]
             self.use_det = global_config["use_det"]
-            self.text_det = TextDetector(config["Det"])
+            # Preview, full resolution and retry use the same ONNX weights.
+            # Give each wrapper its own resize settings and mutable preprocess
+            # state. Only share the model and read-only decoding parameters.
+            detector = config["Det"].copy()
+            limit = detector.pop("limit_side_len")
+            mode = detector.pop("limit_type")
+            self.text_det = copy(_detector_template(json.dumps(detector, sort_keys=True, default=str)))
+            self.text_det.limit_side_len = limit
+            self.text_det.limit_type = mode
             # The map pipeline first runs RapidOCR with use_cls=False. Avoid
             # initializing the classifier ONNX session unless the sparse-label
             # fallback asks for it through rapidocr_classifier_engine().
@@ -2013,11 +2084,17 @@ def rapidocr_engine_without_classifier(**kwargs):
             # Avoid padding short map names out to 320 columns.
             if "rec_img_shape" not in engine_kwargs:
                 config["Rec"]["rec_img_shape"] = [3, 48, 192]
-            self.text_rec = TextRecognizer(config["Rec"])
+            self.adaptive_recognition = "rec_model_path" not in engine_kwargs
+            self._rec_settings = json.dumps(config["Rec"], sort_keys=True, default=str)
             self.load_img = LoadImage()
             self.max_side_len = global_config["max_side_len"]
             self.min_side_len = global_config["min_side_len"]
             self.cal_rec_boxes = CalRecBoxes()
+
+        @property
+        def text_rec(self):
+            # A blank thumbnail or a dense page can skip this model entirely.
+            return _recognizer(self._rec_settings)
 
     return RapidOCRWithoutClassifier(**kwargs)
 

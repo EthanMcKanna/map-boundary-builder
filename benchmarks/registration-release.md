@@ -1,0 +1,63 @@
+# Registration and latency evaluation
+
+The reference release is `9ecb0d4`. Both builds processed the same 53
+[public transit panels](transit-geometry.md) in four views each, in the
+same order, locally with network access and OCR result caching disabled.
+Measurements include the Python pipeline from opening the prepared image to
+returning the result. They exclude browser, network and container startup.
+The views are correlated. Eight additional views of two user-supplied
+Leander images are excluded from this table.
+
+| Measure | Previous | New |
+|---|---:|---:|
+| Median processing time | 328 ms | 145 ms |
+| 95th percentile | 925 ms | 253 ms |
+| Total processing time | 82.82 s | 31.90 s |
+| Strict geometry passes | 143/212 | 163/212 |
+| Mean pixel polygon IoU | 95.47% | 95.85% |
+| Substantial holes matched / predicted | 12/13 | 12/12 |
+| Automatic placements | 17 | 18 |
+| Review drafts | 117 | 147 |
+| No proposed placement | 78 | 47 |
+
+On the 53 original panels, three completed automatically, 45 returned a
+suggestion and five needed additional information. Across all public views,
+one automatic placement moved to review, one draft was withheld and 32
+previously unplaced views gained a draft. Two drafts became automatic.
+No placement triggered the coarse wrong-region check. That check cannot
+tell whether the streets line up. Every detected scale warning prevented
+automatic export.
+
+## Tracing and placement
+
+The strict geometry test requires both overlap and ring correspondence.
+CapMetro passed 47/48 views, DART 86/128, Pace 19/20 and VIA 11/16.
+No previous strict pass was lost. In the separate synthetic stress run
+with seed 849207, 480/480 passed at mean polygon IoU 99.16%.
+A different stress seed (227979) had a miss. Road occlusion, disconnected
+islands and schematic distortion remain difficult. See the
+[landmark tests](landmarks.md) for isolated registration checks.
+
+The historical hard gate fell from 32/78 to 29/78. Two rows use the same
+Bay Area raster and penalize the updated extent. The other expects
+“Inferred map area” where the current fit identifies the Bay Area.
+The [highway shield check](highway-shields.md) measured a lower median
+distance to the marked highways on both images, from 441 to 91 projected
+meters on the raster and 226 to 98 on the SVG. Of 16 views across five
+metros, six improved and ten were unchanged. The road reference and the
+registration atlas share the same OpenStreetMap source. Neither test
+establishes survey accuracy.
+
+## Reproduction
+
+Prepare the pinned artwork as described in the transit benchmark. Run each
+build in a fresh process with the same machine, dependency versions and
+atlas cache policy. The public benchmark directory should contain only the
+53 public panels and truth masks.
+
+```sh
+export MAP_BOUNDARY_BLOCK_NETWORK=1
+python -m tools.evaluate_transit_placement --pairs out/transit-pairs --out out/placement.jsonl
+python -m tools.evaluate_zone_geometry --pairs out/transit-pairs --count 480 --seed 849207 --stress --out out/geometry.json
+python -m tools.evaluate_shields
+```

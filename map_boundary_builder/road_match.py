@@ -813,14 +813,15 @@ def refine_label_fit(rgb: np.ndarray, fit: GeoreferenceResult) -> GeoreferenceRe
         or (fit.road_match is not None and seed.source.endswith("+atlas"))
     ):
         return fit
-    # Preserve precise, broadly supported label fits on regional maps.
-    # Coarse road tiles cannot resolve small offsets in printed labels.
+    # A whole chain of labels can be shifted in the same direction, even
+    # with a low residual. On a wide map that can mean a kilometer of drift.
     extent = np.hypot(w, h) * seed.meters_per_pixel
-    if len(fit.control_points) >= 10:
-        if fit.residual_median_m < .01 * extent and fit.residual_p90_m < .025 * extent:
-            return fit
-        if seed.confidence >= .94 and fit.residual_median_m < .02 * extent:
-            return fit
+    strong_labels = len(fit.control_points) >= 10 and (
+        (fit.residual_median_m < .01 * extent and fit.residual_p90_m < .025 * extent)
+        or (seed.confidence >= .94 and fit.residual_median_m < .02 * extent)
+    )
+    if strong_labels and (extent < 30_000 or fit.residual_p90_m < .004 * extent):
+        return fit
     window = _atlas_window(seed, w, h)
     if window is None:
         return fit
@@ -828,14 +829,20 @@ def refine_label_fit(rgb: np.ndarray, fit: GeoreferenceResult) -> GeoreferenceRe
     span = prior.span
     from .street_consensus import refine_pose
 
-    pose = refine_pose(rgb, prior)
+    if strong_labels and fit.residual_p90_m < 4 * resolution:
+        return fit
+    pose = refine_pose(rgb, prior, compare_prior=strong_labels)
     if pose is not None:
         local = replace(pose, transform=replace(pose.transform, city=seed.city))
         joint = corroborate(local, fit, w, h)
         if joint:
+            if (seed.city == "Inferred map area" and prior.city in _regions(None)
+                    and pose.road_match.tie_points >= 18):
+                transform = replace(joint.transform, city=prior.city)
+                return replace(joint, transform=transform, road_match=replace(joint.road_match, transform=transform))
             return joint
 
-    if (fit.road_match is not None or fit.residual_median_m < 4 * resolution
+    if (strong_labels or fit.road_match is not None or fit.residual_median_m < 4 * resolution
             or not 16 <= span <= GRID + 2 * PAD or abs(seed.rotation_radians) > .04):
         return fit
     peak, reference, target, origin, step, samples = _refine(_features(rgb, mixed=True), prior)

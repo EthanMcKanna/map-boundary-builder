@@ -588,3 +588,44 @@ def test_split_scale_warning_stays_review_only(image_path, patched_stages):
     assert result.summary["suggested_placement"]["origin_x_ratio"] == .5
     assert result.summary["suggested_placement"]["city"] == "Austin, TX"
     assert result.geojson is None and result.georeference is None
+
+
+def test_detail_recovery_is_only_a_draft(image_path, patched_stages):
+    from map_boundary_builder import civic, landmarks, road_match
+
+    diagram = (OcrLabel("Transit Center", 55, 45, 90, 16, 99), *fake_labels() * 24)
+    warning = OcrLabel("Map not to cale", 70, 52, 65, 10, 96)
+    reads = []
+
+    def read(path, rgb, **kwargs):
+        reads.append(kwargs.get("rapidocr_detector_limit_side_len"))
+        return (*diagram, warning) if reads[-1] else diagram
+
+    patched_stages.setattr(pipeline_module, "extract_ocr_labels_from_rgb", read)
+    patched_stages.setattr(civic, "fit_landmarks", lambda *a, **kw: None)
+    patched_stages.setattr(
+        landmarks, "locate", lambda rgb, labels, *a, **kw: fake_georeference() if warning in labels else None,
+    )
+    patched_stages.setattr(road_match, "confirm_landmarks", lambda *a: pytest.fail("unexpected auto placement"))
+    result = run_pipeline(image_path, options=PipelineOptions(allow_manual_placement=True))
+    assert reads == [None, 896]
+    assert result.status == "needs_city" and result.summary["not_to_scale"]
+    assert result.summary["suggested_placement"]["city"] == "Austin, TX"
+    assert result.geojson is None and result.georeference is None
+
+    from dataclasses import replace
+    patched_stages.setattr(pipeline_module, "georeference_from_labels", lambda *a, **kw: fake_georeference())
+    retry = complete_with_city(
+        image_path, replace(result, labels=diagram), "Austin", options=PipelineOptions(allow_manual_placement=True),
+    )
+    assert retry.summary["not_to_scale"] and retry.geojson is None
+    assert reads == [None, 896]
+
+
+def test_card_probe_ignores_flat_padding_but_keeps_app_chrome():
+    rgb = np.full((720, 460, 3), 23, np.uint8)
+    rgb[120:600, 40:420] = (160, 220, 255)
+    assert pipeline_module._letterboxed(rgb, 40, 120, 380, 480)
+    rgb[20:40, 100:120] = 255
+    assert not pipeline_module._letterboxed(rgb, 40, 120, 380, 480)
+    assert not pipeline_module._letterboxed(rgb, 0, 120, 380, 480)

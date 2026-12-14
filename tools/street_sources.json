@@ -108,5 +108,34 @@
       28.186946161174035
     ],
     "sha256": "6e3d11725a7bb843c9141ee08b3515955bb3f1a6a336ef7563a219458f440818"
+  },
+  {
+    "city": "Chicago",
+    "extracts": [
+      {
+        "name": "FoxValleyStreets.osm.gz",
+        "query": "[out:json][timeout:75];way[highway~\"^(primary|secondary|tertiary|trunk|motorway)$\"][\"name\"](41.68,-88.39,41.85,-88.09);out tags geom;",
+        "timestamp": "2026-12-12T21:21:21Z",
+        "sha256": "23dd7c4e409d4443d842706829f80540d1dd653c8ccdb2a0bd8de1089d9ef267"
+      },
+      {
+        "name": "JolietStreets.osm.gz",
+        "query": "[out:json][timeout:75];way[highway~\"^(primary|secondary|tertiary|trunk|motorway)$\"][\"name\"](41.44,-88.32,41.63,-88.04);out tags geom;",
+        "timestamp": "2026-12-12T21:21:21Z",
+        "sha256": "a27a3be78a52df27cf5a7a80d2e8ba05d6e6cfac321f18c7898ba59b86f26dd3"
+      },
+      {
+        "name": "NorthwestCookStreets.osm.gz",
+        "query": "[out:json][timeout:75];way[highway~\"^(primary|secondary|tertiary|trunk|motorway)$\"][\"name\"](41.97,-88.22,42.21,-87.94);out tags geom;",
+        "timestamp": "2026-12-12T21:21:21Z",
+        "sha256": "e944afe83968b790dc965de09400552c7bf36adda0708e85098e78ccd0411bca"
+      },
+      {
+        "name": "RoundLakeStreets.osm.gz",
+        "query": "[out:json][timeout:75];way[highway~\"^(primary|secondary|tertiary|trunk|motorway)$\"][\"name\"](42.25,-88.21,42.48,-87.97);out tags geom;",
+        "timestamp": "2026-12-12T21:21:21Z",
+        "sha256": "1886d70d4ca69976d0c5f325c07cdc6559c0a193c95d21ebbfd46c15f6d6ea4d"
+      }
+    ]
   }
 ]

@@ -14,3 +14,11 @@ SHA-256:
 
 The files are from RapidAI/RapidOCR ModelScope release assets. The RapidOCR
 package metadata declares Apache-2.0 licensing.
+
+Dense text recognition uses the unmodified multilingual PP-OCRv6 tiny
+recognizer from [RapidOCR v3.10.0](https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_tiny.onnx).
+The vocabulary is embedded in the ONNX metadata. The file's SHA-256
+is `e16e242de5937ad92609223f19bc2aff3727ee40b095f996907c24749bad251b`.
+See the [RapidOCR model manifest](https://github.com/RapidAI/RapidOCR/blob/main/python/rapidocr/default_models.yaml).
+Credits to the PaddleOCR and RapidOCR authors under the
+[Apache License 2.0](LICENSE-Apache-2.0.txt).

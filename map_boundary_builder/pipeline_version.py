@@ -59,6 +59,7 @@ PIPELINE_VERSION_FILES = (
 PIPELINE_VERSION_OPTIONAL_FILES = (
     "models/boundary_v1.onnx",
     "models/boundary_v1.onnx.json",
+    "ocr_models/PP-OCRv6_rec_tiny.onnx",
 )
 PIPELINE_VERSION_REPO_FILES = (
     "api/index.py",

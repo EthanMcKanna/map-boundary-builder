@@ -177,13 +177,9 @@ def _consensus(matches, short, required, symbol_size):
         yield [matches[n].point for n in ids], k, origin, residual
 
 
-def fit_landmarks(rgb, labels: tuple[OcrLabel, ...], city: str | None, min_controls: int, *, markers=None):
-    required = max(4, min_controls)
-    if markers is None:
-        markers = find_markers(rgb)
-    if len(markers) < required:
-        return None
+def _adjacent_labels(labels, markers):
     adjacent = defaultdict(dict)
+    offsets = {}
     for label in labels[:300]:
         if label.confidence < 75 or len(label.text) < 4:
             continue
@@ -194,6 +190,41 @@ def fit_landmarks(rgb, labels: tuple[OcrLabel, ...], city: str | None, min_contr
             if (dx*dx + dy*dy <= (1.5*size)**2 and label.height < 4.5*size
                     and label.width <= 20*size):
                 adjacent[text][idx] = label
+                # A symbol's offset from the nearest label edge is independent
+                # of the length of the text. Keep the edge orientation, too.
+                side = complex(abs(label.x-x) - label.width/2, label.y-y)
+                end = complex(label.x-x, abs(label.y-y) - label.height/2)
+                if abs(side) <= abs(end):
+                    anchor = ("left" if label.x > x else "right", side / size)
+                else:
+                    anchor = ("top" if label.y > y else "bottom", end / size)
+                offsets[text, idx] = anchor
+    # Some maps use a consistent anchor for most symbols. Disallow
+    # unrelated nearby dots in that case, but preserve mixed layouts.
+    required_votes = max(4, .65 * len(adjacent))
+    for edge in ("left", "right", "top", "bottom"):
+        group = {key: z for key, (side, z) in offsets.items() if side == edge}
+        if len(group) < required_votes:
+            continue
+        offsets_xy = np.asarray(list(group.values()))
+        center = complex(np.median(offsets_xy.real), np.median(offsets_xy.imag))
+        voters = [(text, idx) for (text, idx), z in group.items() if abs(z-center) < .50]
+        if (len({text for text, _ in voters}) >= required_votes
+                and len({idx for _, idx in voters}) >= required_votes):
+            for (text, idx), (side, z) in offsets.items():
+                if side != edge or abs(z-center) > 1.25:
+                    del adjacent[text][idx]
+            return {text: sites for text, sites in adjacent.items() if sites}
+    return adjacent
+
+
+def fit_landmarks(rgb, labels: tuple[OcrLabel, ...], city: str | None, min_controls: int, *, markers=None):
+    required = max(4, min_controls)
+    if markers is None:
+        markers = find_markers(rgb)
+    if len(markers) < required:
+        return None
+    adjacent = _adjacent_labels(labels, markers)
     if len(adjacent) < required:
         return None
     index = _index()
