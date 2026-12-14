@@ -249,6 +249,15 @@ def _proposals(field, cities):
             yield replace(peak, rotation=float(np.deg2rad(angle)))
 
 
+def _small_map_peaks(field, cities):
+    # A full-tile view at this resolution gives the compressed streets
+    # more room than the initial search. Only verify the best per tilt.
+    for angle in (5.5, -5.5):
+        upright = _rotate(field, angle)
+        for peak in _locations(upright, cities, side=128, zooms=(1,), strength=1.)[:1]:
+            yield replace(peak, rotation=float(np.deg2rad(angle)))
+
+
 def _tilted(field, cities, *, dark):
     # For fine grids a small angular error moves the outer blocks by a
     # full street. Recheck both wide views and close-ups in more detail.
@@ -280,6 +289,14 @@ def fit_consensus(
     match = _fit_candidates(field, _proposals(field, cities), w, h)
     if match:
         return match
+    if min(h, w) <= 512:
+        # The shorter dimension limits the detail in a street grid.
+        # On thumbnails strong JPEG edges can drown out faint streets.
+        # Cap their influence, retaining the full pose and mirror checks.
+        limited = np.minimum(field, 10)
+        match = _fit_candidates(limited, _small_map_peaks(limited, cities), w, h)
+        if match and match.road_match.tie_points >= 24:
+            return match
     # A dense road mesh can have little contrast after reduction. Use a
     # finer, locally whitened index for close-ups and restore strokes near
     # the boundaries of saturated fills on light maps.

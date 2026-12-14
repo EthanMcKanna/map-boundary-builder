@@ -33,7 +33,25 @@ def test_rotated_export_with_unknown_city(tmp_path, city, seed, style, card):
     assert row["passed"], row
 
 
+@pytest.mark.parametrize("city,seed,style", [
+    ("Las Vegas", 3069745139, "tint"),
+    ("Las Vegas", 2565939995, "tint"),
+    ("Las Vegas", 2268435327, "muted"),
+    ("Dallas", 915049893, "outline"),
+    ("Houston", 2829001241, "muted"),
+    ("San Diego", 3620168489, "pale"),
+    ("Phoenix", 3427915088, "outline"),
+])
+def test_compressed_thumbnail_recovers_pose_and_rejects_mirror(tmp_path, city, seed, style):
+    scene = render(city, seed, style, 3)
+    result = evaluate(tmp_path / "small.jpg", city, scene)
+    assert result["passed"], result
+    mirror = evaluate(tmp_path / "small.jpg", city, scene, mirror=True)
+    assert mirror["passed"] and "predicted" not in mirror, mirror
+
+
 @pytest.mark.parametrize("seed,style,level", [
+    (2626749359, "night", 3),  # Near-symmetric blocks at overview scale.
     (1541170326, "tint", 1),
     (1231312421, "pale", 0),  # Previously matched Los Angeles at the wrong zoom.
     (1231312421, "pale", 1),
@@ -53,6 +71,9 @@ def test_mirrored_grid_must_not_select_a_different_city(tmp_path, seed, style, l
     ("Miami", 3643237190, "muted"),
     ("Los Angeles", 2755956081, "night"),
     ("San Antonio", 62848366, "tint"),
+    ("Nashville", 3766200647, "outline"),
+    ("Austin", 1746971088, "outline"),
+    ("San Diego", 962588819, "outline"),
 ])
 def test_recover_obscured_edge_and_pose(tmp_path, city, seed, style):
     row = evaluate(tmp_path / "marker.jpg", city, render(city, seed, style, 3))

@@ -373,8 +373,10 @@ def _clear_interior(rgb, evidence):
     evidence[(vertical & horizontal) > 0] = 0
     radius = max(3, round(min(rgb.shape[:2]) / 110))
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
-    clean = cv2.morphologyEx(evidence, cv2.MORPH_OPEN, kernel)
-    clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, kernel)
+    # Bridge lettering before removing isolated specks. Eroding first
+    # can cut off an entire corner where a label crosses the perimeter.
+    clean = cv2.morphologyEx(evidence, cv2.MORPH_CLOSE, kernel)
+    clean = cv2.morphologyEx(clean, cv2.MORPH_OPEN, kernel)
     contours, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         return None
