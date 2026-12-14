@@ -104,6 +104,19 @@ def test_bright_cutout_separated_from_corner_legend():
     assert row.get("geographic_iou", 0) > .95, row
 
 
+@pytest.mark.parametrize(("city", "seed"), [
+    ("Atlanta", 3825333195),      # narrow card with six pixels of JPEG bleed
+    ("Houston", 2295638191),      # faint streets connected by noise
+    ("Orlando", 165595621),       # frame joined to a corner caption
+    ("San Antonio", 2440284721),  # pin on an almost convex boundary
+    ("Austin", 3957995616),       # pin beside the caption
+])
+def test_phone_frame_and_markers_preserve_the_whole_outline(tmp_path, city, seed):
+    scene = render(city, seed, "outline", 3, card=True)
+    result = evaluate(tmp_path / "panel.jpg", city, scene)
+    assert result["passed"] and result["iou"] >= .98, result
+
+
 def test_card_coordinates_and_explicit_city_limit():
     jpeg, _, _, _, _ = render("Dallas", 923837653, "muted", 1, card=True)
     screen = cv2.cvtColor(cv2.imdecode(jpeg, cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)

@@ -446,12 +446,18 @@ def printed_zone(rgb: np.ndarray) -> np.ndarray | None:
         # Reject only small fragments outside every retained shell.
         outlines = cv2.findContours(zone, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
         for c in outlines:
+            fragment_area = cv2.contourArea(c)
+            if fragment_area >= 0.012 * area:
+                continue
             x, y, width, height = cv2.boundingRect(c)
             at_edge = min(x, y, w - x - width, h - y - height) <= 0
             narrow = min(width, height) < 0.4 * max(width, height)
-            # Thin detached tails at the frame are typically cut-off roads.
-            limit = 0.012 if at_edge and narrow else 0.004
-            if cv2.contourArea(c) < limit * area:
+            if at_edge and not narrow:
+                # A diagonal road can have a nearly square bounding box.
+                # Measure its width along the road's own axes.
+                sides = cv2.minAreaRect(c)[1]
+                narrow = min(sides) < 0.4 * max(sides)
+            if fragment_area < 0.004 * area or (at_edge and narrow):
                 cv2.drawContours(zone, [c], 0, 0, -1)
     return _textured_fill(rgb, zone * 255, min_gradient=7 if holes else 12)
 

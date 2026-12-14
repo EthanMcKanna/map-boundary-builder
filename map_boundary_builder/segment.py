@@ -371,6 +371,10 @@ def _faint_street_network(gray: np.ndarray, core: np.ndarray) -> bool:
     detail = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, np.ones((11, 11), np.uint8))
     faint = cv2.inRange(detail, 5, 40) & core
     area = cv2.countNonZero(core)
+    if area and cv2.countNonZero(faint) >= .22 * area:
+        # Suppress compression noise when it connects adjacent streets.
+        # The stronger strokes must still form a sparse, elongated network.
+        faint = cv2.inRange(detail, 7, 40) & core
     if not area or not .025 * area < cv2.countNonZero(faint) < .22 * area:
         return False
     _, _, stats, _ = cv2.connectedComponentsWithStats(faint)
@@ -383,6 +387,26 @@ def _faint_street_network(gray: np.ndarray, core: np.ndarray) -> bool:
         widths[network].sum() > .30 * gray.shape[1]
         and heights[network].sum() > .30 * gray.shape[0]
     )
+
+
+def _panel_edge(labels: np.ndarray, component: int) -> bool:
+    """Check whether a competing frame-sized stroke is confined to the bezel."""
+    h, w = labels.shape
+    # One JPEG block can extend beyond the panel on a small thumbnail.
+    rim = max(8, round(min(h, w) * .02))
+    interior = labels[rim:-rim, rim:-rim] == component
+    if not np.any(interior):
+        return True
+
+    # A corner caption can attach to two adjacent straight edges. Never
+    # discard a stroke that curves back into the middle of the map.
+    horizontal = max(np.mean(edge == component) for edge in (labels[0], labels[-1]))
+    vertical = max(np.mean(edge == component) for edge in (labels[:, 0], labels[:, -1]))
+    if max(horizontal, vertical) < 1 or min(horizontal, vertical) < .85:
+        return False
+    x, y, width, height = cv2.boundingRect(interior.view(np.uint8))
+    return (min(x + width, interior.shape[1] - x) < .13 * w
+            and min(y + height, interior.shape[0] - y) < .13 * h)
 
 
 def _isolated_outline(rgb: np.ndarray) -> np.ndarray | None:
@@ -410,12 +434,14 @@ def _isolated_outline(rgb: np.ndarray) -> np.ndarray | None:
         ink = cv2.inRange(gray, 0, ground - contrast)
         if not min(h, w) < cv2.countNonZero(ink) < 0.14 * ink.size:
             continue
-        for marker in markers:
-            _repair_occlusion(ink, *marker)
         # A solid control touching the rim otherwise becomes part of
         # the connected stroke. Strip broad blocks before tracing loops.
         block = max(15, 2 * (min(w, h) // 44) + 1)
         ink ^= cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((block, block), np.uint8))
+        # A caption beside a pin can conceal one incoming stroke until
+        # broad controls have been removed.
+        for marker in markers:
+            _repair_occlusion(ink, *marker)
         closed = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
         # Keep the thin line separate from labels, pins and solid UI panels.
         _, labels, stats, _ = cv2.connectedComponentsWithStats(closed)
@@ -426,13 +452,10 @@ def _isolated_outline(rgb: np.ndarray) -> np.ndarray | None:
             & (np.minimum(widths, heights) >= min(h, w) * 0.25)
             & (counts <= 0.09 * boxes)
         )
-        # Compression can leave an L-shaped sliver of the phone background
-        # along two edges of a cropped map. Ignore it only if it spans a
-        # full dimension and never enters the panel interior.
+        # Consider screen borders only when a separate candidate exists.
         if len(candidates) > 1:
-            rim = max(2, round(min(h, w) * .02))
             for index in candidates[(widths[candidates] == w) | (heights[candidates] == h)]:
-                if not np.any(labels[rim:-rim, rim:-rim] == index + 1):
+                if _panel_edge(labels, index + 1):
                     candidates = candidates[candidates != index]
         # Multiple large strokes may mean a multi-zone map. Let the
         # model interpret them instead of arbitrarily taking the largest.
@@ -472,7 +495,14 @@ def _isolated_outline(rgb: np.ndarray) -> np.ndarray | None:
                     point for point in corners[:, 0].astype(float)
                     if cv2.pointPolygonTest(hull, tuple(point), True) > .008 * length
                 ]
-                if len(notches) < 2 or np.ptp(notches, axis=0).max() < .08 * length:
+                # Repairing a location pin adds short turns to a polygon.
+                # Keep requiring a real notch away from the marker.
+                repaired = len(corners) <= 18 and len(notches) == 1 and any(
+                    abs(cv2.pointPolygonTest(contour, (cx - x, cy - y), True)) < radius
+                    and np.linalg.norm(notches[0] - (cx - x, cy - y)) > 2 * radius
+                    for cx, cy, radius in markers
+                )
+                if not repaired and (len(notches) < 2 or np.ptp(notches, axis=0).max() < .08 * length):
                     continue
         region = cv2.drawContours(np.zeros_like(stroke), [contour], 0, 255, -1)
         # Road webs and attached branches leave ink deep in the interior.
