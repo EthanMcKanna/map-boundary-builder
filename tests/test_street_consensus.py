@@ -41,6 +41,7 @@ def test_rotated_export_with_unknown_city(tmp_path, city, seed, style, card):
     ("Houston", 2829001241, "muted"),
     ("San Diego", 3620168489, "pale"),
     ("Phoenix", 3427915088, "outline"),
+    ("Atlanta", 1154204898, "pale"),
 ])
 def test_compressed_thumbnail_recovers_pose_and_rejects_mirror(tmp_path, city, seed, style):
     scene = render(city, seed, style, 3)

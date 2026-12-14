@@ -61,3 +61,27 @@ Development runs used the two seeds above and stress seed 75396511
 (300 maps). Stress seed 13517093 was set aside for 256 additional cases.
 Use fresh seeds for future changes. The generated shapes are simpler than
 real networks with overlapping routes.
+
+## Occluded islands
+
+This diagnostic isolates the enclosed-fill classifier on tiny, road-obscured
+islands. Each scene includes one island inside a cutout and three distractors.
+The separate symbol has the exact same ink and occlusion as the island.
+We count hits at the four centers. An abstention misses the island. Use
+the geometry suite separately to test polygon IoU and ring correspondence.
+
+```sh
+python -m tools.evaluate_island_visibility --seed 234658
+python -m tools.evaluate_island_visibility --seed 185492772
+```
+
+| Test | Island hits | Outside symbol hits | Road hits | Letter hits |
+|---|---:|---:|---:|---:|
+| Development, previous build `478a243` | 48/400 | 42/400 | 0 | 0 |
+| Development, updated | 288/400 | 42/400 | 0 | 0 |
+| Additional seed, updated | 285/400 | 50/400 | 0 | 0 |
+
+Only island hits are desirable. The comparison uses the same generated
+images in both builds. The extra seed was evaluated after choosing the
+color test. A detached marker can still resemble a genuine satellite,
+and severe occlusion can hide the only usable ink on a small island.
