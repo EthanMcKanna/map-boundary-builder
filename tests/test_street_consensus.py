@@ -146,6 +146,18 @@ def test_dark_outline_card_keeps_city_and_rejects_reflection(tmp_path, city, see
     assert pipeline._fit_card(cv2.flip(rgb, 1), pipeline.PipelineOptions(), None) is None
 
 
+@pytest.mark.parametrize(("city", "seed", "style", "card"), [
+    ("Tampa", 3012458198, "pale", False),
+    ("Tampa", 3012458198, "pale", True),
+    ("Los Angeles", 3099701841, "pale", False),
+    ("Houston", 1417481274, "ink", True),
+])
+def test_low_contrast_maps_keep_dim_regions_and_fine_streets(tmp_path, city, seed, style, card):
+    scene = render(city, seed, style, 3, card=card)
+    result = evaluate(tmp_path / "faint.jpg", city, scene)
+    assert result["passed"] and result["iou"] > .97, result
+
+
 def test_card_coordinates_and_explicit_city_limit():
     jpeg, _, _, _, _ = render("Dallas", 923837653, "muted", 1, card=True)
     screen = cv2.cvtColor(cv2.imdecode(jpeg, cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
