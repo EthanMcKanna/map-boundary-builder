@@ -581,9 +581,11 @@ def fit_overview(
     frame = rgb[y:y + h, x:x + w]
     sample = frame[::max(1, h // 144), ::max(1, w // 192)]
     close = _subdued(np.ptp(sample, axis=2))
-    matches = _street_matches(frame, candidates, close=close) if candidates else []
+    search = {"close": close}
+    matches = _street_matches(frame, candidates, **search) if candidates else []
     if not matches and not close and regions:
-        matches = _street_matches(frame, regions, regional=True)
+        search = {"regional": True}
+        matches = _street_matches(frame, regions, **search)
     if not matches and not close and candidates:
         # Some maps exceed the atlas extent. Only search the larger
         # scales for this second view, since small spans already fit.
@@ -591,7 +593,9 @@ def fit_overview(
         w, h = w - 2 * dx, h - 2 * dy
         if min(w, h) >= 96:
             window = x + dx, y + dy, w, h
-            matches = _street_matches(frame[dy:dy + h, dx:dx + w], candidates, inner=True)
+            frame = frame[dy:dy + h, dx:dx + w]
+            search = {"inner": True}
+            matches = _street_matches(frame, candidates, **search)
     if not matches:
         return None
     matches.sort(key=lambda m: m[0].score, reverse=True)
@@ -600,10 +604,10 @@ def fit_overview(
         if (peak.city != other.city or abs(peak.span - other.span) > 0.02 * peak.span
                 or np.hypot(peak.x - other.x, peak.y - other.y) > 0.01 * peak.span):
             return None
-    if close and peak.score < .62:
-        # Block grids can be nearly symmetric. A stronger reflection of
-        # the same street layout is evidence against this pose.
-        mirrored = _street_matches(cv2.flip(frame, 1), [peak.city], close=True)
+    if peak.score < .62:
+        # Repetitive blocks can also match backwards at overview scale.
+        # Compare the same crop, atlas and zoom as the accepted candidate.
+        mirrored = _street_matches(cv2.flip(frame, 1), [peak.city], **search)
         if any(other.score >= peak.score - .04 for other, *_ in mirrored):
             return None
     fit = _registration(peak, errors, samples, w, h, patches=25)

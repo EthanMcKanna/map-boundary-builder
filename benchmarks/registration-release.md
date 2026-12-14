@@ -61,3 +61,27 @@ python -m tools.evaluate_transit_placement --pairs out/transit-pairs --out out/p
 python -m tools.evaluate_zone_geometry --pairs out/transit-pairs --count 480 --seed 849207 --stress --out out/geometry.json
 python -m tools.evaluate_shields
 ```
+
+## Compressed street maps
+
+The follow-up checks six rendering styles at difficulty 3. A pass requires
+the correct city, at least 95% geographic polygon IoU and less than 150
+projected meters of error at **every** viewport corner. The renderer and
+matcher share a street atlas. These runs test robustness to distortion,
+occlusion, scale and styling within covered cities. They cannot measure
+coverage of new cities or performance on independent basemaps.
+
+```sh
+export MAP_BOUNDARY_BLOCK_NETWORK=1
+python -m tools.evaluate_map_challenge --level 3 --seed 89662912 --rounds 6 --out out/road-1.jsonl
+python -m tools.evaluate_map_challenge --level 3 --seed 195407217 --rounds 3 --out out/road-2.jsonl
+python -m tools.evaluate_map_challenge --level 3 --seed 341898730 --rounds 3 --out out/road-3.jsonl
+python -m tools.evaluate_map_challenge --level 3 --seed 773251932 --mirrors --out out/reflections.jsonl
+python -m tools.evaluate_map_challenge --level 3 --seed 2089383633 --rounds 3 --out out/held.jsonl
+```
+
+The first four runs supplied development cases. All 1,170 original views
+passed and all 90 mirrored controls were declined without export.
+The final seed was run only after the changes were frozen. All 270
+additional views passed. Rerunning this seed now constitutes regression
+testing. Reserve a fresh seed to evaluate future changes.

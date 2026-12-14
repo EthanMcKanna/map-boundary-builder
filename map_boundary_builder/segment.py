@@ -313,12 +313,18 @@ def _bridge_stroke(stroke: np.ndarray, contour: np.ndarray) -> bool:
     # beyond the pen width so that these turns survive antialiasing.
     length = cv2.arcLength(contour, True)
     width = 2 * cv2.countNonZero(stroke) / length
-    points = cv2.approxPolyDP(contour, max(2.5, width * 1.6), True)[:, 0].astype(float)
-    if len(points) < 8:
-        return False
-    sides = np.roll(points, 1, axis=0) - points
-    sides /= np.linalg.norm(sides, axis=1, keepdims=True)
-    tips = points[(sides * -np.roll(sides, -1, axis=0)).sum(axis=1) > 0.88].astype(int)
+    # Removing a solid UI panel can leave one squared-off tip. If only
+    # one turn is visible, suppress that small spur and check both ends
+    # again. Never simplify away extra tips on a branching road network.
+    for scale in (1.6, 2.5):
+        points = cv2.approxPolyDP(contour, max(2.5, width * scale), True)[:, 0].astype(float)
+        if len(points) < 8:
+            return False
+        sides = np.roll(points, 1, axis=0) - points
+        sides /= np.linalg.norm(sides, axis=1, keepdims=True)
+        tips = points[(sides * -np.roll(sides, -1, axis=0)).sum(axis=1) > 0.88].astype(int)
+        if len(tips) != 1:
+            break
     if len(tips) != 2 or np.linalg.norm(tips[1] - tips[0]) > length * 0.025:
         return False
     cv2.line(stroke, tips[0], tips[1], 255, max(1, round(width)))
@@ -356,6 +362,27 @@ def _repair_occlusion(ink, x, y, r):
     a, b = np.rint(centers[1:]).astype(int)
     cv2.circle(patch, (d, d), r, 0, -1)
     cv2.line(patch, a, b, 255, max(1, round(widths.mean())))
+
+
+def _faint_street_network(gray: np.ndarray, core: np.ndarray) -> bool:
+    """Verify faint local structure when a global road-tone test fails."""
+    # A slow brightness ramp can overwhelm the road/ground contrast.
+    # Look for long, narrow features relative to their local background.
+    detail = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, np.ones((11, 11), np.uint8))
+    faint = cv2.inRange(detail, 5, 40) & core
+    area = cv2.countNonZero(core)
+    if not area or not .025 * area < cv2.countNonZero(faint) < .22 * area:
+        return False
+    _, _, stats, _ = cv2.connectedComponentsWithStats(faint)
+    _, _, widths, heights, counts = stats[1:].T
+    # Isolated glyphs, JPEG blocks and broad shadows are not roads.
+    long = np.maximum(widths, heights) >= max(30, .13 * min(gray.shape))
+    narrow = counts < .25 * widths * heights
+    network = long & narrow
+    return counts[network].sum() >= .015 * area and (
+        widths[network].sum() > .30 * gray.shape[1]
+        and heights[network].sum() > .30 * gray.shape[0]
+    )
 
 
 def _isolated_outline(rgb: np.ndarray) -> np.ndarray | None:
@@ -425,8 +452,20 @@ def _isolated_outline(rgb: np.ndarray) -> np.ndarray | None:
             # Convex service polygons can have real corners. Smooth badges
             # and rectangular frames lack a sequence of distinct turns.
             corners = cv2.approxPolyDP(contour, max(2, .004 * length), True)
-            if not 5 <= len(corners) <= 14:
+            if len(corners) < 5:
                 continue
+            if len(corners) > 14:
+                # A nearly convex zone can still contain distinct notches.
+                # Smooth badges have no appreciable inward corners.
+                hull = cv2.convexHull(corners)
+                if len(corners) > 32:
+                    continue
+                notches = [
+                    point for point in corners[:, 0].astype(float)
+                    if cv2.pointPolygonTest(hull, tuple(point), True) > .008 * length
+                ]
+                if len(notches) < 2 or np.ptp(notches, axis=0).max() < .08 * length:
+                    continue
         region = cv2.drawContours(np.zeros_like(stroke), [contour], 0, 255, -1)
         # Road webs and attached branches leave ink deep in the interior.
         pen_width = count / length
@@ -440,7 +479,12 @@ def _isolated_outline(rgb: np.ndarray) -> np.ndarray | None:
             # A brighter fill can put every street above the outside
             # background threshold. Check texture relative to the fill.
             inside = gray[crop][core > 0]
-            if not inside.size or np.count_nonzero(inside < np.median(inside) - 9) < .012 * area:
+            if not inside.size:
+                continue
+            if (
+                np.count_nonzero(inside < np.median(inside) - 9) < .012 * area
+                and not _faint_street_network(gray[crop], core)
+            ):
                 continue
         inset = round(pen_width * 0.42)
         mask = np.zeros((h, w), bool)
