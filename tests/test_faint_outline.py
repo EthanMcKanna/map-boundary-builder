@@ -8,6 +8,42 @@ from map_boundary_builder.segment import _isolated_outline
 
 
 @pytest.mark.parametrize("dark", [False, True])
+@pytest.mark.parametrize("mirror", [False, True])
+@pytest.mark.parametrize("start", [0, 42])
+def test_panel_rim_does_not_hide_an_interior_outline(dark, mirror, start):
+    image = np.full((302, 314, 3), 207, np.uint8)
+    image[:, ::19] = 184
+    image[::27] = 177
+    ring = np.array([(31, 70), (185, 36), (268, 91), (281, 222), (172, 179), (104, 251), (46, 201)])
+    cv2.polylines(image, [ring], True, (26,) * 3, 2, cv2.LINE_AA)
+    image[-3:] = 35
+    image[start:, -4:] = 35
+    if dark:
+        image = cv2.bitwise_not(image)
+    if mirror:
+        image = cv2.flip(image, -1)
+    ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 32])
+    assert ok
+    mask = _isolated_outline(cv2.imdecode(encoded, cv2.IMREAD_COLOR))
+    assert mask is not None
+    truth = cv2.fillPoly(np.zeros(image.shape[:2], np.uint8), [ring], 1).astype(bool)
+    if mirror:
+        truth = truth[::-1, ::-1]
+    assert np.count_nonzero(mask & truth) / np.count_nonzero(mask | truth) > .98
+
+
+def test_frame_sized_stroke_with_interior_notch_still_counts_as_second_zone():
+    image = np.full((400, 400, 3), 220, np.uint8)
+    image[:, ::16] = 188
+    ring = np.array([(76, 90), (248, 63), (315, 220), (188, 186), (69, 310)])
+    cv2.polylines(image, [ring], True, (30,) * 3, 2, cv2.LINE_AA)
+    assert _isolated_outline(image) is not None
+    edge = np.array([(0, 0), (200, 33), (399, 0), (399, 399), (0, 399)])
+    cv2.polylines(image, [edge], True, (30,) * 3, 2, cv2.LINE_AA)
+    assert _isolated_outline(image) is None
+
+
+@pytest.mark.parametrize("dark", [False, True])
 def test_faint_crossing_streets_verify_a_loop_on_a_shaded_background(dark):
     ring = np.array([(40, 101), (300, 38), (340, 156), (492, 94), (557, 359), (240, 447), (64, 370)])
     image = np.full((500, 600, 3), 215, np.uint8)

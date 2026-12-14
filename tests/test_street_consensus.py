@@ -119,6 +119,15 @@ def test_card_coordinates_and_explicit_city_limit():
     assert fit.road_match.transform == fit.transform
 
 
+def test_single_faint_scanline_does_not_split_a_card():
+    screen = np.full((810, 360, 3), 225, np.uint8)
+    screen[245:521, 26:334] = 222
+    screen[380, 26:128] = 225
+    assert street_consensus.card_window(screen) == (29, 248, 302, 270)
+    screen[380] = 225
+    assert street_consensus.card_window(screen) is None
+
+
 def test_rejects_multiple_inset_maps_and_flat_ui():
     screen = np.full((1040, 460, 3), 225, np.uint8)
     screen[80:465, 25:435] = 130

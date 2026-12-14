@@ -426,6 +426,14 @@ def _isolated_outline(rgb: np.ndarray) -> np.ndarray | None:
             & (np.minimum(widths, heights) >= min(h, w) * 0.25)
             & (counts <= 0.09 * boxes)
         )
+        # Compression can leave an L-shaped sliver of the phone background
+        # along two edges of a cropped map. Ignore it only if it spans a
+        # full dimension and never enters the panel interior.
+        if len(candidates) > 1:
+            rim = max(2, round(min(h, w) * .02))
+            for index in candidates[(widths[candidates] == w) | (heights[candidates] == h)]:
+                if not np.any(labels[rim:-rim, rim:-rim] == index + 1):
+                    candidates = candidates[candidates != index]
         # Multiple large strokes may mean a multi-zone map. Let the
         # model interpret them instead of arbitrarily taking the largest.
         if len(candidates) != 1:
