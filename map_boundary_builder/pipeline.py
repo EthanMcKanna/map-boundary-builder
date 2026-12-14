@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -637,16 +637,26 @@ def _georeference_and_export(
             result = fit_place_labels(labels, width, height, options.min_control_points)
         return result
 
-    def rescue() -> GeoreferenceResult | None:
-        nonlocal labels
+    def rescue(
+        labels: tuple[OcrLabel, ...],
+        details: dict[str, Any],
+        deadline: float = float("inf"),
+        checkpoint: Future[GeoreferenceResult] | None = None,
+    ) -> tuple[GeoreferenceResult | None, tuple[OcrLabel, ...]]:
         georeference = _road_search_fallback(rgb, extraction, labels, city)
+        if time.monotonic() >= deadline:
+            return georeference, labels
+        if checkpoint is not None and georeference is not None:
+            # This fit is already usable if optional refinement runs long.
+            # The usual export confidence checks still apply.
+            checkpoint.set_result(georeference)
         fallback_score = _full_resolution_road_score(rgb, georeference, labels, city)
-        if georeference is None or fallback_score < ROAD_RESCUE_MIN_SCORE:
+        if time.monotonic() < deadline and (georeference is None or fallback_score < ROAD_RESCUE_MIN_SCORE):
             # Retry the detector at a larger scale when the first pass missed
             # small street names. Only replace a fit with stronger road evidence.
             dense_labels = _dense_label_retry(normalized_path, rgb, labels, options)
-            if dense_labels is not None:
-                summary["ocr_dense_retry_label_count"] = len(dense_labels)
+            if dense_labels is not None and time.monotonic() < deadline:
+                details["ocr_dense_retry_label_count"] = len(dense_labels)
                 dense = georeference_from_labels(
                     list(dense_labels),
                     str(normalized_path),
@@ -656,7 +666,7 @@ def _georeference_and_export(
                     rgb=rgb,
                     min_control_points=options.min_control_points,
                 )
-                if dense is None:
+                if dense is None and time.monotonic() < deadline:
                     dense = _road_search_fallback(rgb, extraction, dense_labels, city)
                 if dense is not None and (
                     georeference is None
@@ -665,8 +675,8 @@ def _georeference_and_export(
                 ):
                     georeference = dense
                     labels = dense_labels
-                    summary["ocr_label_count"] = len(labels)
-        return georeference
+                    details["ocr_label_count"] = len(labels)
+        return georeference, labels
 
     paper = _paper_zone(rgb, extraction)
     unscaled = bool(summary.get("not_to_scale")) or _unscaled(labels)
@@ -829,13 +839,30 @@ def _georeference_and_export(
             # city. Avoid sending diagram labels through open-ended live search.
             if network_blocked() or LOOKUP_SECONDS == 0 or (diagram and not city):
                 with local_lookups():
-                    georeference = rescue()
+                    georeference, labels = rescue(labels, summary)
             else:
                 summary["live_lookups_enabled"] = True
                 with live_lookups(LOOKUP_SECONDS) as budget:
-                    georeference = fit()
-                    if georeference is None:
-                        georeference = rescue()
+                    checkpoint: Future[GeoreferenceResult] = Future()
+
+                    # A provider can block beyond its socket timeout. Keep
+                    # retries and summary changes private until the fit wins.
+                    def live_fit():
+                        details: dict[str, Any] = {}
+                        result = fit()
+                        active_labels = labels
+                        if result is None and time.monotonic() < budget.deadline:
+                            result, active_labels = rescue(labels, details, budget.deadline, checkpoint)
+                        return result, active_labels, details
+
+                    outcome = budget.run(live_fit)
+                    if outcome is None:
+                        summary["live_lookup_timeout"] = True
+                        if checkpoint.done():
+                            georeference = checkpoint.result()
+                    else:
+                        georeference, labels, details = outcome
+                        summary.update(details)
                 cacheable = not budget.failed
     except Exception as exc:
         summary["georeference_error"] = str(exc)
@@ -1256,9 +1283,12 @@ def _road_search_fallback(
         geometry = extraction.pixel_geometry
         pixel_scale = 1.0
 
-    for candidate in candidates:
+    for index, candidate in enumerate(candidates):
         try:
-            result = georeference_from_city_context(small, candidate, geometry)
+            if city:
+                result = georeference_from_city_context(small, candidate, geometry)
+            else:
+                result = georeference_from_city_context(small, candidate, geometry, city_center=contexts[index].center)
         except Exception:
             continue
         if result is None:

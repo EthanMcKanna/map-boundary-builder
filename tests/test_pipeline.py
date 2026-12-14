@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import threading
+import time
+
 import numpy as np
 import pytest
 from PIL import Image
@@ -266,6 +269,61 @@ def test_road_search_fallback_rescues_label_fit_failure(image_path, patched_stag
     assert calls == ["Tampa, FL"]
 
 
+def test_blocked_live_fit_returns_outline_and_discards_late_completion(image_path, patched_stages):
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    patched_stages.delenv("MAP_BOUNDARY_BLOCK_NETWORK", raising=False)
+    patched_stages.setattr(pipeline_module, "LOOKUP_SECONDS", 0.1)
+
+    def stalled_fit(*args, **kwargs):
+        if pipeline_module.network_blocked():
+            return None
+        started.set()
+        release.wait(4)
+        finished.set()
+        return fake_georeference()
+
+    patched_stages.setattr(pipeline_module, "georeference_from_labels", stalled_fit)
+    try:
+        start = time.monotonic()
+        result = run_pipeline(image_path)
+        assert time.monotonic() - start < 3
+        assert started.is_set() and not finished.is_set()
+        assert result.status == "needs_city"
+        assert result.extraction is not None and not result.cacheable
+        assert result.summary["live_lookup_timeout"]
+    finally:
+        release.set()
+    assert finished.wait(1)
+    assert "georeference" not in result.summary and result.geojson is None
+
+
+def test_timeout_during_optional_refinement_keeps_completed_road_fit(image_path, patched_stages):
+    release, finished = threading.Event(), threading.Event()
+    patched_stages.delenv("MAP_BOUNDARY_BLOCK_NETWORK", raising=False)
+    patched_stages.setattr(pipeline_module, "LOOKUP_SECONDS", 0.1)
+    patched_stages.setattr(pipeline_module, "georeference_from_labels", lambda *a, **kw: None)
+    patched_stages.setattr(pipeline_module, "_road_search_fallback", lambda *a: fake_georeference())
+    patched_stages.setattr(pipeline_module, "_full_resolution_road_score", lambda *a: 0)
+
+    def stalled_retry(*args):
+        release.wait(4)
+        finished.set()
+        return tuple(fake_labels() * 2)
+
+    patched_stages.setattr(pipeline_module, "_dense_label_retry", stalled_retry)
+    try:
+        result = run_pipeline(image_path)
+        assert result.summary["live_lookup_timeout"]
+        assert result.status == "complete" and not result.cacheable
+        assert result.summary["city"] == "Austin, TX"
+        assert not finished.is_set()
+    finally:
+        release.set()
+    assert finished.wait(1)
+    assert "ocr_dense_retry_label_count" not in result.summary
+    assert len(result.labels) == 2
+
+
 def test_road_search_fallback_uses_inferred_contexts(image_path, patched_stages):
     patched_stages.setattr(
         pipeline_module,
@@ -290,7 +348,8 @@ def test_road_search_fallback_uses_inferred_contexts(image_path, patched_stages)
     patched_stages.setattr(pipeline_module, "_rescue_fit_is_sane", lambda result, anchors, w, h: True)
     calls: list[str] = []
 
-    def fake_road_search(rgb, candidate, geometry):
+    def fake_road_search(rgb, candidate, geometry, *, city_center):
+        assert isinstance(city_center, FakeCenter)
         calls.append(candidate)
         return fake_georeference() if candidate == "Hillsborough County" else None
 

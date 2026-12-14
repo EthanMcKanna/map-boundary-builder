@@ -162,7 +162,6 @@ OCR_PLACE_TOKEN_ALIASES = {
     "losangeles": "los angeles",
     "aklawn": "oak lawn",
     "oaklawn": "oak lawn",
-    "ook": "willowbrook",
     "pralie": "prairie",
     "rsey": "jersey",
     "sco": "francisco",
@@ -1116,11 +1115,14 @@ def georeference_from_city_context(
     rgb: np.ndarray,
     city: str,
     pixel_geometry,
+    *,
+    city_center: GeocodeResult | None = None,
 ) -> GeoreferenceResult | None:
-    city_results = geocode(city, limit=1)
-    if not city_results:
-        return None
-    city_center = city_results[0]
+    if city_center is None:
+        city_results = geocode(city, limit=1)
+        if not city_results:
+            return None
+        city_center = city_results[0]
     if city_center.bbox is None:
         return None
 

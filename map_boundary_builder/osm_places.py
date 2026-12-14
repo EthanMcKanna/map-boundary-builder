@@ -90,10 +90,10 @@ out center tags;
         headers={"User-Agent": "map-boundary-builder/0.1 local place matcher"},
     )
     try:
-        with urlopen(request, timeout=lookup_timeout(50)) as response:
+        with urlopen(request, timeout=lookup_timeout(50, cache_path)) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except Exception:
-        record_lookup_failure()
+        record_lookup_failure(cache_path)
         return {"elements": []}
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_path.write_text(json.dumps(payload) + "\n")
