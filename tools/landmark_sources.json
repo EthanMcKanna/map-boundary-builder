@@ -1,0 +1,275 @@
+[
+  {
+    "name": "Albuquerque",
+    "url": "https://download.bbbike.org/osm/bbbike/Albuquerque/Albuquerque.osm.pbf",
+    "sha256": "e4a2ccd41c9019803d6b9a7335e55557965f4ce57f47ba27f45b260d7f1d3cf9",
+    "region": "Albuquerque",
+    "points_sha256": "9c49cc82bd50cd32daff03f9f0dd7e996de58d53a3152c4dccc17ff9486b4e45"
+  },
+  {
+    "name": "Auckland",
+    "url": "https://download.bbbike.org/osm/bbbike/Auckland/Auckland.osm.pbf",
+    "sha256": "efc5682d25f1cedf633726abdb2a73096499adf055c7f3fcc182afc4973345f4",
+    "region": "Auckland",
+    "points_sha256": "0f702155dbaa9a950c8e9d337c354bd13f6eac82e66e5906afb4dc3b289b9814"
+  },
+  {
+    "name": "Austin",
+    "url": "https://download.bbbike.org/osm/bbbike/Austin/Austin.osm.pbf",
+    "sha256": "42804e94761dea1b51bdce6f42f53b401aa3e28970bdf74662110a8d648b4625",
+    "region": "Austin",
+    "points_sha256": "000b62f82aa42b8b669b5ebbe39c5c8687be293648c9c574ea5f874d34f465fc"
+  },
+  {
+    "name": "Boulder",
+    "url": "https://download.bbbike.org/osm/bbbike/Boulder/Boulder.osm.pbf",
+    "sha256": "e102b5f7e0114b3455fb9169cc7604213387cb5fdc906509af8af28d5a7af0fb",
+    "region": "Boulder",
+    "points_sha256": "3d991b2d7767b1e3d8464c25d72117fdb528fad05d2746c8ae4dd6aedbc6be3f"
+  },
+  {
+    "name": "Brisbane",
+    "url": "https://download.bbbike.org/osm/bbbike/Brisbane/Brisbane.osm.pbf",
+    "sha256": "3a55fc56e25b1b994e3662e86df2b4a6e81cf2b318a16179923e037202e822a5",
+    "region": "Brisbane",
+    "points_sha256": "d7e70f2baf1f88a8cc9a8ca75db2ccffc67a06df1efa6e627df646c3d6004673"
+  },
+  {
+    "name": "CambridgeMa",
+    "url": "https://download.bbbike.org/osm/bbbike/CambridgeMa/CambridgeMa.osm.pbf",
+    "sha256": "aa41787cec0f6a30a0746be6911ec15b13e62cfdd1c253ba4cfcb71ab915ec3e",
+    "region": "Cambridge",
+    "points_sha256": "982423ab75892894143fbf53fd93fbd86ff8cff95c8b6ea6ab4146c08edfa5c9"
+  },
+  {
+    "name": "Chicago",
+    "url": "https://download.bbbike.org/osm/bbbike/Chicago/Chicago.osm.pbf",
+    "sha256": "733f1509fe6346430b63dd5283db7636dbf7b9ccd046abc09b55b7fd568f50be",
+    "region": "Chicago",
+    "points_sha256": "bd771a275cda9a90ed9b868c0175b21dcf827209cd67747219b78f6b73dc9e8b"
+  },
+  {
+    "name": "Dallas",
+    "url": "https://download.bbbike.org/osm/bbbike/Dallas/Dallas.osm.pbf",
+    "sha256": "768b7a5343f02675d765e40fec9b3de004870d057ab4419f63544af0a41c42fe",
+    "region": "Dallas",
+    "points_sha256": "ea520ea65527f43eb09174f090982101d194ac920c24922962ff835af9247270"
+  },
+  {
+    "name": "Denver",
+    "url": "https://download.bbbike.org/osm/bbbike/Denver/Denver.osm.pbf",
+    "sha256": "981aff5f56a0b723e4f357c4ac26f14394825c9c042a04db76989951098ef3c6",
+    "region": "Denver",
+    "points_sha256": "adbe422cc727638757b13927229b6b994f10911e82922a3abc9e50b20ecff312"
+  },
+  {
+    "name": "Dublin",
+    "url": "https://download.bbbike.org/osm/bbbike/Dublin/Dublin.osm.pbf",
+    "sha256": "c952d14282ef4ba082af3f2927f600ac669ce07908187848628b396c64280c9a",
+    "region": "Dublin",
+    "points_sha256": "55e18e90431f22d13ce328bbda96308363aa9e2444821ddd5a4abefe465c32e0"
+  },
+  {
+    "name": "FortCollins",
+    "url": "https://download.bbbike.org/osm/bbbike/FortCollins/FortCollins.osm.pbf",
+    "sha256": "32a63f486e7b0f3dcc1fb2a50d03926bb2fc4d4c01e2fa84c7792c9d43c0842e",
+    "region": "Fort Collins",
+    "points_sha256": "c839d1e7c5a150d219b6f1d16a7bf989b6eff3642565e7a91f57f24bc5ccc7ce"
+  },
+  {
+    "name": "LosAngeles",
+    "url": "https://download.bbbike.org/osm/bbbike/LosAngeles/LosAngeles.osm.pbf",
+    "sha256": "4302d48463db865179d54d141e233faee46f7683b736fe5c518c0fba82454b85",
+    "region": "Los Angeles",
+    "points_sha256": "0d6d8d8a3b7f86c0eca058e1311347797902dcda11f9d9eee041cf0a574b5a56"
+  },
+  {
+    "name": "Madison",
+    "url": "https://download.bbbike.org/osm/bbbike/Madison/Madison.osm.pbf",
+    "sha256": "6a67f355cce66bec647129b24bb4a1854215dfb43790d35d2d79b8dac7a08fc1",
+    "region": "Madison",
+    "points_sha256": "b05292325f8244d372dedc680e368a542072157313e0d4a205720c44e0fb51c9"
+  },
+  {
+    "name": "Melbourne",
+    "url": "https://download.bbbike.org/osm/bbbike/Melbourne/Melbourne.osm.pbf",
+    "sha256": "7f1c4b75cd03246e16de2c161965a019f2c6a73b8ef4e4db3c8118e67a1e3f7b",
+    "region": "Melbourne",
+    "points_sha256": "346c1ecdcba9d7c381ac9c0883b41385abfe1688d1c4c88d23f9e5e5de411f40"
+  },
+  {
+    "name": "Memphis",
+    "url": "https://download.bbbike.org/osm/bbbike/Memphis/Memphis.osm.pbf",
+    "sha256": "ff9bdfa925d782a8694f8246c7e2d6b19557db3581971616d804d9018efda31a",
+    "region": "Memphis",
+    "points_sha256": "a431213aa422bf94d760a18f46fa53b19a6da1fcfddb7dc20080f5149605553b"
+  },
+  {
+    "name": "Miami",
+    "url": "https://download.bbbike.org/osm/bbbike/Miami/Miami.osm.pbf",
+    "sha256": "0ab214b68cd94787088f47672be9eb6a43a2eca171259db3c898447770c86b14",
+    "region": "Miami",
+    "points_sha256": "218f705e5b39fb16ceeaed3229c3cee37c2ceda7d3dedbd97759dce707a66243"
+  },
+  {
+    "name": "Montreal",
+    "url": "https://download.bbbike.org/osm/bbbike/Montreal/Montreal.osm.pbf",
+    "sha256": "f3ef38835ba08e7e747f72e0dff2ff610bed82ad71dcc7c3d48f754ab8c984ca",
+    "region": "Montreal",
+    "points_sha256": "4864a1e1acd5053c9a1cea790e175cea4d00ffd1f556184216b98695d1ae37fc"
+  },
+  {
+    "name": "NewOrleans",
+    "url": "https://download.bbbike.org/osm/bbbike/NewOrleans/NewOrleans.osm.pbf",
+    "sha256": "157e8e60ac3317f6cbfce2a3d87e0edd247699d0d0e7ddabe49c6ec7010af581",
+    "region": "New Orleans",
+    "points_sha256": "16e40f012f6bec786b8628d15eb32f173d1e4ae7f413bd1ce678c04aaad4907e"
+  },
+  {
+    "name": "NewYork",
+    "url": "https://download.bbbike.org/osm/bbbike/NewYork/NewYork.osm.pbf",
+    "sha256": "d128278787dc1de8f9abfad52d2768b3051c610d1239236b9059a5c18e7ae7f1",
+    "region": "New York",
+    "points_sha256": "c10cb1b82b8617c6c9eb7a404bae47933b8dc82a9bedb01a2a929885b3717f61"
+  },
+  {
+    "name": "Orlando",
+    "url": "https://download.bbbike.org/osm/bbbike/Orlando/Orlando.osm.pbf",
+    "sha256": "d8b6b2332aae9e9c8c8f61ee9339b70f21be5f218ec5ae9e2d8db87eab537dab",
+    "region": "Orlando",
+    "points_sha256": "365f817d3a37dda64c5329382754e8275b78098c614156f6ded92f2ae6c0ffa2"
+  },
+  {
+    "name": "Ottawa",
+    "url": "https://download.bbbike.org/osm/bbbike/Ottawa/Ottawa.osm.pbf",
+    "sha256": "84fd39531ddb0e419fc78ac8cedb47e1f332b68a2d0d9db832fafc2f86939838",
+    "region": "Ottawa",
+    "points_sha256": "c5e745a546008425e2f52fd38ca1f74debd02233b96d415c65eea7969378326e"
+  },
+  {
+    "name": "PaloAlto",
+    "url": "https://download.bbbike.org/osm/bbbike/PaloAlto/PaloAlto.osm.pbf",
+    "sha256": "2c66c89bdf3a8705dd4d0f394a249514445c43beef1240bf64467ec738f60281",
+    "region": "Palo Alto",
+    "points_sha256": "effdc5cdfc0cd2a8ed8578e47b7092e48db756c070165d636a6b579b8d50908a"
+  },
+  {
+    "name": "Philadelphia",
+    "url": "https://download.bbbike.org/osm/bbbike/Philadelphia/Philadelphia.osm.pbf",
+    "sha256": "055f4e19f9331dfaa394e06b2b743f913606b5c0884106b7f24b1a40ac8bb4a4",
+    "region": "Philadelphia",
+    "points_sha256": "bcee788e1a74df2890aac8877427d0dc3849141083510785f15b0b870fcb6c4e"
+  },
+  {
+    "name": "Portland",
+    "url": "https://download.bbbike.org/osm/bbbike/Portland/Portland.osm.pbf",
+    "sha256": "1d4eea3e92d4818719759bb8412dbfac38a66b9a7273b5a71a8bcc9c98d648ea",
+    "region": "Portland",
+    "points_sha256": "e045f8de28b661a99d663b7bf501cbf53c9dce54d2c5fa58114f084165401f8e"
+  },
+  {
+    "name": "Providence",
+    "url": "https://download.bbbike.org/osm/bbbike/Providence/Providence.osm.pbf",
+    "sha256": "cf21d1638fd22513ae3e119c31fa11f18ac806e974b0c6abe1bfbd9d403e6db8",
+    "region": "Providence",
+    "points_sha256": "85867df3f0a9f4f2013c703d0d83eda31199871564b6d3867398347557d52914"
+  },
+  {
+    "name": "Sacramento",
+    "url": "https://download.bbbike.org/osm/bbbike/Sacramento/Sacramento.osm.pbf",
+    "sha256": "d3087811f8179575243ae1592d180966e646b054dbb69121fa1fb3596eb10386",
+    "region": "Sacramento",
+    "points_sha256": "31315595e10c21d47789034f18f0e7a499f46559812b3fbb5259edcb1c8bf642"
+  },
+  {
+    "name": "SanFrancisco",
+    "url": "https://download.bbbike.org/osm/bbbike/SanFrancisco/SanFrancisco.osm.pbf",
+    "sha256": "1f8bceb78b5d9c0ef7c1ce9053f0b87a886675cd47041b2a83cb22974e3aedfd",
+    "region": "San Francisco",
+    "points_sha256": "1d843d506b446181573822ebef9f388a8e7b96f7e1ecfd33ad93f7302bb15190"
+  },
+  {
+    "name": "SanJose",
+    "url": "https://download.bbbike.org/osm/bbbike/SanJose/SanJose.osm.pbf",
+    "sha256": "61800a2d572b720ab8a63124ff00f7ea9ed0deca41cfb626085d66476e201d05",
+    "region": "San Jose",
+    "points_sha256": "da1fb3ef9c7a22a6959b130c9276c4ab9bf1fa6cb9acacf59012f2202883c74a"
+  },
+  {
+    "name": "Seattle",
+    "url": "https://download.bbbike.org/osm/bbbike/Seattle/Seattle.osm.pbf",
+    "sha256": "0235eb95de10368749caff28e29ced10eebdc66926fd6e888439cf1bb058a4ab",
+    "region": "Seattle",
+    "points_sha256": "a3bff8af54242b6f06a97aeeeb69a9c859256dd5b84b33236cd6e122f713c3a8"
+  },
+  {
+    "name": "Sydney",
+    "url": "https://download.bbbike.org/osm/bbbike/Sydney/Sydney.osm.pbf",
+    "sha256": "e3ce8b406a2d15a6158f74c1c9b53b5d6d7a52e067d126a8b0efae592ff99c86",
+    "region": "Sydney",
+    "points_sha256": "40f91af987a2dca142e1eb3c9d0255db6b4d8d4359dd957ddfbe43a9435cf4a9"
+  },
+  {
+    "name": "Toronto",
+    "url": "https://download.bbbike.org/osm/bbbike/Toronto/Toronto.osm.pbf",
+    "sha256": "0bf4801d5a4c9fb66895e3abfdee09f43c9e4082c2069fbb8f635dab29576284",
+    "region": "Toronto",
+    "points_sha256": "c04dc5f55647df03c7639e23d543468c078b493bf1b4f1698ec14ee2fc6fedc8"
+  },
+  {
+    "name": "Tucson",
+    "url": "https://download.bbbike.org/osm/bbbike/Tucson/Tucson.osm.pbf",
+    "sha256": "695126feb453491ee8feb015d9c9300a10849f6afe6d6f3e797f855848d5f118",
+    "region": "Tucson",
+    "points_sha256": "3b33b1002e0a2bfe73ac6ee0d9b1c52ac7fb20a19e54cec18414c5a4d6d8f14a"
+  },
+  {
+    "name": "Vancouver",
+    "url": "https://download.bbbike.org/osm/bbbike/Vancouver/Vancouver.osm.pbf",
+    "sha256": "d57d9752d66c2d3e2c3dad60673f193a7b963debb11b24f462beeca58193bc4b",
+    "region": "Vancouver",
+    "points_sha256": "ed3dfa93c5980f6b04370774de4abb95dabc5dc61dd778a7a21c998eb691be80"
+  },
+  {
+    "name": "WashingtonDC",
+    "url": "https://download.bbbike.org/osm/bbbike/WashingtonDC/WashingtonDC.osm.pbf",
+    "sha256": "7b35c10cfeca9da278da4708731a3f29a0fabda84f2e936c551b6033765a983b",
+    "region": "Washington DC",
+    "points_sha256": "d13c43a72cc8322d0f1693a80a0365cc07095d42181e2161397913eb078c7484"
+  },
+  {
+    "name": "EastAustin",
+    "region": "Austin",
+    "query": "[out:json][timeout:80];nw[\"name\"][~\"^(amenity|shop|leisure|public_transport|station|tourism|railway|place)$\"~\".\"](30.16,-97.55,30.51,-97.46);out tags center;",
+    "timestamp": "2026-12-13T23:46:49Z",
+    "sha256": "4e8a6a8bf1cd036f8a681ee0795b7b86151fcb6c1b8c7695fcc25391cf0ac1c1"
+  },
+  {
+    "name": "EastDallas",
+    "region": "Dallas",
+    "query": "[out:json][timeout:80];nw[\"name\"][~\"^(amenity|shop|leisure|public_transport|station|tourism|railway|place)$\"~\".\"](32.49,-96.53,32.98,-96.35);out tags center;",
+    "timestamp": "2026-12-13T23:44:49Z",
+    "sha256": "70fef37ead42ae948b261c76583da4f49fa34addcdf3883e92f8c36c7c8ef61e"
+  },
+  {
+    "name": "NorthDallas",
+    "region": "Dallas",
+    "query": "[out:json][timeout:80];nwr[\"name\"][~\"^(amenity|shop|leisure|public_transport|station|tourism|office|healthcare|railway|place)$\"~\".\"](32.950,-97.07,33.17,-96.54);out center;",
+    "timestamp": "2026-12-13T23:42:49Z",
+    "sha256": "39ec897507c1c5f7667b18062218fc96b7a967c2d3bb7e91fcb7e32a3def5bfb"
+  },
+  {
+    "name": "SanAntonio",
+    "region": "San Antonio",
+    "query": "[out:json][timeout:80];nwr[\"name\"][~\"^(amenity|shop|leisure|public_transport|station|tourism|office|healthcare|railway|place)$\"~\".\"](29.22,-98.81,29.74,-98.29);out center;",
+    "timestamp": "2026-12-13T23:43:49Z",
+    "sha256": "28b672d694c3ecdadff2cfb119c2f9e9ae926ab28638740cff2f52542bf27734"
+  },
+  {
+    "name": "WestDallas",
+    "region": "Dallas",
+    "query": "[out:json][timeout:80];nw[\"name\"][~\"^(amenity|shop|leisure|public_transport|station|tourism|railway|place)$\"~\".\"](32.61,-97.12,32.96,-97.05);out tags center;",
+    "timestamp": "2026-12-13T23:46:49Z",
+    "sha256": "3106cb82e79c5ca4d69bb1dc57409514d70ecd978001f50332faf89b5d0dc39d"
+  }
+]

@@ -382,6 +382,35 @@ def _local_detail(rgb, cities):
     return _fit_candidates(field, peaks[:3], w, h)
 
 
+def fit_nearby(rgb, prior):
+    """Search near the proposed scale with and without the estimated tilt."""
+    if not 10 <= prior.span <= roads.GRID:
+        return None
+    h, w = rgb.shape[:2]
+    proposals = [prior]
+    if abs(prior.rotation) > .01:
+        proposals.append(replace(prior, rotation=0))
+    field = _strokes(rgb)
+    fit = _fit_candidates(field, proposals, w, h)
+    if fit:
+        return fit
+    streets = roads._street_field(rgb)
+    fit = _fit_candidates(streets, proposals, w, h)
+    if fit or abs(prior.rotation) > .1:
+        return fit
+    # Weak typography or a shifted icon can bias scale. Let the streets
+    # vote independently within this city and recheck against the labels.
+    for layer in (field, streets):
+        peaks = _locations(layer, [prior.city])[:3]
+        nearby = [p for p in peaks if abs(p.span-prior.span) < .2*prior.span
+                  and np.hypot(p.x-prior.x, p.y-prior.y) < .12*prior.span]
+        if nearby:
+            fit = _fit_candidates(layer, nearby, w, h)
+            if fit:
+                return fit
+    return None
+
+
 def refine_pose(rgb, prior):
     """Use the label fit as a proposal, without a new global search."""
     h, w = rgb.shape[:2]

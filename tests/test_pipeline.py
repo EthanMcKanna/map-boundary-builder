@@ -571,3 +571,20 @@ def test_blank_zone_thumbnail_reuses_native_labels_and_keeps_sparse_search(
         assert result["overview_crop"] is not None
     else:
         assert searches == ["full", "crop"]
+
+
+def test_split_scale_warning_stays_review_only(image_path, patched_stages):
+    from map_boundary_builder import landmarks
+
+    labels = (
+        OcrLabel("Mapnot", 75, 40, 70, 10, 95),
+        OcrLabel("to scale", 73, 52, 70, 10, 95),
+        *fake_labels(),
+    )
+    patched_stages.setattr(pipeline_module, "_read_labels", lambda *a, **kw: labels)
+    patched_stages.setattr(landmarks, "locate", lambda *a, **kw: fake_georeference())
+    result = run_pipeline(image_path, options=PipelineOptions(allow_manual_placement=True))
+    assert result.status == "needs_city" and result.summary["not_to_scale"]
+    assert result.summary["suggested_placement"]["origin_x_ratio"] == .5
+    assert result.summary["suggested_placement"]["city"] == "Austin, TX"
+    assert result.geojson is None and result.georeference is None

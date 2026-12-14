@@ -754,6 +754,55 @@ def _registration(peak, errors, samples, width, height, *, patches=16):
     )
 
 
+def _atlas_window(seed, w, h):
+    resolution, entries = _metadata()
+    x, y = lonlat_to_mercator(*pixel_to_lonlat((w - 1) / 2, (h - 1) / 2, w, h, seed))
+    # A label fit can name a suburb rather than the indexed metro. Match
+    # by coordinates in that case and preserve the user's place name.
+    def distance(name):
+        cx, cy = lonlat_to_mercator(*entries[name]["center"])
+        return np.hypot(cx - x, cy - y)
+
+    city = seed.city
+    if city not in entries:
+        city = min(entries, key=distance)
+        if distance(city) > 26000:
+            return None
+    resolution = entries[city].get("resolution", resolution)
+    meters = resolution * len(_tile(city)) / GRID
+    span = max(w, h) * seed.meters_per_pixel / meters
+    cx, cy = lonlat_to_mercator(*entries[city]["center"])
+    # Invert the atlas pixel-center convention in _registration.
+    center = GRID / 2 + .5 * resolution / meters
+    prior = Peak(city, 0, center + (x - cx) / meters, center + (cy - y) / meters,
+                 span, seed.rotation_radians)
+    if not (0 < prior.x < GRID and 0 < prior.y < GRID):
+        return None
+    return prior, resolution
+
+
+def confirm_landmarks(rgb, fit):
+    """Test independent road geometry in a narrow window around an uncertain label fit."""
+    from .street_consensus import fit_nearby
+
+    h, w = rgb.shape[:2]
+    if min(w, h) < 180 or abs(fit.transform.rotation_radians) > .16:
+        return None
+    window = _atlas_window(fit.transform, w, h)
+    if window is None:
+        return None
+    pose = fit_nearby(rgb, window[0])
+    if pose is None:
+        return None
+    joint = corroborate(pose, fit, w, h)
+    if joint is None:
+        return None
+    # The road fit provides the confidence. The original label-only fit
+    # has no authority to release a boundary.
+    transform = replace(pose.transform, source="osm-landmarks+streets")
+    return replace(joint, transform=transform, road_match=replace(pose.road_match, transform=transform))
+
+
 def refine_label_fit(rgb: np.ndarray, fit: GeoreferenceResult) -> GeoreferenceResult:
     """Test a near-north-up label fit against a local window of independent road data."""
     seed = fit.transform
@@ -772,29 +821,11 @@ def refine_label_fit(rgb: np.ndarray, fit: GeoreferenceResult) -> GeoreferenceRe
             return fit
         if seed.confidence >= .94 and fit.residual_median_m < .02 * extent:
             return fit
-    resolution, entries = _metadata()
-    x, y = lonlat_to_mercator(*pixel_to_lonlat((w - 1) / 2, (h - 1) / 2, w, h, seed))
-    # A label fit can name a suburb rather than the indexed metro. Match
-    # by coordinates in that case and preserve the user's place name.
-    def distance(name):
-        cx, cy = lonlat_to_mercator(*entries[name]["center"])
-        return np.hypot(cx - x, cy - y)
-
-    city = seed.city
-    if city not in entries:
-        city = min(entries, key=distance)
-        if distance(city) > 26000:
-            return fit
-    resolution = entries[city].get("resolution", resolution)
-    meters = resolution * len(_tile(city)) / GRID
-    span = max(w, h) * seed.meters_per_pixel / meters
-    cx, cy = lonlat_to_mercator(*entries[city]["center"])
-    # Invert the atlas pixel-center convention in _registration.
-    center = GRID / 2 + .5 * resolution / meters
-    prior = Peak(city, 0, center + (x - cx) / meters, center + (cy - y) / meters,
-                 span, seed.rotation_radians)
-    if not (0 < prior.x < GRID and 0 < prior.y < GRID):
+    window = _atlas_window(seed, w, h)
+    if window is None:
         return fit
+    prior, resolution = window
+    span = prior.span
     from .street_consensus import refine_pose
 
     pose = refine_pose(rgb, prior)

@@ -53,6 +53,7 @@ class RunState:
     summary: dict[str, Any] | None = None
     profile: dict[str, Any] | None = None
     error: str | None = None
+    vector_preview: bool = False
     trace_event: bytes | None = field(default=None, repr=False)
     condition: threading.Condition = field(default_factory=threading.Condition, repr=False)
 
@@ -250,6 +251,7 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
             image_path=image_path,
             output_path=output_path,
             debug_dir=debug_dir,
+            vector_preview=fields.get("preview") == "vector",
             profile={
                 "pipeline_version": get_pipeline_version(),
                 "upload_bytes": len(image_bytes),
@@ -408,6 +410,10 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
             for event in new_events:
                 if event.get("status") == "complete":
                     event = {**event, "result": completed_result(state)}
+                elif event.get("status") == "needs_city" and state.vector_preview:
+                    # The geometry is already in details. Reuse it client-side
+                    # instead of doing a second round trip for the same payload.
+                    event = {**event, "vector_preview": True}
                 self.wfile.write(sse_event(event))
                 self.wfile.flush()
             if terminal and index >= len(state.events):
@@ -487,12 +493,12 @@ def run_worker(state: RunState, options: PipelineOptions, prior: PipelineResult 
         if prior is not None and state.city:
             result = complete_with_city(
                 state.image_path, prior, state.city, output_path=state.output_path,
-                debug_dir=state.debug_dir, options=options, progress=progress,
+                debug_dir=None if state.vector_preview else state.debug_dir, options=options, progress=progress,
             )
         else:
             result = run_pipeline(
                 state.image_path, city=state.city, output_path=state.output_path,
-                debug_dir=state.debug_dir, options=options, progress=progress,
+                debug_dir=None if state.vector_preview else state.debug_dir, options=options, progress=progress,
                 trace=lambda extraction: publish_trace(state, extraction),
             )
         if result.status == "needs_city":
