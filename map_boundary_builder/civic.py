@@ -177,9 +177,10 @@ def _consensus(matches, short, required, symbol_size):
         yield [matches[n].point for n in ids], k, origin, residual
 
 
-def fit_landmarks(rgb, labels: tuple[OcrLabel, ...], city: str | None, min_controls: int):
+def fit_landmarks(rgb, labels: tuple[OcrLabel, ...], city: str | None, min_controls: int, *, markers=None):
     required = max(4, min_controls)
-    markers = find_markers(rgb)
+    if markers is None:
+        markers = find_markers(rgb)
     if len(markers) < required:
         return None
     adjacent = defaultdict(dict)

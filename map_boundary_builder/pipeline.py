@@ -230,6 +230,8 @@ def _run(
             # Small labels can still be readable at native resolution. For
             # filled zones, recover them before spending time on every city.
             paper = extraction is not None and _paper_zone(rgb, extraction)
+            if extraction is not None and not paper and (preview or early_overview):
+                paper = _printed_transit_diagram(rgb, extraction, labels) or _unscaled(labels)
             native_labels = None
             recover = (early_overview and not preview and not city and not labels
                        and extraction is not None
@@ -621,8 +623,10 @@ def _georeference_and_export(
                     summary["ocr_label_count"] = len(labels)
         return georeference
 
+    paper = _paper_zone(rgb, extraction)
     unscaled = _unscaled(labels)
     diagram = unscaled or _printed_transit_diagram(rgb, extraction, labels)
+    proposal = None
     if unscaled:
         summary["not_to_scale"] = True
         road_fit = None
@@ -631,15 +635,49 @@ def _georeference_and_export(
         # Complete the entire local fit before a single live request. A
         # per-request policy also reaches nested place and geocode workers.
         with local_lookups():
-            georeference = None if unscaled else road_fit or local_fit()
-            if georeference is None and not unscaled and _paper_zone(rgb, extraction):
-                from .civic import fit_landmarks
+            georeference = None if unscaled else road_fit
+            if georeference is None and (paper or diagram) and len(labels) >= 4:
+                from .civic import fit_landmarks, find_markers
+                from .landmarks import locate
 
                 start = time.monotonic()
-                candidate = fit_landmarks(rgb, labels, city, options.min_control_points)
+                markers = find_markers(rgb)
+                atlas = locate(rgb, labels, city, options.min_control_points, markers=markers)
+                civic = None if unscaled else fit_landmarks(rgb, labels, city, options.min_control_points, markers=markers)
+                if atlas and (unscaled or atlas.transform.source == "landmark-review"):
+                    proposal, atlas = atlas, None
+                conflict = False
+                if civic and atlas:
+                    # Preserve the postal town when a regional fit corroborates
+                    # the civic sites. Never assign the name to a distant fit.
+                    from .georef_transform import pixel_to_lonlat, lonlat_to_mercator
+
+                    def center(fit):
+                        xy = pixel_to_lonlat(width/2, height/2, width, height, fit.transform)
+                        return np.array(lonlat_to_mercator(*xy))
+
+                    difference = np.linalg.norm(center(civic) - center(atlas))
+                    if difference > .06 * min(height, width) * civic.transform.meters_per_pixel:
+                        conflict = True
+                        proposal, civic, atlas = atlas, None, None
+                    elif len(atlas.control_points) > len(civic.control_points):
+                        atlas = georeference_result_with_city(atlas, civic.transform.city)
+                    else:
+                        atlas = None
+                candidate = atlas or civic
+                if proposal and not (unscaled or conflict or candidate) and _can_preview(options):
+                    from .road_match import confirm_landmarks
+
+                    candidate = confirm_landmarks(rgb, proposal)
+                if proposal and paper:
+                    diagram = True
                 if candidate and candidate.transform.confidence * extraction.confidence >= options.min_confidence:
                     georeference = candidate
                 timings["landmarks_s"] = round(time.monotonic() - start, 3)
+            # On schematics keep a reviewable draft. A street or destination
+            # name alone must never place the entire service area.
+            if georeference is None and not unscaled and not proposal:
+                georeference = local_fit()
             if road_fit and "street_field_s" in timings and len(labels) >= 3:
                 from .road_match import corroborate
 
@@ -701,7 +739,7 @@ def _georeference_and_export(
                 if candidate and candidate.transform.confidence * extraction.confidence >= options.min_confidence:
                     georeference = candidate
                 timings["street_inset_s"] = round(time.monotonic() - start, 3)
-            if georeference is None and not unscaled and retry_ocr:
+            if georeference is None and not diagram and retry_ocr:
                 retry_start = time.monotonic()
                 try:
                     extra = supplement_sparse_labels(normalized_path, labels, (height, width))
@@ -713,7 +751,7 @@ def _georeference_and_export(
                     timings["ocr_retry_s"] = round(time.monotonic() - retry_start, 3)
                     georeference = local_fit()
         summary["live_lookups_enabled"] = False
-        if georeference is None and not unscaled:
+        if georeference is None and not unscaled and not (diagram and (proposal or len(labels) >= 20)):
             # Route destinations and service legends frequently name another
             # city. Avoid sending diagram labels through open-ended live search.
             if network_blocked() or LOOKUP_SECONDS == 0 or (diagram and not city):
@@ -753,6 +791,16 @@ def _georeference_and_export(
             detail = _needs_city_detail(labels, city)
         from shapely.geometry import mapping
 
+        if proposal:
+            transform = proposal.transform
+            summary["suggested_placement"] = {
+                "city": transform.city,
+                "origin_lon": transform.lon, "origin_lat": transform.lat,
+                "origin_x_ratio": transform.origin_x_ratio, "origin_y_ratio": transform.origin_y_ratio,
+                "meters_per_pixel": transform.meters_per_pixel,
+                "rotation_degrees": float(np.degrees(transform.rotation_radians)),
+                "matches": len(proposal.control_points),
+            }
         summary["needs_city"] = detail.to_dict()
         summary["pixel_geometry"] = mapping(extraction.pixel_geometry)
         summary["status"] = "needs_city"
@@ -782,7 +830,7 @@ def _georeference_and_export(
         name = inferred_area_name(georeference.control_points)
         if name:
             georeference = georeference_result_with_city(georeference, name)
-    if georeference.control_points and georeference.transform.source != "ocr-georeference:civic-markers" and (
+    if georeference.control_points and georeference.transform.source not in {"ocr-georeference:civic-markers", "osm-landmark-markers", "osm-landmarks+streets"} and (
         extraction.style == "overlay" or (extraction.style == "model-mask" and _can_preview(options))
     ):
         from .road_match import refine_label_fit
@@ -1036,19 +1084,37 @@ def _paper_zone(rgb: np.ndarray, extraction: ExtractionResult, minimum: float = 
 
 
 def _unscaled(labels):
-    return any(label.confidence >= 70 and re.search(
-        r"\bnot\s*to\s*scale\b", label.text, re.IGNORECASE
-    ) for label in labels)
+    # OCR often collapses spaces in narrow legends or splits the warning
+    # across two lines. Require both fragments to be near one another.
+    words = [(re.sub("[^a-z]", "", l.text.lower()), l) for l in labels if l.confidence >= 70]
+    if any("nottoscale" in word or "norepresentalaescala" in word for word, _ in words):
+        return True
+    for word, label in words:
+        if not word.endswith(("mapnot", "not", "norepresenta")):
+            continue
+        for other, second in words:
+            if other.startswith(("toscale", "laescala")) and (
+                abs(label.x-second.x) < max(label.width, second.width)
+                and 0 < second.y-label.y < 3*max(label.height, second.height)
+            ):
+                return True
+    return False
 
 
 def _printed_transit_diagram(rgb: np.ndarray, extraction: ExtractionResult, labels: tuple[OcrLabel, ...]) -> bool:
-    if (extraction.diagnostics or {}).get("segmentation_engine") not in {"zone-fill", "tap-fill"}:
-        return False
     # On printed service maps a large white page, route keys and callouts can
     # dominate a correlation against a city-wide road grid.
     text = " ".join(label.text for label in labels)
     # A transit legend can also sit over a gray basemap with almost no paper.
-    if re.search(r"\b(?:transit\s*cent(?:er|re)|on\s*demand|go\s*link|via\s*link)\b", text, re.I):
+    if re.search(
+        r"\b(?:transit\s*cent(?:er|re)|on\s*demand|go\s*link|via\s*link|pace\s*connect|metro\s*rail|"
+        r"see\s*inset\s*map|zonas?\s*de\s*servicio|rutas?\s*de\s*\w+|autobuses|transportation\s*center)\b",
+        text, re.I,
+    ):
+        return True
+    if len(labels) >= 40 and _paper_zone(rgb, extraction) and re.search(
+        r"\b(?:station|hacia|servicio|bus|transit|pick\s*up)\b", text, re.I
+    ):
         return True
     if not re.search(
         r"\b(?:route\s*\d+|service\s*(?:area|zone)|transit|metro\s*rail|bus\s*stop|pick\s*up)\b",

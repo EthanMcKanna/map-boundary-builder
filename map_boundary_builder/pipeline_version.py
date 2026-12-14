@@ -21,6 +21,9 @@ PIPELINE_VERSION_PACKAGES = (
     "shapely",
 )
 PIPELINE_VERSION_FILES = (
+    "landmarks.py",
+    "landmarks.npz",
+    "streets.npz",
     "civic.py",
     "civic.tsv.gz",
     "extract.py",

@@ -48,6 +48,13 @@ class LocalWebHandlerTests(unittest.TestCase):
                 request.handle_create_run()
         return captured_response, captured_threads
 
+    def test_vector_preview_is_opt_in(self):
+        _, default = self.create_run({})
+        _, vector = self.create_run({"preview": "vector"})
+        self.assertFalse(default[0].args[0].vector_preview)
+        self.assertTrue(vector[0].args[0].vector_preview)
+        self.assertFalse(vector[0].args[1].compact_preview)
+
     def test_compact_overlay_is_explicit_and_detected_by_file(self):
         _, default = self.create_run({})
         _, compact = self.create_run({"preview": "compact"})

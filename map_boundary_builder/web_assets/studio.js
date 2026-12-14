@@ -408,19 +408,27 @@
         session = null;
         return;
       }
-      const props = manual ? {} : latestGeojson.features[0].properties;
+      const hint = manual && meta.suggested_placement;
+      const props = manual ? hint || {} : latestGeojson.features[0].properties;
+      const located = !manual || Boolean(hint);
       const { image_width: width, image_height: height } = meta;
       const mpp = props.meters_per_pixel || 1;
       const angle = -(props.rotation_degrees || 0);
-      const origin = manual ? [0, 0] : plus(project([props.origin_lon, props.origin_lat]),
+      const origin = !located ? [0, 0] : plus(project([props.origin_lon, props.origin_lat]),
         rotate([width * (0.5 - props.origin_x_ratio), height * (0.5 - props.origin_y_ratio)], angle, mpp));
-      initial = {width, height, origin, angle, mpp, baseScale: mpp, placed: !manual, pixels: meta.pixel_geometry};
+      initial = {width, height, origin, angle, mpp, baseScale: mpp, placed: located, pixels: meta.pixel_geometry};
       draft = structuredClone(initial);
       undo = [];
       $("fitName").textContent = props.city || "Manual placement";
       const fit = latestRunSummary?.georeference;
       $("fitEvidence").textContent = fit?.residual_median_m != null ? Math.round(fit.residual_median_m) + " m initial residual" : "";
-      $("fitEvidence").title = "Median alignment residual in projected meters, not absolute position error.";
+      if (hint) {
+        $("studioTitle").textContent = "Review placement";
+        $("fitEvidence").textContent = meta.not_to_scale ? "Not to scale" : "Approximate";
+        message("Check landmarks against the basemap. Use Pins to correct the fit.");
+      }
+      $("fitEvidence").title = hint ? "Check the suggested position before saving."
+        : "Median alignment residual in projected meters, not absolute position error.";
       $("opacity").value = 55;
       invalidate();
       chooseMode("pan");
@@ -434,7 +442,7 @@
       }
     }
     dialog.showModal();
-    if (!manual) fitView();
+    if (!manual || draft?.placed) fitView();
     const ready = await loadMapRenderer();
     if (session !== run) return;
     if (ready) {
@@ -455,7 +463,7 @@
       }
     }
     if (!map) notice("Basemap unavailable. Showing boundary coordinates only.");
-    if (!manual) fitView();
+    if (!manual || draft?.placed) fitView();
     if (!compare) { invalidate(); refresh(); }
   }
   $("alignButton").onclick = () => openStudio("edit");
@@ -475,12 +483,14 @@
     if (pins.length) return message("Finish matching the landmarks or switch to Pan before saving.");
     const shape = transform(draft.pixels, p => unproject(toWorld(p)).map(n => +n.toFixed(7)));
     const original = manual ? {} : latestGeojson.features[0].properties;
-    const city = original.city || needsCityInput.value.trim() || "Manual placement";
+    const city = original.city || needsCityInput.value.trim() || latestRunSummary?.suggested_placement?.city || "Manual placement";
     const [lon, lat] = unproject(draft.origin);
     const properties = {...original, city, origin_lon: lon, origin_lat: lat, origin_x_ratio: 0.5,
       origin_y_ratio: 0.5, rotation_degrees: -draft.angle, meters_per_pixel: draft.mpp,
       georeference_source: "manual", source_image: selectedFile?.name || "screenshot"};
     delete properties.georeference_confidence;
+    if (manual && latestRunSummary?.not_to_scale) properties.source_not_to_scale = true;
+    if (manual && latestRunSummary?.suggested_placement) properties.placement_reviewed = true;
     // The original mask's area, contour count and confidence no longer
     // describe a hand-edited shape.
     for (const key of ["coverage_ratio", "contour_count", "extraction_confidence", "target_selection_confidence"]) {

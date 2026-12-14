@@ -434,6 +434,12 @@ form.addEventListener("submit", async (event) => {
     // exact historical geometry substitution.
     formData.set("no_catalog", "1");
     formData.set("manual_placement", "1");
+    // A vector trace needs a decodable background image. Keep the
+    // rendered preview for server conversions and unsupported formats.
+    if (inputPreview.naturalWidth && !isSvgFile(selectedFile) && !isCompressedSvgFile(selectedFile)
+        && !isTiffFile(selectedFile)) {
+      formData.set("preview", "vector");
+    }
     formData.delete("allow_catalog");
     formData.delete("catalog_probe_only");
     formData.delete("catalog_probe_missed");
@@ -1636,7 +1642,11 @@ function connectEvents(runId) {
     if (event.status === "needs_city") {
       eventSource.close();
       stopEstimatedProgress();
-      await loadNeedsCitySnapshot(runId);
+      if (event.vector_preview && event.details?.pixel_geometry) {
+        applyNeedsCityStatus({id: runId, summary: event.details}, runId);
+      } else {
+        await loadNeedsCitySnapshot(runId);
+      }
       updateRunButton();
     }
     if (event.status === "error") {
@@ -1981,6 +1991,7 @@ async function loadArtifacts(runId, result) {
   }
   if (artifacts.geojson) {
     latestGeojson = status.geojson ?? await fetchJson(artifacts.geojson);
+    if (!artifacts.overlay) showFinalTrace(latestGeojson.metadata, keepOriginal);
     updateGeojsonPane(latestGeojson);
     downloadLink.href = artifacts.geojson;
     setGeojsonDownloadName(downloadLink, historyTitle(status));
@@ -1991,7 +2002,7 @@ async function loadArtifacts(runId, result) {
     renderBoundary(latestGeojson);
   }
   if (status.summary) workspaceTitle.textContent = `${status.summary.city || status.city} boundary`;
-  activateTab(artifacts.overlay ? "input" : "boundary");
+  activateTab(artifacts.overlay || tracePreview.hasAttribute("viewBox") ? "input" : "boundary");
   queueHistorySave({
     id: status.id,
     filename: status.filename,
@@ -2054,6 +2065,7 @@ function applyNeedsCityStatus(status, runId = null) {
   const keepOriginal = tracePreview.hasAttribute("viewBox") && activeImageMode === "original";
   clearDraft();
   const overlaySrc = artifacts.overlay || artifacts.overlay_data_url;
+  if (!overlaySrc) showFinalTrace(latestRunSummary, keepOriginal);
   if (overlaySrc) {
     overlayPreview.src = overlaySrc;
     overlayPreview.classList.add("ready");
@@ -2064,7 +2076,18 @@ function applyNeedsCityStatus(status, runId = null) {
   markPreviousProgressStepsDone("georeference");
   markProgressStep("georeference", "pending", "Waiting for a city name.");
   showNeedsCityPanel(latestRunSummary?.needs_city || null);
-  document.querySelector("#manualButton").hidden = !latestRunSummary?.pixel_geometry;
+  const manualButton = document.querySelector("#manualButton");
+  const proposal = latestRunSummary?.suggested_placement;
+  manualButton.hidden = !latestRunSummary?.pixel_geometry;
+  manualButton.textContent = proposal ? "Review placement" : "Place manually";
+  if (proposal) {
+    setStatus("Check the suggested placement", 100, "needs_city", {
+      note: "Review landmarks before saving a copy.",
+    });
+    updateRunButton();
+    updateReportTrigger();
+    return;
+  }
   if (latestRunSummary?.not_to_scale) {
     setStatus("Boundary traced, map not to scale", 100, "needs_city", {
       note: "Manual placement will be approximate.",
@@ -2091,7 +2114,10 @@ function showNeedsCityPanel(needsCity) {
   needsCityLabels.textContent = labels.length ? `Labels read from the map: ${labels.join(", ")}` : "";
   const unscaled = Boolean(latestRunSummary?.not_to_scale);
   needsCityPanel.querySelector("label").hidden = needsCityButton.hidden = unscaled;
-  needsCityPanel.querySelector("p").textContent = unscaled
+  const hint = latestRunSummary?.suggested_placement;
+  needsCityPanel.querySelector("p").textContent = hint
+    ? `${hint.city} area · ${hint.matches} matches. ${unscaled ? "Map marked as not to scale." : "Approximate placement."} Check the fit before saving.`
+    : unscaled
     ? "This diagram is marked as not to scale. Use landmarks to position it and check the result."
     : latestRunSummary?.city_input
     ? "The map labels didn't give a reliable match for this city. Your outline is still available."
@@ -2099,7 +2125,7 @@ function showNeedsCityPanel(needsCity) {
   needsCityInput.value = cityInput.value.trim();
   needsCityButton.disabled = !selectedFile;
   needsCityPanel.hidden = false;
-  if (!unscaled) window.setTimeout(() => needsCityInput.focus(), 0);
+  if (!unscaled && !hint) window.setTimeout(() => needsCityInput.focus(), 0);
 }
 
 function hideNeedsCityPanel() {
@@ -3093,6 +3119,13 @@ function resetRun() {
   });
 }
 
+function showFinalTrace(meta, keepOriginal) {
+  if (!meta?.pixel_geometry || !meta.image_width || !meta.image_height) return;
+  tracePreview.setAttribute("aria-label", "Extracted boundary");
+  showTrace(meta.pixel_geometry, meta.image_width, meta.image_height);
+  setImageMode(keepOriginal ? "original" : "overlay");
+}
+
 function showTrace(geometry, width, height) {
   const rings = geometry.type === "Polygon" ? geometry.coordinates : geometry.coordinates.flat();
   tracePreview.setAttribute("viewBox", `0 0 ${width} ${height}`);
@@ -3133,7 +3166,7 @@ function updateGeojsonPane(geojson) {
     tools.hidden = !geojson;
     document.querySelector("#alignButton").disabled = !geojson?.metadata?.pixel_geometry;
     const fit = latestRunSummary?.georeference;
-    const evidence = fit?.source === "ocr-georeference:civic-markers"
+    const evidence = ["ocr-georeference:civic-markers", "osm-landmark-markers"].includes(fit?.source)
       ? fit.control_points + " landmarks · Approximate"
       : fit?.road_tie_points ? fit.road_tie_points + " road matches"
       : fit?.control_points ? fit.control_points + " labels" : "";

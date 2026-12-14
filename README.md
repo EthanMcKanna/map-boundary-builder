@@ -24,6 +24,9 @@ decode ───┤                        ├─ locate → georeference → ex
    looks for at least five distinct, geographically consistent labels.
    Ambiguous clusters are rejected. Printed maps can also use at least four
    [school and library markers](benchmarks/landmarks.md) in one town.
+   A second offline index covers named landmarks in 35 regions. It pairs
+   printed symbols with their captions, tests the fit on omitted sites
+   and checks uncertain placements against independent street geometry.
    If those fits fail, a separate matcher
    checks the visible street network against a local road atlas. Tesseract
    and live lookups can fill remaining gaps.
@@ -37,7 +40,16 @@ decode ───┤                        ├─ locate → georeference → ex
 When the city cannot be inferred, the pipeline does not fail: it returns a
 `needs_city` result carrying the extracted boundary and the labels it could
 read, and the CLI/web UI ask you for the city and finish georeferencing
-without re-extracting.
+without re-extracting. If there is a `suggested_placement`, **Review placement**
+opens an approximate starting view in the editor. Check landmarks, adjust
+with pins and save a copy. Recognized “not to scale” diagrams require manual
+review even when landmarks match. A single global transform cannot correct
+local distortion on a schematic.
+
+The browser requests `preview=vector` for supported raster uploads. It draws
+the final pixel geometry over the original, preserving interior rings and
+detached components. API clients that require a rendered overlay should
+leave `preview` unset or request `compact`.
 
 ## Quick Start
 
