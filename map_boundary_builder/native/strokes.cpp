@@ -578,6 +578,7 @@ bool through_road(const Scene& s, const Regions& cells, const Mask& line, int fi
     auto near = vote(body, s.w, s.h, r, 1);
     int count = 0, paper = s.background.value();
     bool small = s.shorter <= 384;
+    auto distant = small ? vote(near, s.w, s.h, r, 1) : Mask{};
     auto continuation = [&](int i) {
         Ink c(s.rgb.data + 3 * i);
         return c.chroma() < 48 && std::abs(c.value() - paper) >= (small ? 61 : 114);
@@ -594,6 +595,13 @@ bool through_road(const Scene& s, const Regions& cells, const Mask& line, int fi
             return std::max(p.box.width(), p.box.height()) >= 3 * r;
         }) < 2)
         return false;
+    // An antialiased corner can sit just outside the inner faces.
+    // A road needs to leave the boundary itself, even on a thick stroke.
+    std::vector<int> exterior(arms.parts.size());
+    if (small)
+        for (int i = 0; i < s.n; ++i)
+            if (int id = arms.label[i]; id && !distant[i])
+                ++exterior[id];
     // Streets connected at an outside junction may reach the outline
     // at several separate places. Average each contact patch locally.
     struct Contact {
@@ -606,7 +614,8 @@ bool through_road(const Scene& s, const Regions& cells, const Mask& line, int fi
         for (int x = 1; x < s.w - 1; ++x) {
             int i = y * s.w + x;
             int id = arms.label[i];
-            if (!id || !(near[i - 1] || near[i + 1] || near[i - s.w] || near[i + s.w]))
+            if (!id || (small && exterior[id] < 2 * r) ||
+                !(near[i - 1] || near[i + 1] || near[i - s.w] || near[i + s.w]))
                 continue;
             auto& box = arms.parts[id].box;
             if (std::max(box.width(), box.height()) < 3 * r)
@@ -685,10 +694,15 @@ bool through_road(const Scene& s, const Regions& cells, const Mask& line, int fi
             }
         }
     }
+    // Two side streets near the same end do not imply a crossing.
+    double separation = 6. * r;
+    if (small)
+        separation =
+            std::max(separation, .40 * std::sqrt(cells.parts[first].area + cells.parts[second].area));
     for (size_t i = 1; i < tips.size(); ++i)
         for (size_t j = 0; j < i; ++j)
             if (tips[i].shared && tips[j].shared &&
-                std::hypot(tips[i].x - tips[j].x, tips[i].y - tips[j].y) > 6 * r)
+                std::hypot(tips[i].x - tips[j].x, tips[i].y - tips[j].y) > separation)
                 return true;
     return false;
 }
@@ -697,7 +711,7 @@ bool through_road(const Scene& s, const Regions& cells, const Mask& line, int fi
 // together explain the original footprint.
 std::vector<Candidate> enclosed_zones(const Scene& s, const Candidate& fill, const Regions& cells,
                                       const Mask& line, const std::vector<int>& foreground,
-                                      bool* crossing = nullptr) {
+                                      bool* crossing = nullptr, bool rim = false) {
     if (fill.main.area < .10 * s.n || fill.quality < .8f || fill.color.chroma() < 42 || fill.grouped)
         return {};
     int minimum = std::max(int(.027 * s.n), int(.10 * fill.main.area));
@@ -712,7 +726,10 @@ std::vector<Candidate> enclosed_zones(const Scene& s, const Candidate& fill, con
         if (ids.size() > 5)
             return {};
     }
-    if (ids.size() < 2 || covered < .82 * fill.main.area || covered > 1.08 * fill.main.area)
+    // A thick pen occupies more of a very small region. Accept a
+    // smaller painted core only with a verified perimeter.
+    if (ids.size() < 2 || covered < (rim && s.shorter <= 192 ? .66 : .82) * fill.main.area ||
+        covered > 1.08 * fill.main.area)
         return {};
     std::vector<int> tint(cells.parts.size());
     Paint paint(fill.color, s.background);
@@ -874,11 +891,12 @@ std::vector<Candidate> fine_dividers(const Scene& s, const Candidate& fill, bool
     if (sign * (shade - s.background.value()) < 22)
         return {};
     int length = c.u() * c.u() + c.v() * c.v();
-    Mask contrast(s.n);
+    Mask contrast(s.n), depth(s.n);
     int strong = 0;
     for (int i = 0; i < s.n; ++i) {
         Ink p(s.rgb.data + 3 * i);
         int change = sign * (p.value() - shade);
+        depth[i] = Byte(std::max(0, change));
         if (change >= 9 && (p.u() * c.u() + p.v() * c.v()) * 100 < 91 * length) {
             contrast[i] = Byte(change);
             strong += change >= 23;
@@ -886,7 +904,42 @@ std::vector<Candidate> fine_dividers(const Scene& s, const Candidate& fill, bool
     }
     if (strong < s.shorter || strong > .18 * s.n)
         return {};
+    // Compression blends a fine rim with the paper and weakens its
+    // chroma. Check its continuity next to the outer paint edge before
+    // relying on luminance alone to close the faces inside it.
+    auto edge = perimeter(fill.mask, s.w, s.h);
     Mask ink(s.n);
+    for (int i = 0; i < s.n; ++i)
+        ink[i] = depth[i] >= 24;
+    auto nearby = vote(ink, s.w, s.h, 2, 1);
+    int backed = std::count_if(edge.begin(), edge.end(), [&](int i) { return nearby[i]; });
+    if (backed > .64 * edge.size()) {
+        auto shell = vote(fill.mask, s.w, s.h, 1, 1);
+        std::vector<Candidate> best;
+        for (int threshold : {28, 19, 14}) {
+            for (int i = 0; i < s.n; ++i)
+                ink[i] = depth[i] >= threshold;
+            auto line = close_gaps(ink, s.w, s.h, 1);
+            for (int i = 0; i < s.n; ++i)
+                ink[i] = !shell[i] || line[i];
+            Regions cells(ink, s.w, s.h, false);
+            std::vector<int> foreground(cells.parts.size());
+            for (int i = 0; i < s.n; ++i)
+                foreground[cells.label[i]] += fill.mask[i];
+            auto parts = enclosed_zones(s, fill, cells, line, foreground, &crossing, true);
+            if (crossing)
+                return {};
+            // The lower the sampling density, the less ink a diagonal
+            // stroke covers per pixel. Keep testing for a crossing even
+            // if a stronger threshold already produced two closed faces.
+            if (parts.size() > best.size() && (best.empty() || threshold * 12 >= s.shorter))
+                best = std::move(parts);
+            if (best.size() == 5)
+                break;
+        }
+        if (!best.empty())
+            return best;
+    }
     for (int threshold : {32, 17, 9}) {
         for (int i = 0; i < s.n; ++i)
             ink[i] = contrast[i] >= threshold;

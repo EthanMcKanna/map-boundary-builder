@@ -59,6 +59,39 @@ def test_jpeg_seam_does_not_absorb_a_small_adjacent_zone(seed, index, side):
 
 
 @pytest.mark.parametrize(
+    "seed,index,side,quality",
+    [
+        (471689946, 0, 192, 66),
+        (489026547, 14, 160, 66),
+        (442367164, 18, 240, 66),
+        (1939803161, 68, 240, 0),
+    ],
+)
+def test_thin_internal_strokes_meet_the_painted_rim(seed, index, side, quality):
+    row = thumbnail("adjacent", "mono", seed, index, side, quality, False)
+    assert row["passed"], row
+
+
+@pytest.mark.parametrize(
+    "style,seed,index,side,quality",
+    [
+        ("side-roads", 1741303072, 27, 320, 66),
+        ("curved", 185837374, 79, 160, 0),
+        ("side-roads", 262052465, 41, 288, 0),
+        ("curved-side-roads", 1065625607, 11, 288, 62),
+        ("curved-side-roads", 58054420, 16, 288, 62),
+        ("curved-side-roads", 652355387, 18, 240, 0),
+        ("curved-side-roads", 1536544301, 20, 192, 0),
+        ("curved-side-roads", 222892915, 70, 192, 0),
+    ],
+)
+def test_roads_must_continue_beyond_the_printed_rim(style, seed, index, side, quality):
+    for through in (False, True):
+        row = thumbnail("crossing", style, seed, index, side, quality, through)
+        assert row["passed"], row
+
+
+@pytest.mark.parametrize(
     "style,seed",
     [("subtle", 2723358340), ("subtle", 3813056253), ("flat", 2731304636), ("light", 3811103062)],
 )
