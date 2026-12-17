@@ -1,4 +1,5 @@
 #include "pixels.hpp"
+#include "rings.hpp"
 
 #include <pybind11/stl.h>
 
@@ -6,8 +7,6 @@
 
 namespace boundary {
 namespace {
-using Vertex = std::array<double, 2>;
-using Ring = std::vector<Vertex>;
 
 double distance2(Vertex p, Vertex a, Vertex b) {
     double x = b[0] - a[0], y = b[1] - a[1];
@@ -20,6 +19,8 @@ double distance2(Vertex p, Vertex a, Vertex b) {
     }
     return u * u + v * v;
 }
+
+} // namespace
 
 Ring simplify(const Ring& points, double tolerance) {
     // Iterative Ramer-Douglas-Peucker, with a per-ring error bound.
@@ -71,6 +72,7 @@ Ring simplify(const Ring& points, double tolerance) {
     return out.size() >= 4 ? out : points;
 }
 
+namespace {
 struct Loop {
     Ring vertices;
     double area;

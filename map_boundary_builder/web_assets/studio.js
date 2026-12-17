@@ -566,7 +566,7 @@
     if (manual && latestRunSummary?.suggested_placement) properties.placement_reviewed = true;
     // The original mask's area, contour count and confidence no longer
     // describe a hand-edited shape.
-    for (const key of ["coverage_ratio", "contour_count", "extraction_confidence", "target_selection_confidence"]) {
+    for (const key of ["coverage_ratio", "contour_count", "extraction_confidence", "target_selection_confidence", "estimated_islands"]) {
       delete properties[key];
     }
     const geojson = {type: "FeatureCollection", features: [{type: "Feature", properties, geometry: shape}],

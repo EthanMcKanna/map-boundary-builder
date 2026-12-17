@@ -252,6 +252,8 @@ def hint_rows(city):
         ]
     if not options:
         options = [r for r in table("neighborhoods").lookup([token], False) if qualified(city, r[6])]
+    if not options:
+        options = [r for r in table("villages").lookup([token], False) if qualified(city, r[6])]
     return options[:16]
 
 
@@ -259,7 +261,7 @@ def _hint(city):
     return [lonlat_to_mercator(r[3], r[4]) for r in hint_rows(city)]
 
 
-def associations(labels, city=None, *, fuzzy=True, anchored=False, marked=False):
+def associations(labels, city=None, *, fuzzy=True, anchored=False, marked=False, villages=False):
     tokens = list(_tokens(labels, marked=marked))
     if not tokens:
         return []
@@ -269,6 +271,8 @@ def associations(labels, city=None, *, fuzzy=True, anchored=False, marked=False)
     if city and not centers:
         return []
     sources = ["local", "places", "neighborhoods"]
+    if villages:
+        sources.append("villages")
     if any(_logographic(word) for word in names):
         # Some country files list the romanized name as primary. Search
         # alternate scripts exactly, without adding historic Roman spellings
@@ -288,6 +292,10 @@ def associations(labels, city=None, *, fuzzy=True, anchored=False, marked=False)
                 continue
             if cost and (label.confidence < 64 or token.isdigit() or (source == "places" and len(token) < 6)):
                 continue
+            if source == "villages" and (
+                label.confidence < 78 or cost and (len(token) < 8 or cost > 1)
+            ):
+                continue
             if centers:
                 x, y = lonlat_to_mercator(lon, lat)
                 if all(hypot(x - u, y - v) > 180_000 for u, v in centers):
@@ -295,6 +303,8 @@ def associations(labels, city=None, *, fuzzy=True, anchored=False, marked=False)
             weight = (0.4 + 0.006 * label.confidence) * min(1, 0.6 + len(token) / 16) / (1 + 0.52 * cost)
             if source == "neighborhoods":
                 weight *= 0.9
+            elif source == "villages":
+                weight *= 0.85
             if kind in _ROAD_TYPES:
                 weight *= 0.62
             identity = i, target, round(lon, 3), round(lat, 3)
@@ -560,8 +570,16 @@ def match_places(
     extra=(),
     street_hints: list[Placement] | None = None,
     recovering=False,
+    villages=False,
 ):
-    matches = associations(labels, city, anchored=recovering) + list(extra)
+    if villages:
+        # Consult the long tail of small settlements only after the more
+        # distinctive sources have failed. A triangle of homonyms is cheap.
+        minimum = max(minimum, 4)
+        recovering = True
+    matches = associations(labels, city, anchored=recovering, villages=villages) + list(extra)
+    if villages and not any(m.kind == "village" for m in matches):
+        return None
     short = min(w, h)
     diagonal = hypot(w, h)
     radius = max(5.0, diagonal * 0.034)
@@ -570,11 +588,22 @@ def match_places(
         # Broad and rotated maps need stronger evidence to overcome
         # accidental triangles among namesakes on different continents.
         wide = solve(matches, w, h, radius, scales=(0.25, 4500.0))
-        solutions += [
-            s
-            for s in wide
-            if len(s.ids) >= 5 and (abs(s.angle) > 0.36 or s.scale > 640) and s.p90 < 0.025 * short
-        ]
+        for s in wide:
+            if abs(s.angle) <= 0.36 and s.scale <= 640:
+                continue
+            if len(s.ids) >= 5 and s.p90 < 0.025 * short:
+                solutions.append(s)
+            elif (
+                villages
+                and len(s.ids) >= 4
+                and s.p90 < 0.04 * short
+                and s.minor >= 0.09 * short
+                and s.omission <= 0.09 * short
+                and sum(matches[i].exact for i in s.ids) >= 3
+            ):
+                # Captions for rural districts can be far from the point
+                # gazetteer. Allow a review overlay with extra corroboration.
+                solutions.append(s)
         solutions.sort(key=lambda s: -s.score)
     # The labels may run along a river, a coast or a highway. A
     # near-collinear set cannot independently verify a two-dimensional map.
@@ -620,6 +649,13 @@ def match_places(
     support = [matches[i] for i in s.ids]
     n = len(support)
     exact = sum(m.exact for m in support)
+    if villages and not (
+        any(m.kind == "village" for m in support)
+        and exact >= 3
+        and len({key(m.name) for m in support}) >= minimum
+        and s.scale * diagonal <= 600_000
+    ):
+        return None
     relative = s.uncertainty / short
     if n < max(3, minimum) or s.major < 0.11 * short or s.minor < 0.022 * short or s.omission > 0.16 * short:
         return None
@@ -675,7 +711,11 @@ def match_places(
     # the corresponding points than we would for a dense name cluster.
     # This test cannot override another reason to withhold the projection.
     sites = sum(m.kind == "landmark" for m in support) if extra else 0
-    sparse_sites = recovering or (0 < sites < n and (sites < 3 or n == 4))
+    sparse_sites = (recovering and (not villages or n < 6)) or (
+        0 < sites < n and (sites < 3 or n == 4)
+    )
+    if villages:
+        automatic &= exact >= min(4, n) and relative <= 0.035 and s.p90 < 0.030 * short
     if sparse_sites and automatic:
         automatic = (
             (

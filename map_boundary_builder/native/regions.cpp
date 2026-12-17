@@ -128,7 +128,7 @@ static int run_end(const Byte* row, int x, int w, bool ink) {
 // Label maximal runs in row order. The vertical overlap contributes two
 // shared edges per pixel and merges any touching runs from the last row.
 // Choosing the first root preserves scan order, including after a merge.
-Regions::Regions(const Mask& src, int width, int height, bool foreground)
+Regions::Regions(const Mask& src, int width, int height, bool foreground, bool diagonal)
     : w(width), h(height), label(w * h) {
     struct Run {
         int start, end, id;
@@ -156,9 +156,11 @@ Regions::Regions(const Mask& src, int width, int height, bool foreground)
             int start = x++;
             x = run_end(row, x, w, foreground);
             int id = 0, shared = 0;
-            while (above < previous.size() && previous[above].end <= start)
+            // A diagonal contact connects linework without sharing any
+            // horizontal edge. Zero shared pixels keeps the perimeter exact.
+            while (above < previous.size() && previous[above].end <= start - diagonal)
                 ++above;
-            for (size_t j = above; j < previous.size() && previous[j].start < x; ++j) {
+            for (size_t j = above; j < previous.size() && previous[j].start < x + diagonal; ++j) {
                 const Run& p = previous[j];
                 shared += std::min(x, p.end) - std::max(start, p.start);
                 int other = root(p.id);

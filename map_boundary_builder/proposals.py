@@ -15,6 +15,7 @@ import numpy as np
 import shapely
 from shapely.geometry import MultiPolygon, Polygon
 
+from .coating import reconstruct, stroke_envelope
 from .extract import ExtractionResult
 from .runtime_config import PROPOSAL_THREADS
 
@@ -40,7 +41,10 @@ class Grid:
         source = image = rgb[y:bottom, x:right]
         scale = min(1.0, 768 / max(right - x, bottom - y))
         if scale < 1:
-            size = (max(1, round((right - x) * scale)), max(1, round((bottom - y) * scale)))
+            size = (
+                max(1, round((right - x) * scale)),
+                max(1, round((bottom - y) * scale)),
+            )
             image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
         return cls(np.ascontiguousarray(image), (x, y, right, bottom), w, h, source)
 
@@ -89,6 +93,66 @@ def vectorize(mask, tolerance):
     return geom
 
 
+def _refine_outline(grid, mask, geometry, *, allow_tonal=False):
+    """Measure the visible stroke in the source pixels, including thin oblique edges."""
+    x, y, right, bottom = grid.window
+    if (
+        min(right - x, bottom - y) < 120
+        or (right - x) * (bottom - y) > 12_000_000
+        or geometry.area < 0.025 * (right - x) * (bottom - y)
+        or shapely.get_num_coordinates(geometry) > 4096
+    ):
+        return mask, geometry, None
+    parts = list(shapely.get_parts(geometry))
+    k = max(range(len(parts)), key=lambda i: parts[i].area)
+    body = parts[k]
+
+    def local(ring):
+        return (shapely.get_coordinates(ring) - [x, y]).tolist()
+
+    holes = list(body.interiors)
+    probes = [local(ring) for ring in holes] if len(holes) <= 32 else []
+    fit = native.outline(grid.source, local(body.exterior), probes, allow_tonal)
+    if fit is None:
+        return mask, geometry, None
+    vertices, support, traced = fit
+    exterior = np.asarray(vertices) + [x, y]
+    refined = Polygon(exterior, holes)
+    if not refined.is_valid or refined.is_empty:
+        return mask, geometry, None
+    common = body.intersection(refined).area
+    if common < 0.84 * (refined.area + body.area - common):
+        return mask, geometry, None
+    parts[k] = refined
+    result = parts[0] if len(parts) == 1 else MultiPolygon(parts)
+    if not result.is_valid:
+        return mask, geometry, None
+    for idx, points in traced:
+        previous = Polygon(holes[idx])
+        updated = Polygon(np.asarray(points) + [x, y])
+        if not updated.is_valid or updated.is_empty:
+            continue
+        overlap = previous.intersection(updated).area
+        if overlap > 0.78 * (previous.area + updated.area - overlap):
+            holes[idx] = updated.exterior
+    if traced:
+        parts[k] = Polygon(exterior, holes)
+        adjusted = parts[0] if len(parts) == 1 else MultiPolygon(parts)
+        if adjusted.is_valid:
+            result = adjusted
+        else:
+            parts[k] = refined
+    # Redraw the same rings for overlays and previews. Interior exclusions
+    # and disconnected components remain independent of the outside line.
+    rings = [
+        np.rint(shapely.get_coordinates(ring) * 16).astype(np.int32)
+        for poly in parts
+        for ring in (poly.exterior, *poly.interiors)
+    ]
+    pixels = cv2.fillPoly(np.zeros(mask.shape, np.uint8), rings, 1, shift=4)
+    return pixels.view(np.bool_), result, round(support, 4)
+
+
 @dataclass(frozen=True)
 class Proposal:
     mask: np.ndarray
@@ -134,7 +198,8 @@ class Proposal:
         if self.area < 0.075 and self.compact > 0.955 and self.noise > 0.09:
             return False
         return not (
-            self.method == "fill" and (self.evidence < 0.16 and self.quality < 0.825 or self.quality < 0.735)
+            self.method == "fill"
+            and (self.evidence < 0.16 and self.quality < 0.825 or self.quality < 0.735)
         )
 
     def _shares_edge(self, other):
@@ -144,14 +209,17 @@ class Proposal:
             or other.method not in ("fill", "bordered")
             or min(self.density, other.density, self.support, other.support) < 0.74
             or min(self.evidence, other.evidence) < 0.64
-            or min(self.quality, other.quality) < 0.84
+            or min(self.quality, other.quality) < 0.81
             or min(max(p.color) - min(p.color) for p in (self, other)) < 42
             or max(abs(a - b) for a, b in zip(self.color, other.color)) < 24
         ):
             return False
         # Measure a common seam. Point contacts, unrelated swatches and
         # two estimates of the same footprint do not count.
-        if cv2.countNonZero(cv2.bitwise_and(self.mask, other.mask)) > 0.08 * other.area * self.mask.size:
+        if (
+            cv2.countNonZero(cv2.bitwise_and(self.mask, other.mask))
+            > 0.08 * other.area * self.mask.size
+        ):
             return False
         band = cv2.dilate(self.mask, np.ones((11, 11), np.uint8))
         reach = cv2.countNonZero(cv2.bitwise_and(band, other.mask))
@@ -163,7 +231,7 @@ class Proposal:
         if (
             other.edge > 0.07
             or other.area < 0.025
-            or other.density < (0.27 if other.method == "blocks" else 0.68)
+            or other.density < (0.17 if other.method == "blocks" else 0.68)
         ):
             return False
         # Two independently traced rims provide direct evidence even
@@ -182,12 +250,46 @@ class Proposal:
             return False
         return not (other.evidence < 0.4 * self.evidence and other.method != self.method)
 
-    def result(self, grid, simplify_px, engine=None):
+    def result(self, grid, simplify_px, engine=None, *, single=True):
         x, y, right, bottom = grid.window
         scale = max((right - x) / self.mask.shape[1], (bottom - y) / self.mask.shape[0])
         tolerance = min(simplify_px / scale, max(1.0, min(self.mask.shape) / 420))
-        geometry = vectorize(self.mask, tolerance)
-        mask, geometry = grid.expand(self.mask, geometry)
+        delineated = (
+            self.method == "bordered" and self.support > 0.86 and self.density > 0.90
+        ) or (self.method == "blocks" and self.evidence > 0.8)
+        color = self.color if self.method == "fill" else None
+        inferred = reconstruct(grid.image, self.mask, color=color) if single else None
+        pixels = self.mask if inferred is None else inferred.mask
+        geometry = vectorize(pixels, tolerance)
+        # A visible word can split a translucent overlay into little
+        # windows of bare map. Check only masks with interior rings.
+        repaired = None
+        if self.method != "district" and any(
+            part.interiors for part in shapely.get_parts(geometry)
+        ):
+            repaired = native.restore(grid.image, pixels)
+            if repaired is not None:
+                pixels, _ = repaired
+                geometry = vectorize(pixels, tolerance)
+        mask, geometry = grid.expand(pixels, geometry)
+        # A district shares its seam with its neighbour. Moving either
+        # boundary independently would introduce overlaps or gaps.
+        outline = None
+        if self.method != "district":
+            mask, geometry, outline = _refine_outline(
+                grid,
+                mask,
+                geometry,
+                allow_tonal=(inferred is not None and self.method != "bordered")
+                or (single and self.method == "fill" and min(grid.image.shape[:2]) <= 384),
+            )
+        if inferred is not None and outline is None:
+            if inferred.needs_rim or delineated:
+                return self.result(grid, simplify_px, engine, single=False)
+            if self.method == "bordered":
+                direct = self.result(grid, simplify_px, engine, single=False)
+                if direct.diagnostics.get("outline_support"):
+                    return direct
         count = len(geometry.geoms) if isinstance(geometry, MultiPolygon) else 1
         details = {
             "segmentation_engine": engine or self.method,
@@ -203,6 +305,16 @@ class Proposal:
             "grouped": self.grouped,
             "window": list(grid.window),
         }
+        if inferred is not None:
+            details["coating_reconstructed"] = True
+            if inferred.estimated_islands:
+                details["estimated_islands"] = inferred.estimated_islands
+        if repaired is not None:
+            details["occlusions_repaired"] = repaired[1]
+        if self.method == "blocks":
+            details["block_support"] = round(self.evidence, 4)
+        if outline is not None:
+            details["outline_support"] = outline
         # Ranking prefers conspicuous colours. Once selected, a measured
         # transition around the perimeter is direct evidence for a fill,
         # even if the paint itself is grey or desaturated.
@@ -266,7 +378,7 @@ def _partition(choices):
         and p.area > 0.012
         and p.quality > 0.82
         and p.density > 0.78
-        and p.texture > 0.045
+        and (p.texture > 0.045 or (p.support > 0.9 and p.evidence > 0.70 and p.quality > 0.90))
         and p.edge < 0.02
         and max(p.color) - min(p.color) > 32
     ]
@@ -287,7 +399,9 @@ def _partition(choices):
     extent = cv2.contourArea(hull)
     _, radius = cv2.minEnclosingCircle(hull)
     return (
-        area > 0.88 * cv2.countNonZero(union) and area < 0.94 * extent and extent < 0.97 * np.pi * radius**2
+        area > 0.88 * cv2.countNonZero(union)
+        and area < 0.94 * extent
+        and extent < 0.97 * np.pi * radius**2
     )
 
 
@@ -391,10 +505,16 @@ def _needs_check(choices):
     if p.area < 0.078:
         return p.surroundings > 0.027 or p.quality < 0.89
     if p.method == "wash":
-        return p.quality < 0.80 or (p.area > 0.53 and p.edge > 0.02) or (p.density < 0.6 and p.edge > 0.04)
+        return (
+            p.quality < 0.80
+            or (p.area > 0.53 and p.edge > 0.02)
+            or (p.density < 0.6 and p.edge > 0.04)
+        )
     if p.method in ("stroke", "outline"):
         return (
-            p.edge > 0.035 and p.density < 0.96 or (p.area < 0.21 and (len(choices) > 1 or p.contrast < 25))
+            p.edge > 0.035
+            and p.density < 0.96
+            or (p.area < 0.21 and (len(choices) > 1 or p.contrast < 25))
         )
     if p.method != "fill":
         return False
@@ -430,7 +550,13 @@ def _needs_check(choices):
             return False
     if p.evidence < 0.45 and p.contrast < 45 and p.texture < 0.4:
         return True
-    if p.density < 0.9 and p.contrast < 110 and p.variation < 18 or p.compact < 0.32 and p.contrast < 100:
+    if (
+        p.density < 0.9
+        and p.contrast < 110
+        and p.variation < 18
+        or p.compact < 0.32
+        and p.contrast < 100
+    ):
         return True
     return (
         p.surroundings > 0.095
@@ -469,24 +595,92 @@ def _rank(candidates, guided=False):
     return sorted((c for c in candidates if guided or c.plausible()), key=score, reverse=True)
 
 
+def _enclosing_rim(grid, choices, tolerance, engine):
+    """Distinguish fragments of a single overlay from independent regions."""
+    if any(p._shares_edge(q) for i, p in enumerate(choices) for q in choices[i + 1 :]):
+        return None
+    if sum(p.support > 0.82 and p.density > 0.90 and p.method == "bordered" for p in choices) > 1:
+        return None
+    prior = stroke_envelope(grid.image)
+    if prior is None:
+        return None
+    survey = reconstruct(grid.image, prior, survey_rim=True)
+    if survey is None:
+        return None
+    mask, color = survey.mask, survey.color
+    # An unfilled loop inside the tint can be an exclusion. Only count
+    # it as such if the measured hole explains the complete stroke and
+    # its interior has little support as a filled object.
+    gaps = None
+    for item in choices:
+        size = cv2.countNonZero(item.mask)
+        common = cv2.countNonZero(cv2.bitwise_and(mask, item.mask))
+        if common >= 0.67 * size:
+            continue
+        if item.method != "stroke" or item.support > 0.25 or common > 0.3 * size:
+            return None
+        if gaps is None:
+            paths, tree = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+            gaps = np.zeros_like(mask)
+            for j in range(len(paths)):
+                if tree[0, j, 3] >= 0:
+                    cv2.drawContours(gaps, paths, j, 1, -1)
+        if cv2.countNonZero(cv2.bitwise_and(gaps, item.mask)) < 0.88 * size:
+            return None
+    lead = choices[0]
+    merged = Proposal.measured(
+        grid, mask, "bordered", color, lead.quality, lead.density, lead.evidence, False
+    )
+    try:
+        result = merged.result(grid, tolerance, engine, single=False)
+    except ValueError:
+        return None
+    if not result.diagnostics.get("outline_support"):
+        return None
+    result.diagnostics["coating_reconstructed"] = True
+    if survey.estimated_islands:
+        result.diagnostics["estimated_islands"] = survey.estimated_islands
+    return result
+
+
 def select(grid, candidates, tolerance, *, guided=False, engine=None):
     if not (isfinite(tolerance) and tolerance >= 0):
         raise ValueError("Simplification must be finite and non-negative")
     ranked = _rank(candidates, guided)
     if not ranked:
         return None
+    lead = ranked[0]
+    peers = [] if guided else [p for p in ranked[1:] if lead.peer(p)]
+    single = not guided and not peers
+    # A weak cluster of blocks can be just the portion of a larger
+    # overlay drawn on top of parks. Check the visible enclosing line
+    # before committing to the individual block outlines.
+    survey = single and lead.method == "blocks" and lead.support < 0.5
+    if peers or survey:
+        resolved = _enclosing_rim(grid, [lead, *peers], tolerance, engine)
+        if resolved is not None:
+            return resolved
     selected = []
     for candidate in ranked:
         if selected and (guided or not ranked[0].peer(candidate)):
             continue
         try:
-            selected.append(candidate.result(grid, tolerance, engine))
+            selected.append(candidate.result(grid, tolerance, engine, single=single))
         except ValueError:
             continue
         if len(selected) >= 5:
             break
     if not selected:
         return None
+    if (
+        single
+        and not survey
+        and lead.support < 0.80
+        and not selected[0].diagnostics.get("outline_support")
+    ):
+        resolved = _enclosing_rim(grid, [lead], tolerance, engine)
+        if resolved is not None:
+            return resolved
     return replace(selected[0], alternatives=tuple(selected[1:]))
 
 
@@ -552,7 +746,47 @@ def _unbacked_arc(image, mask):
     return longest > len(edge) / 4 and len(supported) < len(edge) / 2
 
 
-def propose(grid, hints, tolerance, *, engine=None, predict=None):
+def _districts(grid, seed, tolerance, allow_model=None):
+    if not native.district_sheet(grid.image):
+        return None
+    if seed is None and allow_model and not allow_model():
+        return None
+    from .detail import district_lines
+
+    # Work at source resolution when possible. A shared boundary can
+    # be a single pixel wide even when both areas have the same fill.
+    if grid.source.shape != grid.image.shape:
+        source = grid.source
+        h, w = source.shape[:2]
+        if max(h, w) > 1600:
+            scale = 1600 / max(h, w)
+            source = cv2.resize(
+                source, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA
+            )
+        grid = replace(grid, image=np.ascontiguousarray(source))
+    lines = district_lines(grid.image)
+    if lines is None:
+        return None
+    tap = grid.point(seed)
+    rows = native.districts(grid.image, *(tap or (-1, -1)), lines)
+    if not rows:
+        return None
+    if not (isfinite(tolerance) and tolerance >= 0):
+        raise ValueError("Simplification must be finite and non-negative")
+    try:
+        choices = [
+            Proposal.measured(grid, *row).result(grid, tolerance, single=False) for row in rows
+        ]
+    except ValueError:
+        return None
+    return replace(choices[0], alternatives=tuple(choices[1:]))
+
+
+def propose(grid, hints, tolerance, *, engine=None, predict=None, allow_model=None):
+    if predict and hints.target_rgb is None:
+        result = _districts(grid, hints.seed_point, tolerance, allow_model)
+        if result is not None:
+            return result
     tap = grid.point(hints.seed_point)
     candidates = [
         Proposal.measured(grid, *item)
@@ -570,7 +804,9 @@ def propose(grid, hints, tolerance, *, engine=None, predict=None):
                 lead.method == "stroke" and lead.support < 0.5
             )
         chart = (
-            bool(ranked) and _chart_baseline(ranked[0]) and (len(ranked) > 1 or ranked[0].surroundings > 0.01)
+            bool(ranked)
+            and _chart_baseline(ranked[0])
+            and (len(ranked) > 1 or ranked[0].surroundings > 0.01)
         )
         check = listed or chart or _needs_check(ranked)
         if (

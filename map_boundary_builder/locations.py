@@ -113,7 +113,10 @@ def search(query):
         # subdivision across the country with the same spelling.
         regions = {r[6] for r in exact}
         districts = [r for r in districts if r[6] in regions]
-    return _places(aliases + exact + districts or rows)
+    primary = aliases + exact + districts
+    if not primary:
+        primary = [r for r in table("villages").lookup([token], False) if qualified(text, r[6])]
+    return _places(primary or rows)
 
 
 def _vicinity(labels):

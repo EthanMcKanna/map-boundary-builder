@@ -6,7 +6,7 @@ import gzip
 import re
 from collections import defaultdict
 from dataclasses import replace
-from math import hypot
+from math import hypot, pi
 from pathlib import Path
 
 import _boundary_native as native
@@ -443,7 +443,7 @@ def _verified_marks(s, symbols, styles, w, h, needed):
     return (support, size) if stable_projection(s, support, w, h) else None
 
 
-def joint_markers(rgb, labels, city, minimum, *, extra=None, recovering=False):
+def joint_markers(rgb, labels, city, minimum, *, extra=None, recovering=False, villages=False):
     """Register symbols with no prior guess about location or text offsets.
 
     Town, district and landmark names constrain the same projection. Keep
@@ -452,7 +452,14 @@ def joint_markers(rgb, labels, city, minimum, *, extra=None, recovering=False):
     needed = max(4, minimum)
     if extra is None:
         extra = public_associations(labels, city, marked=True, approximate=recovering)
-    matches = associations(labels, city, marked=True, anchored=recovering) + extra
+    # With the village index in play there are many short namesakes.
+    # Require five precisely positioned symbols with exact readings.
+    matches = (
+        associations(
+            labels, city, marked=True, anchored=recovering, villages=villages, fuzzy=not villages
+        )
+        + extra
+    )
     by_box = defaultdict(list)
     for m in matches:
         if m.kind not in _ROAD_TYPES and m.label.confidence >= 68:
@@ -471,7 +478,7 @@ def joint_markers(rgb, labels, city, minimum, *, extra=None, recovering=False):
     h, w = rgb.shape[:2]
     short, diagonal = min(w, h), hypot(w, h)
     radius = max(2.75, short * 0.005)
-    fits = solve(symbols, w, h, radius, scales=(0.25, 640), angle=0.36)
+    fits = solve(symbols, w, h, radius, scales=(0.25, 640), angle=pi if villages else 0.36)
     if not fits:
         return None
     s = fits[0]
@@ -480,6 +487,8 @@ def joint_markers(rgb, labels, city, minimum, *, extra=None, recovering=False):
         return None
     support, size = observations
     span = s.scale * diagonal
+    if villages and (span > 600_000 or len(support) < 5):
+        return None
     center = s.center(w, h)
     # Caption locations carry variable offsets, but four independently
     # identified symbols can distinguish namesakes when every omitted

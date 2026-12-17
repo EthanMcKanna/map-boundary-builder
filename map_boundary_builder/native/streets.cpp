@@ -10,6 +10,53 @@
 namespace boundary {
 namespace {
 
+// In a traffic layer the map, street names and imagery can change but
+// the colours of the roads still encode speed. Measure the thin green
+// ribbons first. Red markers or a filled park alone are not a network.
+py::object traffic(const Bytes& image) {
+    RGB src(image);
+    int w = src.w, h = src.h, n = w * h;
+    if (w > 1600 || h > 1600)
+        throw std::invalid_argument("Traffic raster exceeds limits");
+    auto free_flow = [](const Byte* p) {
+        return p[1] > 134 && p[1] - p[0] > 38 && p[1] - p[2] > 23 && p[2] > 62;
+    };
+    int step = std::max(1, std::max(w,h) / 256);
+    int radius = std::clamp(std::min(w,h) / 55, 5, 18);
+    int samples = 0, green = 0, thin = 0;
+    for (int y=radius; y<h-radius; y+=step)
+        for (int x=radius+(y/step)%step; x<w-radius; x+=step) {
+            ++samples;
+            if (!free_flow(src.at(x,y))) continue;
+            ++green;
+            bool across = !free_flow(src.at(x-radius,y)) && !free_flow(src.at(x+radius,y));
+            bool along = !free_flow(src.at(x,y-radius)) && !free_flow(src.at(x,y+radius));
+            thin += across || along;
+        }
+    // In a dense network one of the two probes often lands on a
+    // neighbouring street. Scale the required two-sided support by
+    // the chance that both probes would fall on open map.
+    double clear = 1.0 - double(green) / std::max(1,samples);
+    if (thin < 24 || green < .003*samples || thin < std::max(.08, .24*clear*clear)*green)
+        return py::none();
+    Floats out({h,w});
+    int pixels=0;
+    {
+        py::gil_scoped_release release;
+        float* dst=out.mutable_data();
+        for (int i=0;i<n;++i) {
+            auto p=src.data+3*i;
+            bool slow=p[0]>200 && p[1]>125 && p[2]<125 && p[0]-p[1]>10;
+            bool stopped=p[0]>131 && p[0]-p[1]>71 && p[0]-p[2]>71;
+            bool active=free_flow(p) || slow || stopped;
+            dst[i] = active ? 255.f : 0.f;
+            pixels += active;
+        }
+    }
+    if (pixels > .72*n) return py::none();
+    return out;
+}
+
 // Matched two-sided contrast. A step from the overlay only has one edge,
 // while a road is a ridge (or a valley) relative to *both* sides. Keep the
 // largest response across orientations. Limit the impact of labels and pins.
@@ -299,6 +346,7 @@ class SearchGrid {
 } // namespace
 void bind_streets(py::module_& m) {
     m.def("streets", &streets);
+    m.def("traffic", &traffic);
     m.def("spectrum_input", &spectrum_input);
     py::class_<SearchGrid>(m, "SearchGrid")
         .def(py::init<const Floats&, const Floats&>())

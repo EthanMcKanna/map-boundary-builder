@@ -117,6 +117,9 @@ class Index:
         self.stats = native.SearchGrid(np.stack(refs), spectra)
 
     def search(self, field, cities=None, angles=(0.0, -0.105, 0.105), *, minimum=0.19, sweep="full"):
+        return self.distill(self.correlate(field, cities, angles, minimum, sweep))
+
+    def correlate(self, field, cities, angles, minimum, sweep):
         """Share each template transform across all tiles and magnifications."""
         layers = [i for i, (city, _) in enumerate(self.layers) if cities is None or city in cities]
         if not layers:
@@ -172,6 +175,10 @@ class Index:
                         angle,
                     )
                 )
+        return results
+
+    @staticmethod
+    def distill(results):
         results.sort(reverse=True)
         distilled = []
         for p in results:
@@ -180,6 +187,30 @@ class Index:
                 if len(distilled) >= 24:
                     break
         return distilled
+
+    def initial_match(self, field, scope):
+        """Try north up first. Reuse every correlation on a wider search."""
+        peaks = self.correlate(field, scope, (0.0,), 0.19, "quick")
+        facing = self.distill(peaks)
+        if (
+            facing
+            and facing[0].score >= 0.43
+            and (len(facing) == 1 or facing[0].score - facing[1].score >= 0.07)
+        ):
+            match = verified(field, facing[:2], False, wide=True, restricted=bool(scope))
+            if (
+                match
+                and match.peak.same(facing[0], 0.14)
+                and abs(match.peak.angle) < 0.025
+                and match.peak.score >= 0.55
+                and match.strength >= 0.58
+                and match.support >= 24
+                and match.median < 0.46
+            ):
+                return match
+        # Suppress duplicates jointly so a rotated rival can still win.
+        peaks.extend(self.correlate(field, scope, (-0.105, 0.105), 0.19, "quick"))
+        return verified(field, self.distill(peaks), False, wide=True, restricted=bool(scope))
 
 
 @cached_resource(maxsize=1)
@@ -366,6 +397,7 @@ class Match(NamedTuple):
     median: float
     p90: float
     strength: float
+    probes: int = 36
 
 
 def evidence(field, p):
@@ -431,7 +463,35 @@ def same_view(a, b):
     )
 
 
-def verified(field, peaks, fine, *, mirror_check=True, wide=False, restricted=False):
+def _sparse_network(field, p):
+    """Verify thinner strips of land when most of the viewport is open water."""
+    side, cells = 192, 9
+    query = local_contrast(cv2.GaussianBlur(resize(field, side), (5, 5), 0.8))
+    base, _, start = view(p, side)
+    x, y, dx, dy, score, runner, center = np.asarray(native.verify(query, base, start, cells, 4)).T
+    shift = np.hypot(dx, dy)
+    good = (shift < 1.2) & (score - runner > 0.055) & (center > 0.48)
+    n = int(good.sum())
+    if n < 8:
+        return None
+    # A single strip of highway cannot determine a camera, even when
+    # it has a near-perfect score. Look for non-collinear support and
+    # structure left over after subtracting the repeated grid.
+    points = np.float32(np.column_stack((x[good] / np.ptp(x), y[good] / np.ptp(y))))
+    if cv2.contourArea(cv2.convexHull(points)) < 0.10:
+        return None
+    fraction, correlation = native.distinctive(query, base, start)
+    if fraction < 0.02 or correlation < 0.34:
+        return None
+    median, p90 = np.quantile(shift[good], (0.5, 0.9))
+    if median > 0.48 or p90 > 1.05:
+        return None
+    strength = float(center[good].mean()) * min(1.0, n / 18)
+    scale = CHECK_SIDE / side
+    return Match(p, n, float(median * scale), float(p90 * scale), strength, cells * cells)
+
+
+def verified(field, peaks, fine, *, mirror_check=True, wide=False, restricted=False, traffic=False):
     fits = refine(field, peaks, fine, wide)
     candidates = []
     for p in fits:
@@ -457,6 +517,8 @@ def verified(field, peaks, fine, *, mirror_check=True, wide=False, restricted=Fa
                 p = Peak(p.score, p.city, *((a + b) * 0.5 for a, b in zip(coarse[2:], fine_peak[2:])))
         p = improve(local_contrast(cv2.GaussianBlur(resize(field, 160), (5, 5), 0.8)), p, 0)
         match = evidence(field, p)
+        if traffic and p.score >= 0.68 and (match is None or match.support < 11):
+            match = _sparse_network(field, p) or match
         if match is not None:
             for i, other in enumerate(candidates):
                 if same_view(other.peak, p):
@@ -928,6 +990,66 @@ def _near_view(fit, window, anchors):
     return False
 
 
+def _traffic_regions(labels):
+    """A city in a venue caption may narrow a road search, never locate a map."""
+    from . import landmarks
+    from .alignment import key
+
+    regions = title_cities(labels)
+    if regions:
+        return regions
+    # A stacked title often appears as one OCR string, sometimes with
+    # the spaces inside the place name missing. Keep the word boundary
+    # before the name so a short suffix cannot match inside another word.
+    tails = set()
+    for label in labels[:400]:
+        if label.confidence >= 85:
+            words = label.text.split()
+            tails.update(
+                key(" ".join(words[i:])) for i in range(max(1, len(words) - 3), len(words))
+            )
+    names = {name for name in entries() if len(key(name)) >= 6 and key(name) in tails}
+    if names:
+        return names if len(names) <= 3 else set()
+    venues = landmarks.lookup(labels)
+    roads = landmarks.lookup(labels, streets=True)
+    for name in entries():
+        hits = set(venues.get(name, ())) | set(roads.get(name, ()))
+        if len(hits) >= 2:
+            names.add(name)
+    return names if len(names) <= 3 else set()
+
+
+def register_traffic(rgb, labels, city, window):
+    """Recover a street pattern drawn on top of photographic imagery."""
+    x, y, right, bottom = window
+    frame = rgb[y:bottom, x:right]
+    h, w = frame.shape[:2]
+    if min(w, h) < 144 or max(w, h) > min(w, h) * 3.6 or not (city or labels):
+        return None
+    field = native.traffic(resize(frame, 1600) if max(w, h) > 1600 else frame)
+    if field is None:
+        return None
+    anchors = None
+    known = title_cities((), city) if city else _traffic_regions(labels)
+    if city and not known:
+        anchors = _nearby_tiles(city)
+        known = set(anchors)
+    if not known:
+        return None
+    # Preserve thin roads with partial pixel coverage. The traffic layer
+    # need only cover a subset of the streets in the reference tile.
+    field = cv2.sqrt(cv2.GaussianBlur(resize(field, 460), (7, 7), 1.0))
+    peaks = fine_index().search(field, known, angles=(0.0,))
+    match = verified(field, peaks, True, restricted=True, traffic=True)
+    if not match or match.strength < 0.34 or match.peak.score < 0.34:
+        return None
+    if match.support < 11 and match.probes == 36 and match.peak.score < 0.68:
+        return None
+    fit = result(match, window, rgb.shape[1::-1], probes=match.probes)
+    return fit if anchors is None or _near_view(fit, window, anchors) else None
+
+
 def register(rgb, labels=(), city=None, *, prior=None, window=None, global_search=True):
     """A location hint limits the domain. It can never stand in for street evidence."""
     h, w = rgb.shape[:2]
@@ -973,8 +1095,7 @@ def register(rgb, labels=(), city=None, *, prior=None, window=None, global_searc
         if field.std() < 0.12:
             return None
         scope = known if city or (prior and prior.automatic and known) else None
-        peaks = index().search(field, scope, sweep="quick")
-        match = verified(field, peaks, False, wide=True, restricted=bool(scope))
+        match = index().initial_match(field, scope)
         if match:
             return finish(match)
         # Only revisit the gaps between sampled rotations on a miss.

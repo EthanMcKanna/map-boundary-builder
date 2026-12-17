@@ -87,6 +87,28 @@ def neighborhoods(archive):
                 yield token, name, fields[5], fields[4], int(fields[14]), region, "neighborhood"
 
 
+def villages(archive, cities):
+    """Small inhabited places absent from the main index.
+
+    Administrative seats may be in cities500 even below its population
+    cutoff. Deduplicate by GeoNames ID, not by spelling or region.
+    """
+    with ZipFile(cities) as data, data.open("cities500.txt") as src:
+        known = {line.split(b"\t", 1)[0] for line in src}
+    with ZipFile(archive) as data, data.open("allCountries.txt") as src:
+        for line in src:
+            if b"\tP\tPPL" not in line:
+                continue
+            raw = line.split(b"\t")
+            if raw[7] not in {b"PPL", b"PPLL"} or raw[0] in known or not 0 < int(raw[14]) < 500:
+                continue
+            fields = line.decode("utf8").split("\t")
+            name = fields[1]
+            region = fields[8] + "." + fields[10]
+            for token in sorted({key(name), key(fields[2])}):
+                yield token, name, fields[5], fields[4], int(fields[14]), region, "village"
+
+
 def osm():
     with gzip.open(PACKAGE / "osm_places_seed.json.gz") as f:
         places = json.load(f)["overpass_places"]
@@ -147,6 +169,7 @@ if __name__ == "__main__":
         with args.world.open("rb") as src:
             print("neighborhood source", hashlib.file_digest(src, "sha256").hexdigest())
         write(neighborhoods(args.world), args.out / "neighborhoods.tsv.gz")
+        write(villages(args.world, args.cities500), args.out / "villages.tsv.gz")
     write(osm(), args.out / "local.tsv.gz")
     qualifiers(
         args.admin or args.cities500.with_name("admin1CodesASCII.txt"),

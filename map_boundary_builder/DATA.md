@@ -20,6 +20,7 @@ alternate spellings of the same feature.
 | places.tsv.gz | 243,356 | Populated places in cities500 and their ASCII spellings |
 | aliases.tsv.gz | 160,265 | Additional spellings for larger cities and capitals |
 | neighborhoods.tsv.gz | 174,847 | Populated-place sections (PPLX) |
+| villages.tsv.gz | 287,312 | Inhabited places below 500 residents (PPL and PPLL) absent from cities500 |
 | qualifiers.tsv.gz | 4,117 | Country and first-level administrative names and codes |
 | public_sites.tsv.gz | 293,686 | Selected parks, stations, airports, universities and other landmarks |
 

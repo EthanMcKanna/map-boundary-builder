@@ -13,7 +13,8 @@ namespace py = pybind11;
 using namespace boundary;
 using Matrix = py::array_t<double, py::array::c_style | py::array::forcecast>;
 
-static py::list solve(Matrix evidence, int w, int h, double radius, double lo, double hi, double angle) {
+static py::list solve(Matrix evidence, int w, int h, double radius, double lo, double hi,
+                      double angle) {
     auto data = evidence.unchecked<2>();
     if (data.shape(1) != 7 || data.shape(0) > 4096 || w < 1 || h < 1 || w > 65536 || h > 65536 ||
         !(radius >= 1e-8 && radius <= 1e9 && lo >= 1e-8 && hi > lo && hi <= 1e9 &&
@@ -71,9 +72,13 @@ static Matrix project(Matrix coordinates, double x0, double y0, double lon, doub
 
 namespace boundary {
 void bind_captions(py::module_&);
+void bind_coating(py::module_&);
+void bind_occlusion(py::module_&);
 void bind_centerlines(py::module_&);
 void bind_diagram(py::module_&);
+void bind_districts(py::module_&);
 void bind_text(py::module_&);
+void bind_rims(py::module_&);
 void bind_regions(py::module_&);
 void bind_vectors(py::module_&);
 void bind_paint(py::module_&);
@@ -86,7 +91,11 @@ PYBIND11_MODULE(_boundary_native, m) {
     bind_text(m);
     bind_captions(m);
     bind_centerlines(m);
+    bind_coating(m);
+    bind_occlusion(m);
     bind_diagram(m);
+    bind_districts(m);
+    bind_rims(m);
     bind_regions(m);
     bind_vectors(m);
     bind_paint(m);

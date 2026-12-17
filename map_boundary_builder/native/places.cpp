@@ -177,7 +177,7 @@ void Gazetteer::index(Entry e) {
 // or pointer is ever followed. A different format can fall back to TSV.
 std::string Gazetteer::pack() const {
     static_assert(offsetof(Entry, prefix) == 24);
-    if (std::endian::native != std::endian::little)
+    if constexpr (std::endian::native != std::endian::little)
         throw std::invalid_argument("Expected little endian");
     std::string result;
     uint32_t count = uint32_t(rows.size());

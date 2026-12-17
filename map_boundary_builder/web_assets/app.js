@@ -3593,7 +3593,9 @@ function updateGeojsonPane(geojson) {
       : fit?.control_points ? fit.control_points + " labels" : "";
     const props = geojson?.features?.[0]?.properties;
     const city = props?.city_basis === "near_center" ? "Near " + props.city : props?.city;
-    document.querySelector("#resultEvidence").textContent = [city, evidence].filter(Boolean).join(" · ");
+    const inferred = props?.estimated_islands;
+    const note = inferred ? `${inferred} ${inferred === 1 ? "island" : "islands"} estimated under text` : "";
+    document.querySelector("#resultEvidence").textContent = [city, note, evidence].filter(Boolean).join(" · ");
   }
   geojsonPane.textContent = geojson ? JSON.stringify(geojson, null, 2) : "";
   geojsonPaneWrapper.classList.toggle("has-content", Boolean(geojson));

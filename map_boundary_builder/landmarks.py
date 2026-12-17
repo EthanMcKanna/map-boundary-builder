@@ -334,7 +334,13 @@ _QUADRANT = {
 
 
 def street_key(text, *, implicit=False):
-    text = re.sub(r"^(?:north|south|east|west|[nsew]) +", "", text.lower().replace(".", "").strip())
+    text = text.lower().strip().rstrip(".")
+    # A speck in the gap before the suffix is often read as a period.
+    # Preserve abbreviations like N.W. when the suffix test fails.
+    stem, dot, tail = text.rpartition(".")
+    if dot and _ROAD_SUFFIX.fullmatch(" " + tail):
+        text = stem + " " + tail
+    text = re.sub(r"^(?:north|south|east|west|[nsew]) +", "", text.replace(".", "").strip())
     # Some cities print a quadrant after the street type. Preserve it
     # so two roads with the same name across town remain distinct.
     stem, _, tail = text.rpartition(" ")

@@ -166,9 +166,9 @@ void trim_type(Mask& mask, const Scene& s, const Paint& paint, const Mask& raw) 
             if (same_material(paint.ink, c))
                 body[i] = 1;
             else if (x >= 2 && y >= 2 && x + 2 < s.w && y + 2 < s.h)
-                body[i] = c.delta(Ink(s.rgb.at(x - 2, y))) < 20 &&
-                          c.delta(Ink(s.rgb.at(x + 2, y))) < 20 &&
-                          c.delta(Ink(s.rgb.at(x, y - 2))) < 20 && c.delta(Ink(s.rgb.at(x, y + 2))) < 20;
+                body[i] =
+                    c.delta(Ink(s.rgb.at(x - 2, y))) < 20 && c.delta(Ink(s.rgb.at(x + 2, y))) < 20 &&
+                    c.delta(Ink(s.rgb.at(x, y - 2))) < 20 && c.delta(Ink(s.rgb.at(x, y + 2))) < 20;
         }
     auto near = vote(smooth(body, s.w, s.h, r, .55), s.w, s.h, r, 1);
     Mask excess(s.n);
@@ -220,7 +220,7 @@ std::vector<Candidate> propose_fill(const Scene& s, Paint paint, bool guided, bo
     auto [raw, total, contested] = classify(s, paint);
     if (total < s.n * (guided ? .001 : .006) || total > s.n * .89)
         return {};
-    if (total > .036 * s.n && total < .67 * s.n && paint.ink.chroma() >= 24 && !s.photo) {
+    if (total > .036 * s.n && total < .67 * s.n && paint.ink.chroma() >= 24) {
         auto blocks = shaded_blocks(s, paint, raw, total);
         if (!blocks.empty())
             return blocks;
@@ -238,11 +238,23 @@ std::vector<Candidate> propose_fill(const Scene& s, Paint paint, bool guided, bo
     if (paint.paper.value() > 245 && paint.ink.chroma() > 12 && paint.ink.chroma() < 25)
         bridge = radius(s.shorter, .019);
     Mask core = smooth(raw, s.w, s.h, fine, paint.wash ? .31 : .45);
+    // Chromatic compression can assign a sliver along the opposite
+    // side of a neighbouring zone to a darker, similarly coloured tint.
+    // A shifted sample must belong to a patch, not just a row of pixels.
+    if (contested && s.palette.size() >= 3 && !s.variations.empty()) {
+        int r = std::clamp(s.shorter / 88, 3, 10);
+        auto broad = smooth(raw, s.w, s.h, r, .68);
+        auto near = vote(broad, s.w, s.h, r, 1);
+        for (int i = 0; i < s.n; ++i)
+            if (core[i] && !near[i] && Ink(s.rgb.data + 3 * i).delta(paint.ink) > 8)
+                core[i] = 0;
+    }
     bool translucent = !contested && sheet && !paint.wash && paint.ink.chroma() > 27 &&
                        total > .28 * s.n && (paint.paper.value() < 245 || paint.paper.chroma() > 3) &&
                        paint.ink.chroma() < 180;
     bool subdued = paint.gray && paint.paper.value() < 60 && paint.ink.chroma() <= 12;
-    bool lettering = s.paper && paint.paper.value() >= 246 && !paint.wash && !paint.gray && !translucent;
+    bool lettering =
+        s.paper && paint.paper.value() >= 246 && !paint.wash && !paint.gray && !translucent;
     if (subdued && !guided && s.shorter >= 300) {
         int r = std::clamp(s.shorter / 120, 3, 7);
         auto thick = smooth(raw, s.w, s.h, r, .74);
@@ -314,7 +326,7 @@ std::vector<Candidate> propose_fill(const Scene& s, Paint paint, bool guided, bo
         trim_type(joined, s, paint, raw);
     if (sheet && !paint.gray && !paint.wash && paint.ink.chroma() > 23 && total > .06 * s.n) {
         bool narrow = translucent && (paint.paper.value() <= 165 || paint.paper.value() >= 232);
-        restore_interrupted(joined, s, paint, raw, narrow);
+        restore_interrupted(joined, s, paint, raw, narrow || (contested && s.palette.size() >= 3));
     }
     if (translucent && (paint.paper.value() > 232 || paint.paper.value() < 50)) {
         int r = std::clamp(s.shorter / 128, 2, 6);
@@ -344,7 +356,12 @@ std::vector<Candidate> propose_fill(const Scene& s, Paint paint, bool guided, bo
         if (main.area < largest * .22 && !guided)
             break;
         float shape = shape_score(main, s.w, s.h);
-        if (!guided && (shape < .56 || main.area < s.n * .014 || main.area < .15 * total))
+        // Several disjoint zones can share a colour. With four or five
+        // comparable faces even a good match can be a small share of the ink.
+        bool peers = order.size() >= 4 && order.size() <= 5 && main.area > .38 * largest &&
+                     shape > .80 && paint.ink.chroma() >= 48;
+        if (!guided &&
+            (shape < .56 || main.area < s.n * .014 || main.area < (peers ? .09 : .15) * total))
             continue;
         Rect box = main.box;
         Mask mask(s.n);
@@ -486,7 +503,8 @@ std::vector<Candidate> propose_fill(const Scene& s, Paint paint, bool guided, bo
         float clarity = std::min(1.f, std::abs(paint.value) / 55.f);
         float distinct = paint.wash ? .68f : .75f * color + .25f * clarity;
         float quality = .55f * shape + .21f * std::min(1.f, density * 1.25f) + .24f * distinct;
-        if (translucent || (lettering && !guided)) {
+        if (translucent || (lettering && !guided) ||
+            (sheet && !guided && !paint.wash && paint.ink.chroma() > 48 && total > .12 * s.n)) {
             // An accent road through the overlay can otherwise propose
             // the same region with a few extra protruding branches.
             int supported = 0;
@@ -527,8 +545,8 @@ std::vector<Candidate> propose_fill(const Scene& s, Paint paint, bool guided, bo
             quality -= .26f;
 
         if (guided || quality > .60f)
-            output.push_back({std::move(mask), main, paint.ink, quality, density, distinct, false, false,
-                              paint.wash, grouped});
+            output.push_back({std::move(mask), main, paint.ink, quality, density, distinct, false,
+                              false, paint.wash, grouped});
         if (output.size() >= 6)
             break;
     }
@@ -565,7 +583,8 @@ py::object line_proposal(const Bytes& image, const Bytes& source) {
     return proposal_item(grid, *loop);
 }
 
-py::list propose(const Bytes& image, std::optional<Seed> tap, std::optional<Color> target, int threads) {
+py::list propose(const Bytes& image, std::optional<Seed> tap, std::optional<Color> target,
+                 int threads) {
     if (threads < 1 || threads > 6)
         throw std::invalid_argument("Invalid proposal worker budget");
     RGB rgb(image);
@@ -603,10 +622,11 @@ py::list propose(const Bytes& image, std::optional<Seed> tap, std::optional<Colo
                 break;
         }
         const int base = int(trials.size());
-        if (!guided && !s.photo)
+        if (!guided)
             for (auto& m : s.accents)
-                if (std::none_of(trials.begin(), trials.end(),
-                                 [&](auto& q) { return similar_ink(q.color, m.color); }))
+                if (std::none_of(trials.begin(), trials.end(), [&](auto& q) {
+                        return q.color.delta(m.color) < 23 && similar_ink(q.color, m.color);
+                    }))
                     trials.push_back(m);
         // Different paint modes share only read-only pixels. Trace them
         // independently, then apply salience and stopping rules in order.
@@ -621,14 +641,17 @@ py::list propose(const Bytes& image, std::optional<Seed> tap, std::optional<Colo
         bool skip_minor = false;
         for (int i = 0; i < count; ++i) {
             if (skip_minor && i < base &&
+                std::none_of(
+                    s.accents.begin(), s.accents.end(),
+                    [&](auto& a) { return similar_ink(a.color, trials[i].color); }) &&
                 (trials[i].color.chroma() < 48 || trials[i].count < .006 * s.n))
                 continue;
             if (!concurrent)
                 fill(i, 0);
             for (auto& c : planes[i])
                 all.emplace_back(std::move(c));
-            if (i < base && !all.empty() && !guided && !all.front().tiled && all.front().quality > .87 &&
-                trials[i].count < all.front().main.area * .06)
+            if (i < base && !all.empty() && !guided && !all.front().tiled &&
+                all.front().quality > .87 && trials[i].count < all.front().main.area * .06)
                 skip_minor = true;
         }
         // A pale halo from the shared streets can span two differently
@@ -638,11 +661,13 @@ py::list propose(const Bytes& image, std::optional<Seed> tap, std::optional<Colo
             for (auto& c : all)
                 if (c.pale && !c.outline)
                     c.quality -= .16f;
-        auto best = std::max_element(all.begin(), all.end(), [](const Candidate& a, const Candidate& b) {
-            return a.quality < b.quality;
-        });
+        auto best =
+            std::max_element(all.begin(), all.end(), [](const Candidate& a, const Candidate& b) {
+                return a.quality < b.quality;
+            });
         if (all.empty() || best->main.area < s.n * .052 || best->quality < .80f ||
-            (!best->tiled && best->density < .73f) || (best->evidence < .24f && best->quality < .825f) ||
+            (!best->tiled && best->density < .73f) ||
+            (best->evidence < .24f && best->quality < .825f) ||
             (best->color.chroma() < 20 && best->main.area < s.n * .12)) {
             int reference =
                 all.empty() || best->quality < .76f || best->evidence < .23f ? 0 : best->main.area;

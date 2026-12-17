@@ -1,0 +1,31 @@
+{
+  "architecture": "detail-v1",
+  "artifact": {
+    "bytes": 658577,
+    "sha256": "d9064bdd3eaf6f18dcc5ca475a0b5e5cdb2b909b12eb49f7cc7950d488652c4f"
+  },
+  "license": "MIT",
+  "onnx_input_name": "pixels",
+  "onnx_output_name": "detail",
+  "production": {
+    "input_channels": 8,
+    "logits": [
+      "foreground",
+      "inside_exclusion",
+      "island"
+    ],
+    "spatial_multiple": 16
+  },
+  "training": {
+    "checkpoint": "024000.pt",
+    "script": "tools/train_detail.py",
+    "source": "Procedurally generated maps only",
+    "versions": {
+      "numpy": "2.4.6",
+      "onnx": "1.22.0",
+      "opencv-python-headless": "4.10.0.84",
+      "pillow": "12.2.0",
+      "torch": "2.12.1"
+    }
+  }
+}

@@ -4,10 +4,9 @@ import json
 from pathlib import Path
 from typing import Any
 
+import _boundary_native as native
 import shapely
 from shapely.geometry import MultiPolygon, Polygon, mapping
-
-import _boundary_native as native
 
 from .extract import ExtractionResult
 from .georef_transform import GeoreferenceTransform
@@ -100,6 +99,9 @@ def feature_collection(
         },
         "geometry": geom,
     }
+    estimated = (result.diagnostics or {}).get("estimated_islands")
+    if estimated:
+        feature["properties"]["estimated_islands"] = estimated
     return {
         "type": "FeatureCollection",
         "features": [feature],

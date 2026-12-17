@@ -529,6 +529,10 @@ def test_write_failure_finishes_stream_and_includes_timings(tmp_path, monkeypatc
     [
         (1716047148, "same", False, False),
         (2323090961, "different", True, True),
+        (3957046967, "different", False, True),
+        (417901417, "different", True, True),
+        (3096417107, "same", False, True),
+        (24776777, "different", False, False),
     ],
 )
 def test_shaded_blocks_leave_peers_selectable_and_preserve_exclusions(seed, style, dark, hole):
@@ -713,6 +717,11 @@ def test_adjacent_areas_need_independent_paint_or_closed_rims(style):
         (176690076, 5, "mono"),
         (812045041, 4, "pale"),
         (17975932, 3, "night"),
+        (670687099, 3, "pale"),
+        (206459879, 5, "similar"),
+        (1253296135, 5, "similar"),
+        (1996460254, 5, "similar"),
+        (2108175905, 4, "rim"),
     ],
 )
 def test_touching_zones_remain_separate_across_parks_and_water(seed, count, style):
@@ -732,6 +741,8 @@ def test_touching_zones_remain_separate_across_parks_and_water(seed, count, styl
         (439345643, False, False),
         (376776354, True, False),
         (2079422635, False, True),
+        (502852139, True, True),
+        (2072263809, True, False),
     ],
 )
 def test_only_an_internal_divider_should_request_a_choice(seed, curved, side_roads):

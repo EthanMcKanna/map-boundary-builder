@@ -73,6 +73,10 @@ def scene(seed, style, dark, hole):
 
 def evaluate(seed, style, dark, hole):
     image, truth, centers = scene(seed, style, dark, hole)
+    return measure(seed, style, dark, hole, image, truth, centers)
+
+
+def measure(seed, style, dark, hole, image, truth, centers, radius=7):
     start = perf_counter()
     try:
         main = segment_image(image)
@@ -86,7 +90,8 @@ def evaluate(seed, style, dark, hole):
 
     best = max(permutations(found, len(truth)), key=score, default=None)
     center_ok = best is not None and all(
-        bool(r.mask[y - 7 : y + 7, x - 7 : x + 7].mean() > 0.5) != hole for r, (x, y) in zip(best, centers)
+        bool(r.mask[y - radius : y + radius, x - radius : x + radius].mean() > 0.5) != hole
+        for r, (x, y) in zip(best, centers)
     )
     extra_holes = sum(
         max(0, cv2.connectedComponents((~r.mask).astype(np.uint8))[0] - 2 - int(hole)) for r in found

@@ -75,7 +75,7 @@ def local_spellings():
                 yield token, point, int(pop), region[:2]
 
 
-def scenes(seed, count, neighborhoods=False, *, han=False, sites=None):
+def scenes(seed, count, neighborhoods=False, *, han=False, sites=None, villages=False):
     if sites:
         neighborhoods = True
     rng = random.Random(seed)
@@ -87,9 +87,17 @@ def scenes(seed, count, neighborhoods=False, *, han=False, sites=None):
         items = (
             list(site_names(sites))
             if sites
-            else list(observations("neighborhoods" if neighborhoods else "places"))
+            else list(
+                observations(
+                    "villages" if villages else "neighborhoods" if neighborhoods else "places"
+                )
+            )
         )
-        centers = [item for item in (observations() if neighborhoods else items) if item[2] >= 75000]
+        centers = [
+            item
+            for item in (observations() if neighborhoods or villages else items)
+            if item[2] >= 75000
+        ]
     world = np.array([p for _, p, *_ in items])
     rng.shuffle(centers)
     with np.load(PACKAGE / "road_atlas.npz") as archive:
@@ -370,12 +378,23 @@ def render_micro(path, scene, negative, style):
     im.save(path, quality=rng.randint(39, 72))
 
 
-def evaluate(path, scene, negative, font_path=None, style="standard"):
+def evaluate(path, scene, negative, font_path=None, style="standard", turn=0):
     name, country, center, gain, rows, seed = scene
     if style == "standard":
         render(path, rows, seed, negative, font_path)
     else:
         render_micro(path, scene, negative, style)
+    width, height = WIDTH, HEIGHT
+    if turn:
+        # Turn the *entire* completed map, including its type. Validate the
+        # corners against the independently rotated ground truth camera.
+        with Image.open(path) as source:
+            turned = source.transpose(
+                Image.Transpose.ROTATE_90 if turn > 0 else Image.Transpose.ROTATE_270
+            )
+        turned.save(path, quality=94)
+        width, height = HEIGHT, WIDTH
+        gain *= -1j if turn > 0 else 1j
     options = pipeline.PipelineOptions(ocr_cache=False, allow_tesseract_fallback=False)
     start = perf_counter()
     result = pipeline.run_pipeline(path, options=options)
@@ -385,10 +404,10 @@ def evaluate(path, scene, negative, font_path=None, style="standard"):
     if exported:
         t = result.georeference.transform
         distances = []
-        for x in (0, WIDTH):
-            for y in (0, HEIGHT):
-                observed = complex(*lonlat_to_mercator(*pixel_to_lonlat(x, y, WIDTH, HEIGHT, t)))
-                expected = center + gain * complex(x - WIDTH / 2, HEIGHT / 2 - y)
+        for x in (0, width):
+            for y in (0, height):
+                observed = complex(*lonlat_to_mercator(*pixel_to_lonlat(x, y, width, height, t)))
+                expected = center + gain * complex(x - width / 2, height / 2 - y)
                 distances.append(abs(observed - expected) / abs(gain))
         error = round(max(distances), 2)
     passed = (not exported) if negative else exported and error <= 0.05 * WIDTH
@@ -397,6 +416,7 @@ def evaluate(path, scene, negative, font_path=None, style="standard"):
     exact = sum(re.sub(r"\W", "", text).lower() in known for _, _, text in rows)
     return {
         "style": style,
+        "turn": turn,
         "exact": exact,
         "labels": len(rows),
         "prediction": result.summary.get("city"),
@@ -426,6 +446,12 @@ def main():
         "--neighborhoods", action="store_true", help="Use districts within cities instead of nearby towns"
     )
     script.add_argument(
+        "--villages", action="store_true", help="Use small settlements omitted from cities500"
+    )
+    parser.add_argument(
+        "--sideways", action="store_true", help="Turn the entire map a quarter turn either way"
+    )
+    script.add_argument(
         "--public-sites", type=Path, help="Generate landmarks from a local GeoNames allCountries.zip"
     )
     script.add_argument(
@@ -451,6 +477,8 @@ def main():
         parser.error("Raster stress styles only support the default Latin font")
     if args.svg and args.han_font:
         parser.error("--han-font only applies to raster scenes")
+    if args.svg and args.sideways:
+        parser.error("Whole-image rotations require raster scenes")
     os.environ["MAP_BOUNDARY_BLOCK_NETWORK"] = "1"
     args.out.parent.mkdir(exist_ok=True, parents=True)
     rows = []
@@ -459,10 +487,15 @@ def main():
             mixed_scenes(args.seed, args.count, args.mixed_sites)
             if args.mixed_sites
             else scenes(
-                args.seed, args.count, args.neighborhoods, han=bool(args.han_font), sites=args.public_sites
+                args.seed,
+                args.count,
+                args.neighborhoods,
+                han=bool(args.han_font),
+                sites=args.public_sites,
+                villages=args.villages,
             )
         )
-        for scene in cases:
+        for i, scene in enumerate(cases):
             for style in args.styles:
                 for negative in (None, "reflected", "shuffled"):
                     row = evaluate(
@@ -471,6 +504,7 @@ def main():
                         negative,
                         args.han_font,
                         style,
+                        (1 if i % 2 else -1) if args.sideways else 0,
                     )
                     rows.append(row)
                     print(json.dumps(row, ensure_ascii=False), file=output, flush=True)

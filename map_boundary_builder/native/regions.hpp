@@ -26,7 +26,7 @@ struct Regions {
     int w, h;
     std::vector<int> label;
     std::vector<Region> parts;
-    Regions(const Mask& src, int w, int h, bool foreground = true);
+    Regions(const Mask& src, int w, int h, bool foreground = true, bool diagonal = false);
 };
 
 // Radius-independent separable neighbourhood operator. Threshold one

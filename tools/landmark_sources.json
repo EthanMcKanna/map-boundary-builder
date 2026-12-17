@@ -299,5 +299,47 @@
     "query": "[out:json][timeout:45];nw[\"name\"][~\"^(amenity|shop|leisure|public_transport|station|tourism|railway|place)$\"~\".\"](42.25,-88.21,42.48,-87.97);out tags center;",
     "timestamp": "2026-12-14T00:45:43Z",
     "sha256": "1f4d9a852d9635186b7739888c77f8797e20ad3102f199c2d198cc9ca803fd46"
+  },
+  {
+    "name": "GrandRapids",
+    "region": "Grand Rapids",
+    "query": "[out:json][timeout:90];nw[\"name\"][~\"^(amenity|shop|leisure|public_transport|station|tourism|railway|place|aeroway|office|healthcare|historic)$\"~\".\"](42.883,-85.752,43.030,-85.568);out tags center;",
+    "timestamp": "2026-12-17T06:07:30Z",
+    "sha256": "f770c5e6934f72a494b8afa9566ba6c286787bbdfdf9abef0f30fab91dc1e602"
+  },
+  {
+    "name": "Houston",
+    "region": "Houston",
+    "query": "[out:json][timeout:90];nw[\"name\"][~\"^(amenity|shop|leisure|public_transport|station|tourism|railway|place|aeroway|office|healthcare|historic)$\"~\".\"](29.407,-95.772,30.110,-94.963);out tags center;",
+    "timestamp": "2026-12-17T06:08:29Z",
+    "sha256": "6ea2dd0f2bd67b5ea36fde3b480b9cc42c3039328ade02d861b5236e954d680e"
+  },
+  {
+    "name": "LasVegas",
+    "region": "Las Vegas",
+    "query": "[out:json][timeout:90];nwr[\"name\"][~\"^(amenity|shop|leisure|public_transport|station|tourism|railway|place|aeroway|office|healthcare|historic)$\"~\".\"](35.979,-115.381,36.355,-114.915);out tags center;",
+    "timestamp": "2026-12-17T06:06:23Z",
+    "sha256": "3d87caf8df36d0802366b13aade3e1560ed6d4c048a634a3bb82a03af3ed5b29"
+  },
+  {
+    "name": "Nashville",
+    "region": "Nashville",
+    "query": "[out:json][timeout:90];nw[\"name\"][~\"^(amenity|shop|leisure|public_transport|station|tourism|railway|place|aeroway|office|healthcare|historic)$\"~\".\"](35.866,-87.141,36.458,-86.408);out tags center;",
+    "timestamp": "2026-12-17T06:10:31Z",
+    "sha256": "fe857c0b14bac3eb0c13f1e7f2ca5c990ec940f13b63e62c51a0a31e020896a2"
+  },
+  {
+    "name": "Phoenix",
+    "region": "Phoenix",
+    "query": "[out:json][timeout:90];nw[\"name\"][~\"^(amenity|shop|leisure|public_transport|station|tourism|railway|place|aeroway|office|healthcare|historic)$\"~\".\"](33.110,-112.479,33.786,-111.669);out tags center;",
+    "timestamp": "2026-12-17T06:11:31Z",
+    "sha256": "9866e0cf5604c874d00c932896a6b1e981ed03b56f6e444272c6046acaf3b569"
+  },
+  {
+    "name": "Tampa",
+    "region": "Tampa",
+    "query": "[out:json][timeout:90];nw[\"name\"][~\"^(amenity|shop|leisure|public_transport|station|tourism|railway|place|aeroway|office|healthcare|historic)$\"~\".\"](27.702,-82.733,28.187,-82.184);out tags center;",
+    "timestamp": "2026-12-17T06:13:31Z",
+    "sha256": "9567a713a9397ebfd8bcb22b13ca09a755197826414f9c8ae0494599b12b79f2"
   }
 ]

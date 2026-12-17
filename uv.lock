@@ -132,7 +132,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=2.0" },
     { name = "onnxruntime", specifier = "==1.26.0" },
     { name = "opencv-python-headless", specifier = "==4.10.0.84" },
-    { name = "pillow", specifier = ">=10.0" },
+    { name = "pillow", specifier = ">=10.1" },
     { name = "rapidocr-onnxruntime", marker = "extra == 'legacy-ocr'", specifier = ">=1.4,<2.0" },
     { name = "resvg-py", specifier = ">=0.3.2" },
     { name = "shapely", specifier = ">=2.1" },

@@ -60,6 +60,7 @@ from .reader import (
     faint_labels,
     marker_labels,
     merge_labels,
+    sideways_labels,
     supplement_sparse_labels,
 )
 from .records import GeoreferenceResult, OcrLabel
@@ -718,6 +719,65 @@ class _PlacementSearch:
             self.cacheable = False
         self.timings["supplement_s"] = _elapsed(start)
 
+    def _recover_places(self, hint, known):
+        def unresolved():
+            # A few namesakes can suggest a distant city. A review-only
+            # fit must not block a better supported local interpretation.
+            return not self.prior or (
+                not self.prior.automatic
+                and self.prior.result.supported_radius_px is None
+                and self.prior.result.transform.source == "place-consensus"
+            )
+
+        if not unresolved() or self.roads or self.printed or self.unscaled or self.page:
+            return
+        if not self.retry and "ocr_error" not in self.timings:
+            start = time.perf_counter()
+            try:
+                more = sideways_labels(self.path, self.rgb, self.labels, cache=self.opts.ocr_cache)
+            except Exception as exc:  # noqa: BLE001 - optional OCR must not discard existing evidence
+                self.timings["ocr_error"] = type(exc).__name__
+                self.cacheable = False
+                more = ()
+            self.timings["sideways_s"] = _elapsed(start)
+            if more:
+                self.summary["sideways_label_count"] = len(more)
+                self._refine(merge_labels(self.labels, more), hint, known)
+        if not unresolved() or self.roads or self.printed or self.unscaled:
+            return
+        if len({r.text.casefold() for r in self.labels if r.confidence >= 64}) < max(
+            4, self.minimum
+        ):
+            return
+        start = time.perf_counter()
+        candidate = match_places(
+            self.labels, self.w, self.h, self.city, self.minimum, villages=True
+        )
+        if candidate and candidate.automatic:
+            candidate = sites.refine_dots(self.rgb, candidate, self.minimum)
+        elif len(self.labels) >= 5:
+            # The map maker can place a name on either side of a dot. Try
+            # matching the symbols directly before offering a rough overlay.
+            marks = sites.joint_markers(
+                self.rgb,
+                self.labels,
+                self.city,
+                self.minimum,
+                extra=[],
+                recovering=True,
+                villages=True,
+            )
+            candidate = _best(candidate, marks)
+        if candidate:
+            self.prior = _best(self.prior, candidate)
+        self.timings["villages_s"] = _elapsed(start)
+        if self.prior:
+            villages = sum(
+                point.geocode.place_type == "village" for point in self.prior.result.control_points
+            )
+            if villages:
+                self.summary["village_match_count"] = villages
+
     def _read_markers(self):
         needed = max(4, self.minimum)
         if (
@@ -879,7 +939,23 @@ class _PlacementSearch:
                 accepted = self._review_streets()
                 if accepted:
                     return accepted
+        if (
+            self.minimum <= 3
+            and not self.unscaled
+            and not self.printed
+            and not self.roads
+            and not (self.prior and self.prior.automatic)
+        ):
+            start = time.perf_counter()
+            self.roads = atlas.register_traffic(self.rgb, self.labels, self.city, self.window)
+            self.timings["traffic_s"] = _elapsed(start)
+            if self.roads:
+                return self.roads
         self._align_streets()
+        if not self.roads:
+            self._recover_places(hint, known)
+            if self.roads:
+                return self._review_streets()
         return None
 
     def _lookup(self):
@@ -962,12 +1038,18 @@ def _suggestion(fit):
 
 
 def _description(extraction):
+    info = extraction.diagnostics or {}
     return {
-        "engine": (extraction.diagnostics or {}).get("segmentation_engine", extraction.style),
+        "engine": info.get("segmentation_engine", extraction.style),
         "style": extraction.style,
         "coverage_ratio": round(extraction.coverage_ratio, 6),
         "contour_count": extraction.contour_count,
         "confidence": extraction.confidence,
+        **(
+            {"estimated_islands": info["estimated_islands"]}
+            if info.get("estimated_islands")
+            else {}
+        ),
     }
 
 

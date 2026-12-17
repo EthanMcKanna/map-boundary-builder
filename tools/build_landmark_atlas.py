@@ -88,6 +88,12 @@ def aliases(name):
 
     words = name.lower()
     yield normalize(words)
+    # A map may print only the first institution at a shared site.
+    # Keep long, multi-word titles. A short fragment such as "Arts"
+    # or "College" would make a poor geographic control.
+    first, separator, _ = words.partition(" and ")
+    if separator and len(first.split()) >= 3 and len(normalize(first)) >= 15:
+        yield normalize(first)
     if words.endswith(("post office", "postal service")):
         yield "usps"
     if words.endswith("supercenter"):

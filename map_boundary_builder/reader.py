@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from hashlib import sha256
 from math import cos, isfinite, pi, sin
 from pathlib import Path
@@ -414,6 +415,41 @@ def extract_ocr_labels_from_rgb(
     if cache:
         write_ocr_cache(key, list(labels))
     return labels
+
+
+def _legible(labels):
+    return sum(
+        label.confidence >= 70 and sum(c.isalpha() for c in label.text) >= 4 for label in labels
+    )
+
+
+def sideways_labels(path, rgb, labels, *, cache=True):
+    """Recover pages where the detector missed the long axis of the text.
+
+    Reversing individual crops cannot help if detection itself returned
+    only fragments. Require evidence of rows of glyphs before another pass.
+    Keep the original image frame for every downstream measurement.
+    """
+    h, w = rgb.shape[:2]
+    if min(w, h) < 180 or w * h > 12_000_000 or _legible(labels) >= 4:
+        return ()
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    if max(w, h) > 1440:
+        scale = 1440 / max(w, h)
+        gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    vertical = cv2.rotate(gray, cv2.ROTATE_90_CLOCKWISE)
+    if len(native.glyphs(vertical, h, w, 16)) < 4:
+        return ()
+    for turn in (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
+        rows = extract_ocr_labels_from_rgb(
+            path, cv2.rotate(rgb, turn), cache=cache, rapidocr_detector_limit_side_len=1536
+        )
+        if _legible(rows) < 4:
+            continue
+        if turn == cv2.ROTATE_90_CLOCKWISE:
+            return tuple(replace(r, x=r.y, y=h - 1 - r.x, angle=r.angle - pi / 2) for r in rows)
+        return tuple(replace(r, x=w - 1 - r.y, y=r.x, angle=r.angle + pi / 2) for r in rows)
+    return ()
 
 
 def _tsv_words(data, scale_x, scale_y):
