@@ -2482,10 +2482,11 @@ function applyNeedsCityStatus(status, runId = null) {
   updateImagePane();
   hideFailureReport();
   markPreviousProgressStepsDone("georeference");
-  markProgressStep("georeference", "pending", "Waiting for a city name.");
+  const proposal = latestRunSummary?.suggested_placement;
+  markProgressStep("georeference", "pending",
+    proposal ? "Review the suggested placement." : "Waiting for a city name.");
   showNeedsCityPanel(latestRunSummary?.needs_city || null);
   const manualButton = document.querySelector("#manualButton");
-  const proposal = latestRunSummary?.suggested_placement;
   manualButton.hidden = !latestRunSummary?.pixel_geometry;
   const options = latestRunSummary?.location_options;
   const nearby = options?.length === 1 && !options[0].suggestion && options[0].label;
@@ -2498,13 +2499,16 @@ function applyNeedsCityStatus(status, runId = null) {
       note: `Placement will be approximate. Use landmarks to align ${subject} before saving.`,
     });
   } else if (proposal) {
-    setStatus(`Check the placement near ${proposal.city}`, 100, "needs_city", {
-      note: latestRunSummary?.placement_review_reason === "uneven_scale"
-        ? `The streets line up unevenly. Check ${subject} against landmarks before saving.`
-        : latestRunSummary?.placement_review_reason === "limited_coverage"
-          ? `The matches cover only part of the map. Check the far edges of ${subject} before saving.`
-          : `We found ${proposal.matches} matches. Review ${subject} on the map or try another city.`,
-    });
+    const reason = latestRunSummary?.placement_review_reason;
+    let note = `We found ${proposal.matches} matches. Review ${subject} on the map or try another city.`;
+    if (reason === "uneven_scale") {
+      note = `The streets line up unevenly. Check ${subject} against landmarks before saving.`;
+    } else if (reason === "limited_coverage") {
+      note = `The matches cover only part of the map. Check the far edges of ${subject} before saving.`;
+    } else if (reason === "approximate_labels") {
+      note = `${proposal.matches} map labels suggest this area. Check ${subject} against landmarks before saving.`;
+    }
+    setStatus(`Check the placement near ${proposal.city}`, 100, "needs_city", { note });
   } else {
     setStatus(attempted ? `No reliable match near ${attempted}` : "Where is this map?", 100, "needs_city", {
       note: attempted ? `Try another city or place ${subject} manually.`

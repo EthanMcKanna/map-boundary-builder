@@ -1119,6 +1119,34 @@ def check_namesakes(fit, labels, w, h):
     return fit
 
 
+def reviewable_captions(fit, short):
+    """Can a later OCR pass provide a starting view for manual alignment?"""
+    if not fit or fit.automatic or short <= 0:
+        return False
+    result = fit.result
+    pose = result.transform
+    points = result.control_points
+    if (
+        result.supported_radius_px is not None
+        or pose.source != "public-landmark-consensus"
+        or len(points) < 4
+        or len({key(p.geocode.display_name) for p in points}) < 4
+        or not any(p.geocode.place_type == "landmark" for p in points)
+        or fit.uncertainty_px > 0.02 * short
+        or result.residual_p90_m > 0.015 * short * pose.meters_per_pixel
+    ):
+        return False
+    exact = sum(
+        p.label.confidence >= 68 and key(p.label.text) == key(p.geocode.display_name)
+        for p in points
+    )
+    return exact >= 3 or (
+        exact == 2
+        and fit.uncertainty_px < 0.012 * short
+        and result.residual_p90_m < 0.006 * short * pose.meters_per_pixel
+    )
+
+
 def public_fit(rgb, labels, city=None, minimum=3, *, recovering=False):
     """A fallback for maps outside the regional point and street extracts."""
     h, w = rgb.shape[:2]

@@ -1254,3 +1254,72 @@ def test_close_residuals_can_still_hide_displaced_label_centers():
     displaced = match([(230.14, 561.89), (713.71, 328.01), (208.72, 269.53), (397.8, 124.15)])
     assert displaced and not displaced.automatic
     assert displaced.result.supported_radius_px is None
+
+
+@pytest.fixture
+def french_captions():
+    # A faint fifth name and offset type. The positions are useful to a
+    # person lining up the map but do not certify a corner projection.
+    image = np.full((720, 960, 3), 245, np.uint8)
+    labels = [
+        OcrLabel(text, x, y, len(text) * 10, height, 95)
+        for text, x, y, height in [
+            ("La Malmaison", 173, 524, 23),
+            ("Sophia Antipolis", 216, 202, 23),
+            ("Picasso Museum", 491, 360, 22),
+            ("Le Cannet", 136, 409, 23),
+            ("juaniespins", 446, 420, 19),
+        ]
+    ]
+    return image, labels
+
+
+@pytest.mark.parametrize("mode", ["review", "unscaled", "printed", "verified"])
+def test_late_captions_can_only_suggest_an_initial_manual_view(french_captions, mode, monkeypatch):
+    image, labels = french_captions
+    summary = {"timings": {}}
+    search = pipeline._PlacementSearch(
+        None, image, None, (), None, PipelineOptions(), summary, False
+    )
+    assert search._recover_sites(labels) is None
+    assert search.prior is None
+    assert not search.labels
+
+    def lookup():
+        assert search.prior is None
+        if mode == "verified":
+            search.prior = alignment.match_places(labels_for(136), W, H)
+
+    monkeypatch.setattr(search, "_lookup", lookup)
+    search.unscaled = mode == "unscaled"
+    search.printed = mode == "printed"
+    decision = search.decide()
+    if mode == "verified":
+        assert decision is search.prior.result
+    else:
+        assert decision is None
+    if mode == "review":
+        assert summary["placement_review_reason"] == "approximate_labels"
+        assert summary["suggested_placement"]["matches"] == 5
+        assert summary["suggested_placement"]["city"] == "Antibes"
+    else:
+        assert "suggested_placement" not in summary
+
+
+def test_late_caption_review_needs_distinct_confident_grounded_names(french_captions):
+    image, labels = french_captions
+    fit = sites.public_fit(image, labels, recovering=True)
+    points = fit.result.control_points
+    assert sites.reviewable_captions(fit, 720)
+
+    def with_points(group):
+        return replace(fit, result=replace(fit.result, control_points=group))
+
+    weak = [replace(p, label=replace(p.label, confidence=40)) for p in points]
+    towns = [replace(p, geocode=replace(p.geocode, place_type="town")) for p in points]
+    assert not sites.reviewable_captions(with_points(weak), 720)
+    assert not sites.reviewable_captions(with_points(towns), 720)
+    assert not sites.reviewable_captions(with_points(points[:3] * 2), 720)
+    assert not sites.reviewable_captions(replace(fit, uncertainty_px=30), 720)
+    distant = replace(fit, result=replace(fit.result, residual_p90_m=800))
+    assert not sites.reviewable_captions(distant, 720)

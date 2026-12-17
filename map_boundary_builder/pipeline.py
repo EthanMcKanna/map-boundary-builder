@@ -396,6 +396,8 @@ class _PlacementSearch:
         self._observe(labels)
         self.searched = False
         self.prior: Placement | None = None
+        # Keep tentative readings out of camera selection and road search.
+        self.caption_review: Placement | None = None
         self.contrast_labels = ()
         self.captions: lettering.Scan | None = None
         self.roads: GeoreferenceResult | None = None
@@ -837,6 +839,8 @@ class _PlacementSearch:
         if self.unscaled or self.printed or len(labels) > 80:
             return None
         fit = sites.public_fit(self.rgb, labels, self.city, self.minimum, recovering=True)
+        if sites.reviewable_captions(fit, self.short):
+            self.caption_review = _best(self.caption_review, fit)
         if (
             fit
             and (fit.automatic or fit.result.supported_radius_px is not None)
@@ -1097,6 +1101,9 @@ class _PlacementSearch:
         elif not self.printed and not self.prior:
             self._lookup()
         if not self.prior:
+            if self.caption_review and not self.unscaled and not self.printed:
+                self.summary["suggested_placement"] = _suggestion(self.caption_review.result)
+                self.summary["placement_review_reason"] = "approximate_labels"
             return None
         self.summary["placement_uncertainty_px"] = round(self.prior.uncertainty_px, 2)
         bounded = self.prior.result.supported_radius_px is not None and not self.printed
