@@ -115,21 +115,25 @@ PYBIND11_MODULE(_boundary_native, m) {
             [](const std::string& rows) { return std::make_unique<Gazetteer>(facility_table(rows)); },
             py::call_guard<py::gil_scoped_release>())
         .def("__len__", &Gazetteer::size)
-        .def("local",
-             [](const Gazetteer& db, std::string_view key, double lon, double lat, double radius) {
-                 std::vector<Hit> hits;
-                 {
-                     py::gil_scoped_release unlock;
-                     hits = db.local(key, lon, lat, radius);
-                 }
-                 py::list results;
-                 for (auto [id, cost] : hits) {
-                     auto p = db.at(id);
-                     results.append(py::make_tuple(p.key, p.name, p.lon / 1e5, p.lat / 1e5, p.region,
-                                                   p.kind, cost));
-                 }
-                 return results;
-             })
+        .def(
+            "local",
+            [](const Gazetteer& db, std::string_view key, double lon, double lat, double radius,
+               bool fragments) {
+                std::vector<Hit> hits;
+                {
+                    py::gil_scoped_release unlock;
+                    hits = db.local(key, lon, lat, radius, fragments);
+                }
+                py::list results;
+                for (auto [id, cost] : hits) {
+                    auto p = db.at(id);
+                    results.append(py::make_tuple(p.key, p.name, p.lon / 1e5, p.lat / 1e5, p.region,
+                                                  p.kind, cost));
+                }
+                return results;
+            },
+            py::arg("key"), py::arg("lon"), py::arg("lat"), py::arg("radius"),
+            py::arg("fragments") = false)
         .def("nearby",
              [](const Gazetteer& db, double lon, double lat) -> py::object {
                  auto p = db.nearby(lon, lat);

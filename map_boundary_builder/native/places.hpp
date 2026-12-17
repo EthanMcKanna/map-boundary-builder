@@ -47,7 +47,8 @@ class Gazetteer {
     size_t size() const { return rows.size(); }
     Place at(int i) const;
     std::optional<Place> nearby(double lon, double lat) const;
-    std::vector<Hit> local(std::string_view key, double lon, double lat, double radius) const;
+    std::vector<Hit> local(std::string_view key, double lon, double lat, double radius,
+                           bool fragments = false) const;
     std::vector<Hit> find(std::string_view key, bool approximate, bool anchored = false,
                           std::string_view region = {}, bool prefix = false, size_t max_hits = 0) const;
 };

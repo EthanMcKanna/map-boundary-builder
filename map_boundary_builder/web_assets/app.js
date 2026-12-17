@@ -3587,7 +3587,7 @@ function updateGeojsonPane(geojson) {
     const evidence = streets >= 3 ? `${streets} named streets`
       : fit?.source === "landmark-symbol-consensus" ? fit.control_points + " landmark markers"
       : ["ocr-georeference:civic-markers", "osm-landmark-markers", "symbol-consensus",
-        "landmark-consensus", "public-landmark-consensus"].includes(fit?.source)
+        "landmark-consensus", "public-landmark-consensus", "caption-offset-consensus"].includes(fit?.source)
       ? fit.control_points + " landmarks · Approximate"
       : fit?.road_tie_points ? fit.road_tie_points + " road matches"
       : fit?.control_points ? fit.control_points + " labels" : "";

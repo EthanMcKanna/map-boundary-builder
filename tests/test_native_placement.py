@@ -1027,3 +1027,131 @@ def test_damaged_station_suffix_does_not_shift_the_map_to_the_neighboring_town()
     assert fit and fit.automatic and fit.uncertainty_px < 4
     assert fit.result.transform.source == "public-landmark-consensus"
     assert len(fit.result.control_points) == 4
+
+
+@pytest.mark.parametrize("angle", [0, 0.2, -0.34])
+def test_shared_type_offset_respects_coverage_and_orientation(angle):
+    frame, labels, center, gain = mixed_markers()
+    frame.fill(236)
+    xy = (complex(*lonlat_to_mercator(-73.81736, 40.76538)) - center) / gain
+    points = [replace(l, y=l.y + (16 if i % 2 else -13)) for i, l in enumerate(labels)]
+    points.append(OcrLabel("Flushing", 480 + xy.real, 360 - xy.imag, 80, 20, 96))
+    displaced = []
+    for i, label in enumerate(points):
+        side = (1 if i % 2 else -1) * 14
+        displaced.append(
+            replace(
+                label,
+                x=label.x + side * np.sin(angle),
+                y=label.y - side * np.cos(angle),
+                height=20,
+                angle=angle,
+            )
+        )
+    # Both layouts surround the map centre. A four-name solution
+    # must explain the offset and still predict each omitted point.
+    for group in (displaced, displaced[:4]):
+        fit = sites.public_fit(frame, group, recovering=True)
+        assert fit and fit.automatic
+        pose = fit.result.transform
+        assert pose.source == "caption-offset-consensus"
+        assert pose.confidence <= 0.86
+        for x in (0, 960):
+            for y in (0, 720):
+                expected = center + gain * complex(x - 480, 360 - y)
+                observed = complex(*lonlat_to_mercator(*pixel_to_lonlat(x, y, 960, 720, pose)))
+                assert abs(observed - expected) < 2 * abs(gain)
+    clustered = [
+        replace(l, x=480 + 0.6 * (l.x - 480), y=360 + 0.6 * (l.y - 360), height=12)
+        for l in displaced[:4]
+    ]
+    for unverified in (
+        clustered,
+        [replace(l, x=959 - l.x, angle=-angle) for l in displaced],
+        [replace(displaced[0], x=displaced[0].x + 14), *displaced[1:]],
+    ):
+        review = sites.public_fit(frame, unverified, recovering=True)
+        assert not review or not review.automatic and review.result.supported_radius_px is None
+
+
+def test_multiple_readings_of_a_slanted_caption_cast_one_vote():
+    angle = 0.62
+    full = OcrLabel("Maragua Station", 300, 220, 180, 18, 98, angle)
+    part = replace(
+        full,
+        text="Maragua",
+        width=62,
+        x=full.x - 60 * np.cos(angle),
+        y=full.y - 60 * np.sin(angle),
+    )
+    other = replace(part, y=part.y + 27)
+    labels = [part, full, other, replace(full, text="Maragva Staton", width=155)]
+    associations = [
+        alignment.Association(i, l, l.text, 0, 0, "town", 1, True) for i, l in enumerate(labels)
+    ]
+    mapped = alignment._line_votes(associations)
+    assert mapped[0].vote_id == mapped[1].box == mapped[3].vote_id
+    assert mapped[2].vote_id is None
+    assert [m.box for m in mapped] == list(range(4))
+    assert [m.label for m in mapped] == labels
+
+
+@pytest.mark.parametrize("paper,ink", [(235, 30), (30, 235)])
+def test_partial_word_only_confirms_a_predicted_dot_even_under_crossing_ink(paper, ink):
+    import cv2
+
+    frame, labels, _, _ = mixed_markers()
+    frame.fill(paper)
+    labels[0] = replace(labels[0], text="Verno")
+    for i, label in enumerate(labels):
+        x = int(label.x)
+        y = int(label.y) + (16 if i % 2 else -13)
+        frame[y - 2 : y + 3, x - 1 : x + 2] = ink
+        frame[y - 1 : y + 2, x - 2 : x + 3] = ink
+        cv2.line(frame, (x - 9, y - 5), (x + 5, y + 3), (ink,) * 3, 2)
+    fit = sites.joint_markers(frame, labels, None, 4, recovering=True)
+    assert fit and fit.automatic
+    assert fit.result.transform.source == "landmark-symbol-consensus"
+    controls = {p.label.text: p.geocode.display_name for p in fit.result.control_points}
+    assert controls["Verno"] == "Vernon Mall"
+    assert not sites.joint_markers(frame, labels[1:] * 2, None, 4, recovering=True)
+    unrelated = [replace(labels[0], text="Mountain"), *labels[1:]]
+    assert not sites.joint_markers(frame, unrelated, None, 4, recovering=True)
+    x = int(labels[0].x)
+    frame[:, x - 20 : x + 20] = paper
+    assert not sites.joint_markers(frame, labels, None, 4, recovering=True)
+
+
+def test_omitted_unicode_glyphs_need_separate_verification():
+    from map_boundary_builder.alignment import native
+
+    names = native.Gazetteer("đongngac\tĐông Ngạc\t10578000\t2107500\t1000\tVN.01\ttown\n".encode())
+    # The exact lookup must never report a folded fragment as a full match.
+    assert names.lookup(["ongngac"], False) == []
+    assert names.lookup(["ongngac"], True, False) == []
+    found = names.lookup(["ongngac"], True, True)
+    assert len(found) == 1 and found[0][-1] > 0 and found[0][2] == "Đông Ngạc"
+    assert not names.lookup(["ovgngac"], True, True)
+    assert not names.local("ongngac", 105.78, 21.075, 500)
+    nearby = names.local("ongngac", 105.78, 21.075, 500, fragments=True)
+    assert len(nearby) == 1 and nearby[0][-1] > 0
+    assert not names.local("ongngac", 105.79, 21.075, 500, fragments=True)
+
+
+def test_close_residuals_can_still_hide_displaced_label_centers():
+    frame = np.full((720, 960, 3), 235, np.uint8)
+    names = ("Ratmalana", "Kottawa", "Kirilapone", "Battaramulla South")
+
+    def match(places):
+        labels = [
+            OcrLabel(name, x, y, 10 * len(name), 19, 96)
+            for name, (x, y) in zip(names, places, strict=True)
+        ]
+        return sites.public_fit(frame, labels, minimum=4, recovering=True)
+
+    reliable = match([(218.41, 549.53), (703.1, 349.94), (222.07, 258.53), (409.72, 131.64)])
+    assert reliable and reliable.automatic
+    assert reliable.result.transform.city == "Maharagama"
+    displaced = match([(230.14, 561.89), (713.71, 328.01), (208.72, 269.53), (397.8, 124.15)])
+    assert displaced and not displaced.automatic
+    assert displaced.result.supported_radius_px is None

@@ -312,8 +312,7 @@ std::vector<Dot> dots(const Bytes& image, const std::vector<std::array<double, 5
             signal[i] = dark ? tone[i] <= threshold : tone[i] >= threshold;
         Regions cells(signal, w, h);
         std::vector<std::pair<double, Dot>> choices;
-        auto consider = [&](Rect r, double size, bool joined) {
-            double u = (r.x0 + r.x1 - 1) * .5, v = (r.y0 + r.y1 - 1) * .5;
+        auto distance = [&](double u, double v) {
             double x = u + a - cx, y = v + b - cy;
             double dx = std::abs(x * c + y * s), dy = std::abs(y * c - x * s);
             // A rotated detector box includes padding above the actual
@@ -321,8 +320,13 @@ std::vector<Dot> dots(const Bytes& image, const std::vector<std::array<double, 5
             // Ignore punctuation and dots over letters along the baseline.
             const bool centered = dx < .28 * height && dy > .23 * height;
             if (dx < .48 * width && dy < .45 * height && !centered)
-                return;
-            double gap = std::min(std::hypot(dx, dy), std::hypot(.5 * width - dx, dy));
+                return 2. * height;
+            double across = std::min(dx, std::abs(.5 * width - dx));
+            return std::sqrt(across * across + dy * dy);
+        };
+        auto consider = [&](Rect r, double size, bool joined) {
+            double u = (r.x0 + r.x1 - 1) * .5, v = (r.y0 + r.y1 - 1) * .5;
+            double gap = distance(u, v);
             if (gap > 1.6 * height)
                 return;
             // A matching dot has paper around it. Glyphs and road
@@ -338,7 +342,8 @@ std::vector<Dot> dots(const Bytes& image, const std::vector<std::array<double, 5
                 }
             if (!count || outside > (joined ? .24 : .18) * count)
                 return;
-            choices.push_back({gap / height + double(outside) / count + (joined ? .2 : 0),
+            choices.push_back({gap / height + double(outside) / count + (joined ? .2 : 0) +
+                                   .55 * std::abs(r.width() - r.height()) / size,
                                Dot{double(n), u + a, v + b, size, double(tone[int(v) * w + int(u)])}});
         };
         for (size_t id = 1; id < cells.parts.size(); ++id) {
@@ -363,9 +368,75 @@ std::vector<Dot> dots(const Bytes& image, const std::vector<std::array<double, 5
                     consider(disk, disk.width(), true);
             }
         }
+
+        // Where a glyph overlaps a mark the two may be a single component.
+        // Check for an ink core surrounded by a ring of paper, allowing
+        // part of the ring to run under a thin stroke. Test the local
+        // contrast because most marks are only a few pixels wide.
+        int max_radius = std::clamp(int(.3 * height), 2, 9);
+        for (int y = 4; y + 4 < h; ++y)
+            for (int x = 4; x + 4 < w; ++x) {
+                int i = y * w + x;
+                if (!signal[i])
+                    continue;
+                int center = tone[i];
+                if (std::abs(center - threshold) < 24)
+                    continue;
+                int sign = dark ? 1 : -1;
+                auto same = [&](int v) { return sign * (tone[v] - center) < 92; };
+                if (!same(i - 1) || !same(i + 1) || !same(i - w) || !same(i + w))
+                    continue;
+                if (!(same(i - 1 - w) && same(i + 1 - w) && same(i - 1 + w) && same(i + 1 + w)))
+                    continue;
+                double gap = distance(x, y);
+                if (gap > 1.6 * height)
+                    continue;
+                int maxr = std::min({max_radius, x - 2, w - x - 3, y - 2, h - y - 3});
+                for (int r = 2; r <= maxr; ++r) {
+                    int reach = r + 2;
+                    // Reject straight strokes before measuring the whole disk.
+                    int edge = (!same(i + reach)) + (!same(i - reach)) + (!same(i + w * reach)) +
+                               (!same(i - w * reach));
+                    if (edge < 2)
+                        continue;
+                    int full = 0, inside = 0, ring = 0, light = 0, outside = 0;
+                    for (int dy = -reach; dy <= reach; ++dy)
+                        for (int dx = -reach; dx <= reach; ++dx) {
+                            int d = dx * dx + dy * dy;
+                            int v = i + dx + w * dy;
+                            if (d <= (r * r + r)) {
+                                ++full;
+                                inside += same(v);
+                            } else if (d <= reach * reach) {
+                                ++ring;
+                                int diff = sign * (tone[v] - center);
+                                light += diff >= 94;
+                                outside += std::clamp(diff, 0, 160);
+                            }
+                        }
+                    if (inside < full * .85 || light < ring * .57 || outside < ring * 78)
+                        continue;
+                    double cost = gap / height + .11 + (1. - double(inside) / full) * 2 +
+                                  (1. - double(outside) / (160 * ring));
+                    choices.push_back({cost, Dot{double(n), double(a + x), double(b + y),
+                                                 double(2 * r + 1), double(center)}});
+                }
+            }
         std::sort(choices.begin(), choices.end());
-        for (size_t i = 0; i < std::min<size_t>(3, choices.size()); ++i)
-            found.push_back(choices[i].second);
+        const auto start = found.size();
+        for (const auto& [score, dot] : choices) {
+            bool repeat = false;
+            for (size_t j = start; j < found.size(); ++j) {
+                if (std::hypot(dot[1] - found[j][1], dot[2] - found[j][2]) <
+                        .58 * std::min(dot[3], found[j][3]) &&
+                    std::abs(dot[3] - found[j][3]) < .25 * std::max(dot[3], found[j][3]))
+                    repeat = true;
+            }
+            if (!repeat)
+                found.push_back(dot);
+            if (found.size() >= start + 4)
+                break;
+        }
     }
     return found;
 }

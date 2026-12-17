@@ -378,6 +378,17 @@ def render_micro(path, scene, negative, style):
     im.save(path, quality=rng.randint(39, 72))
 
 
+def corner_error(t, center, gain, width, height):
+    """Worst pixel-equivalent displacement from an independent reference camera."""
+    distances = []
+    for x in (0, width):
+        for y in (0, height):
+            observed = complex(*lonlat_to_mercator(*pixel_to_lonlat(x, y, width, height, t)))
+            expected = center + gain * complex(x - width / 2, height / 2 - y)
+            distances.append(abs(observed - expected) / abs(gain))
+    return max(distances)
+
+
 def evaluate(path, scene, negative, font_path=None, style="standard", turn=0):
     name, country, center, gain, rows, seed = scene
     if style == "standard":
@@ -402,14 +413,7 @@ def evaluate(path, scene, negative, font_path=None, style="standard", turn=0):
     exported = result.status == "complete" and result.geojson is not None
     error = None
     if exported:
-        t = result.georeference.transform
-        distances = []
-        for x in (0, width):
-            for y in (0, height):
-                observed = complex(*lonlat_to_mercator(*pixel_to_lonlat(x, y, width, height, t)))
-                expected = center + gain * complex(x - width / 2, height / 2 - y)
-                distances.append(abs(observed - expected) / abs(gain))
-        error = round(max(distances), 2)
+        error = round(corner_error(result.georeference.transform, center, gain, width, height), 2)
     passed = (not exported) if negative else exported and error <= 0.05 * WIDTH
     georef = result.summary.get("georeference") or {}
     known = {re.sub(r"\W", "", label.text).lower() for label in result.labels}

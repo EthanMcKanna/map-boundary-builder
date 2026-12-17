@@ -10,7 +10,7 @@ import gzip
 import re
 import unicodedata
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import atan2, cos, hypot, log1p, pi, sin
 from pathlib import Path
 from typing import NamedTuple
@@ -125,6 +125,9 @@ class Association(NamedTuple):
     weight: float
     exact: bool
     region: str = ""
+    # Distinct OCR crops of one line can have different candidate
+    # counts. Keep the original reading for ranking but share one vote.
+    vote_id: int | None = None
 
     @property
     def world(self):
@@ -283,8 +286,11 @@ def associations(labels, city=None, *, fuzzy=True, anchored=False, marked=False,
         # unless an independent street camera will verify the observation.
         errors = fuzzy and source != "aliases" and (source != "neighborhoods" or anchored)
         query = names if source != "aliases" else [s if _logographic(s) else "" for s in names]
+        # A common district name can occur in hundreds of cities. During
+        # recovery an independently verified layout can disambiguate them.
+        limit = 256 if anchored and len(tokens) <= (24 if marked else 16) else 48
         for j, target, name, lon, lat, pop, region, kind, cost in table(source).lookup(
-            query, errors, anchored
+            query, errors, anchored, max_hits=limit
         ):
             i, token = tokens[j]
             label = labels[i]
@@ -307,7 +313,14 @@ def associations(labels, city=None, *, fuzzy=True, anchored=False, marked=False,
                 weight *= 0.85
             if kind in _ROAD_TYPES:
                 weight *= 0.62
-            identity = i, target, round(lon, 3), round(lat, 3)
+            # Rounding to a city block can merge the gazetteer's
+            # neighbourhood and town centroids. A pin at close zoom
+            # can distinguish them, so let the geometry resolve both.
+            identity = (
+                (i, target, lon, lat)
+                if marked and anchored
+                else (i, target, round(lon, 3), round(lat, 3))
+            )
             candidates.setdefault(
                 identity, Association(i, label, name, lon, lat, kind, weight, cost == 0, region)
             )
@@ -375,7 +388,7 @@ def solve(matches, w, h, radius, *, scales=(0.25, 4500.0), angle=pi, reflected=F
             w - 1 - m.label.x if reflected else m.label.x,
             m.label.y,
             *m.world,
-            m.box,
+            m.box if m.vote_id is None else m.vote_id,
             names.setdefault(key(m.name), len(names)),
             m.weight / (1 + 0.16 * log1p(counts[m.box] - 1)),
         )
@@ -431,7 +444,11 @@ def _named_center(labels, support, center, span):
     # infer a country across a border without evidence on that side.
     if span <= 420000:
         nearest = table("places").nearby(*mercator_to_lonlat(*center))
-        countries = {m.region.partition(".")[0] for m in support if "." in m.region}
+        countries = {
+            m.region.partition(".")[0]
+            for m in support
+            if "." in m.region and not m.region.startswith(".")
+        }
         if nearest and (not countries or nearest[6].partition(".")[0] in countries):
             _, _, name, lon, lat, pop, _, _, _ = nearest
             x, y = lonlat_to_mercator(lon, lat)
@@ -560,6 +577,202 @@ def _misplaced_neighbors(matches, support, camera, w, h, radius, *, bounded=Fals
     return False
 
 
+def _caption_anchors(solution, support, matches, w, h):
+    """Infer a common gap between labels and the places they identify.
+
+    Each line may be set above or below its anchor. There are at most
+    62 signed layouts to check. For each one, remove the best translation,
+    rotation and scale, then solve for a single displacement per unit of
+    type height. Four-name solutions need broad coverage in both axes
+    and a particularly large reduction in residuals to be credible.
+    """
+    n = len(support)
+    short, diagonal = min(w, h), hypot(w, h)
+    if n == 4 and (solution.amplification >= 1.43 or solution.minor < 0.14 * short):
+        return None
+    if not (
+        4 <= n <= 6
+        and 0.006 * short < solution.p90 < 0.037 * short
+        and solution.major >= 0.15 * short
+        and solution.minor >= 0.055 * short
+        and solution.scale * diagonal <= 250_000
+        and all(m.exact and m.kind not in _ROAD_TYPES and m.label.confidence >= 76 for m in support)
+    ):
+        return None
+    heights = np.array([m.label.height for m in support])
+    if heights.min() <= 0 or heights.max() > min(1.85 * heights.min(), 0.06 * short):
+        return None
+
+    world = np.array([complex(*m.world) for m in support])
+    world -= world.mean()
+    spread = np.vdot(world, world).real
+    if spread <= 1e-6:
+        return None
+
+    def residuals(points):
+        gain = (points @ world.conj()) / spread
+        return points - points.mean(axis=-1, keepdims=True) - gain[..., None] * world
+
+    pixels = np.array([complex(m.label.x, -m.label.y) for m in support])
+    angles = np.array([m.label.angle for m in support])
+    normals = 1j * np.exp(-1j * angles)
+    signs = 2 * ((np.arange(1, (1 << n) - 1)[:, None] >> np.arange(n)) & 1) - 1
+    shifts = signs * normals * heights
+    basis = residuals(shifts)
+    errors = residuals(pixels)
+    energy = np.sum(np.abs(basis) ** 2, axis=1)
+    gap = (basis.conj() @ errors).real / np.maximum(energy, 1e-6)
+    adjusted = errors - gap[:, None] * basis
+    worst = np.max(np.abs(adjusted), axis=1)
+    valid = (gap >= 0.39) & (gap <= 1.1) & (energy > n * heights.mean() ** 2 * 0.26)
+    best, other = np.argsort(np.where(valid, worst, np.inf))[:2]
+    if (
+        not valid[best]
+        or worst[best] > (0.0040 if n > 4 else 0.0026) * short
+        or (n == 4 and (worst[best] > 0.175 * solution.p90 or gap[best] < 0.48 or gap[best] > 0.93))
+        or (valid[other] and worst[other] < worst[best] + 0.0045 * short)
+    ):
+        return None
+
+    # Leave each name out in turn. Evaluate its predicted gap and centre
+    # analytically using the diagonal entries of the projection matrix.
+    weight = 1 - 1 / n - abs(world) ** 2 / spread
+    if np.min(weight) <= (0.097 if n > 4 else 0.19):
+        return None
+    axis, miss = basis[best], adjusted[best]
+    remaining = energy[best] - abs(axis) ** 2 / weight
+    if remaining.min() < 0.22 * heights.mean() ** 2:
+        return None
+    change = -(axis.conj() * miss).real / (weight * remaining)
+    if (
+        np.max(abs(change)) > (0.18 if n > 4 else 0.13)
+        or np.max(abs(miss - change * axis) / weight) > (0.012 if n > 4 else 0.007) * short
+    ):
+        return None
+    if _misplaced_neighbors(matches, support, solution, w, h, 0.034 * diagonal, bounded=True):
+        return None
+
+    shifted = list(matches)
+    for j, xy in zip(solution.ids, pixels - gap[best] * shifts[best]):
+        m = matches[j]
+        shifted[j] = m._replace(label=replace(m.label, x=float(xy.real), y=float(-xy.imag)))
+    found = solve(shifted, w, h, 0.008 * short, scales=(0.25, 640), angle=0.36)
+    if not found or set(found[0].ids) != set(solution.ids):
+        return None
+    result = found[0]
+    nearby = [shifted[i] for i in result.ids]
+    if (
+        result.amplification > (2.15 if n > 4 else 1.43)
+        or result.uncertainty > (0.008 if n > 4 else 0.005) * short
+        or not stable_projection(result, nearby, w, h)
+    ):
+        return None
+    if any(
+        len(m.ids) >= n
+        and m.score >= solution.score * 0.9
+        and m.p90 <= solution.p90 + 0.003 * short
+        for m in solve(matches, w, h, 0.034 * diagonal, reflected=True)
+    ):
+        return None
+    return result, nearby, shifted
+
+
+def _type_residual(support, short):
+    """Score placement along the label baselines separately from vertical offsets."""
+    n = len(support)
+    world = np.array([complex(*m.world) for m in support])
+    world -= world.mean()
+    size = np.linalg.norm(world)
+    if size < 1e-6:
+        return float("inf")
+    world /= size
+    angle = np.exp(1j * np.array([m.label.angle for m in support]))
+    pixels = np.array([complex(m.label.x, -m.label.y) for m in support])
+    scale = np.clip([m.label.height for m in support], 0.017 * short, 0.035 * short)
+    # A name is often set above or below the place it describes. The
+    # centre along the line is a tighter constraint than its baseline.
+    unit = angle / scale
+    b = unit * (pixels - pixels.mean())
+    z = unit * world
+    a = np.column_stack((unit, 1j * unit, z, 1j * z))
+    x = np.vstack((a.real, a.imag / 3))
+    y = np.concatenate((b.real, b.imag / 3))
+    beta = np.linalg.lstsq(x, y, rcond=None)[0]
+    return float(np.linalg.norm(x @ beta - y) / n**0.5)
+
+
+def _precise_captions(s, support, matches, w, h, radius):
+    """Check a sparse set of closely centred labels in both orientations."""
+    n = len(support)
+    short = min(w, h)
+    # Flanking controls tolerate more text offset than a cluster at
+    # one side of the image. Limit its amplification at all four corners.
+    distributed = s.amplification < 1.5
+    return (
+        4 <= n <= 6
+        and sum(m.exact for m in support) >= max(3, n - 1)
+        and s.minor >= max(0.012 * short, 3.3 * s.p90)
+        and s.major > 0.14 * short
+        and s.p90 < (0.008 if distributed else 0.007) * short
+        and s.omission <= (0.016 if distributed else 0.014) * short
+        and s.uncertainty <= 0.013 * short
+        and s.scale * hypot(w, h) <= 300_000
+        and min(m.label.confidence for m in support) >= 68
+        and stable_projection(s, support, w, h)
+        and not _misplaced_neighbors(matches, support, s, w, h, radius, bounded=True)
+        and not any(
+            len(m.ids) >= n and m.p90 < max(0.015 * short, 2 * s.p90) and m.score >= 0.9 * s.score
+            for m in solve(matches, w, h, radius, reflected=True)
+        )
+    )
+
+
+def _ambiguous_sites(s, support, matches, short):
+    # Parks, facilities and surrounding districts can share names. Check
+    # for alternative controls about one caption away from each inlier.
+    # One such name leaves an independent triangle. Two leave only a pair.
+    disputed = 0
+    for ref in support:
+        if any(
+            m.box == ref.box
+            and m.exact
+            and 0.018 * short * s.scale
+            < abs(complex(*m.world) - complex(*ref.world))
+            < 0.055 * short * s.scale
+            for m in matches
+        ):
+            disputed += 1
+    return disputed >= 2
+
+
+def _line_votes(matches):
+    """A phrase and a word cut out of it represent one printed position."""
+    lines = {m.box: m.label for m in matches}
+    if not 2 <= len(lines) <= 80:
+        return matches
+    groups = {}
+    kept = []
+    for box, label in sorted(lines.items(), key=lambda r: -r[1].width):
+        word = key(label.text)
+        for i, other, token, c, sine in kept:
+            height = max(label.height, other.height)
+            dx, dy = label.x - other.x, label.y - other.y
+            along = abs(dx * c + dy * sine)
+            across = abs(dy * c - dx * sine)
+            # Whole-line and narrow word crops, including different OCR
+            # readings. They may still compete for the same vote.
+            if across < 0.65 * height and (
+                along < 0.3 * other.width or (word in token and along < 0.5 * other.width)
+            ):
+                groups[box] = i
+                break
+        else:
+            kept.append((box, label, word, cos(label.angle), sin(label.angle)))
+    if not groups:
+        return matches
+    return [m._replace(vote_id=groups[m.box]) if m.box in groups else m for m in matches]
+
+
 def match_places(
     labels,
     w,
@@ -578,6 +791,8 @@ def match_places(
         minimum = max(minimum, 4)
         recovering = True
     matches = associations(labels, city, anchored=recovering, villages=villages) + list(extra)
+    if extra:
+        matches = _line_votes(matches)
     if villages and not any(m.kind == "village" for m in matches):
         return None
     short = min(w, h)
@@ -636,10 +851,13 @@ def match_places(
             ):
                 street_hints.append(placement(s, matches, city or "", "street-hint", False, 0))
                 break
+    # Consider a narrow corridor only during site recovery, where
+    # the precise caption check below also tests the opposite orientation.
+    floor = 0.012 if recovering and extra and not villages else 0.022
     solutions = [
         s
         for s in solutions
-        if s.minor >= 0.022 * short
+        if s.minor >= floor * short
         and s.omission < 0.16 * short
         and (len(s.ids) > 3 or s.uncertainty < 0.05 * short)
     ]
@@ -657,7 +875,12 @@ def match_places(
     ):
         return None
     relative = s.uncertainty / short
-    if n < max(3, minimum) or s.major < 0.11 * short or s.minor < 0.022 * short or s.omission > 0.16 * short:
+    if (
+        n < max(3, minimum)
+        or s.major < 0.11 * short
+        or s.minor < floor * short
+        or s.omission > 0.16 * short
+    ):
         return None
     if len(solutions) > 1 and solutions[1].score >= 0.9 * s.score and len(solutions[1].ids) >= n - 1:
         return None
@@ -716,7 +939,18 @@ def match_places(
     )
     if villages:
         automatic &= exact >= min(4, n) and relative <= 0.035 and s.p90 < 0.030 * short
-    if sparse_sites and automatic:
+    precise = inferred = False
+    if sparse_sites and sites and automatic and recovering and not villages and not streets:
+        moved = _caption_anchors(s, support, matches, w, h) if n > sites else None
+        if moved:
+            inferred = precise = True
+            s, support, matches = moved
+            relative = s.uncertainty / short
+        else:
+            precise = _precise_captions(s, support, matches, w, h, radius)
+    if s.minor < 0.022 * short and not precise:
+        return None
+    if sparse_sites and automatic and not precise:
         automatic = (
             (
                 exact >= max(3, n - 1)
@@ -733,10 +967,29 @@ def match_places(
             and s.minor >= 0.04 * short
             and stable_projection(s, support, w, h)
         )
+    if (
+        sparse_sites
+        and sites
+        and automatic
+        and 4 <= n <= 6
+        and not villages
+        and _type_residual(support, short)
+        > min(
+            0.105 if inferred else 0.073, (0.194 if n >= 5 else 0.126) / max(1.0, s.amplification)
+        )
+    ):
+        automatic = False
     # Bound the amplification of caption offsets. Solve the leverage
     # equation in fit.cpp for the maximum supported radius. If even one
     # image corner exceeds it, require a check of the actual vertices.
     limit = 1.5 if sparse_sites else 2.5
+    if precise:
+        # A centre error of r pixels per observation can move a corner by
+        # at most r*sqrt(n)*amplification in the linear least-squares fit.
+        # Estimate r from type size with a floor for observed omissions.
+        type_size = (sum(m.label.height**2 for m in support) / n) ** 0.5
+        error = max(0.009 * short, 0.46 * type_size, 1.1 * s.omission)
+        limit = max(limit, min(2.35, 0.055 * short / (error * n**0.5)))
     supported = None
     if automatic and n <= 6 and s.amplification > limit and (sparse_sites or relative > 0.012):
         if (extra and not sparse_sites) or _misplaced_neighbors(
@@ -745,11 +998,24 @@ def match_places(
             automatic = False
         else:
             supported = (n * limit**2 - 1) ** 0.5 * hypot(s.major, s.minor)
+    if (
+        sparse_sites
+        and sites
+        and n <= 4
+        and automatic
+        and relative > 0.006
+        and _ambiguous_sites(s, support, matches, short)
+    ):
+        automatic = False
+        supported = None
     x, y = s.center(w, h)
     if max(abs(x), abs(y), abs(s.tx), abs(s.ty)) > 20_037_508:
         return None
     name, basis = (city, "city_hint") if city else _named_center(labels, support, (x, y), s.scale * diagonal)
     confidence = min(0.98, 0.79 + 0.022 * n - 1.9 * relative - 0.015 * (n - exact))
+    source = "caption-offset-consensus" if inferred else "place-consensus"
+    if inferred:
+        confidence = min(0.86, confidence)
     return placement(
-        s, matches, name, "place-consensus", automatic, confidence, city_basis=basis, radius=supported
+        s, matches, name, source, automatic, confidence, city_basis=basis, radius=supported
     )

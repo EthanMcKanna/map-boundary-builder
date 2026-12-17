@@ -22,7 +22,10 @@ alternate spellings of the same feature.
 | neighborhoods.tsv.gz | 174,847 | Populated-place sections (PPLX) |
 | villages.tsv.gz | 287,312 | Inhabited places below 500 residents (PPL and PPLL) absent from cities500 |
 | qualifiers.tsv.gz | 4,117 | Country and first-level administrative names and codes |
-| public_sites.tsv.gz | 293,686 | Selected parks, stations, airports, universities and other landmarks |
+| public_sites.tsv.gz | 293,701 | Selected parks, stations, airports, universities and other landmarks |
+
+Fifteen landmark entries lack a country code. Their coordinates can still
+corroborate a placement. They never supply a country hint.
 
 These are the input SHA-256 digests for the snapshot downloaded on
 December 16, 2026. GeoNames publishes changing files. Keep these source

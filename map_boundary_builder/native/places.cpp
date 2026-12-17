@@ -28,6 +28,51 @@ int number(std::string_view s) {
     return value;
 }
 
+// If an OCR alphabet is missing a character, its entire UTF-8 sequence
+// may be absent. The rest of the name must match literally.
+bool dropped_glyphs(std::string_view key, std::string_view name) {
+    if (name.size() <= key.size() || name.size() > key.size() + 8)
+        return false;
+    size_t j = 0, skipped = 0;
+    for (unsigned char c : name) {
+        if (c >= 128) {
+            if ((c & 0xc0) != 0x80)
+                ++skipped;
+        } else if (j == key.size() || key[j++] != c)
+            return false;
+    }
+    return j == key.size() && skipped <= 2;
+}
+
+// A second line may cross the middle or one end of a caption. Compare
+// only the visible runs of ASCII letters. This test is reserved for a
+// symbol whose position has already been predicted from three others.
+bool partial_name(std::string_view key, std::string_view name) {
+    if (name.size() < 5 || name.size() > 48)
+        return false;
+    auto ascii = [](unsigned char c) { return c < 128; };
+    if (!std::all_of(key.begin(), key.end(), ascii))
+        return false;
+    if (!std::all_of(name.begin(), name.end(), ascii))
+        return dropped_glyphs(key, name);
+
+    // Use a single row of the longest common substring table.
+    size_t run = 0, row[49] = {};
+    for (char c : key) {
+        for (size_t j = name.size(); j; --j) {
+            row[j] = name[j - 1] == c ? row[j - 1] + 1 : 0;
+            run = std::max(run, row[j]);
+        }
+    }
+    size_t head = 0, tail = 0, shorter = std::min(key.size(), name.size());
+    while (head < shorter && key[head] == name[head])
+        ++head;
+    while (head + tail < shorter && key[key.size() - tail - 1] == name[name.size() - tail - 1])
+        ++tail;
+    size_t letters = std::max(run, head + tail);
+    return (run >= 4 || letters >= 5) && letters >= .43 * name.size() && letters >= .36 * key.size();
+}
+
 float substitution(char a, char b) {
     if (a == b)
         return 0;
@@ -264,9 +309,10 @@ std::optional<Place> Gazetteer::nearby(double lon, double lat) const {
 // should be. Restrict spelling comparisons to its geographic window.
 // "radius" is in projected metres, so the longitude bound also provides
 // a conservative bound on latitude at every supported zoom.
-std::vector<Hit> Gazetteer::local(std::string_view key, double lon, double lat, double radius) const {
+std::vector<Hit> Gazetteer::local(std::string_view key, double lon, double lat, double radius,
+                                  bool fragments) const {
     if (!(std::abs(lon) <= 180 && std::abs(lat) < 85.051129 && radius > 0 && radius <= 15000) ||
-        key.size() < 5 || key.size() > 48)
+        key.size() < (fragments ? 4 : 5) || key.size() > 48)
         return {};
     double delta = radius / 111319.49079327357;
     const int lo = int((lat - delta + 90) * 2), hi = int((lat + delta + 90) * 2);
@@ -279,6 +325,8 @@ std::vector<Hit> Gazetteer::local(std::string_view key, double lon, double lat, 
             std::string_view name(pool.data() + e.offset, e.key_length);
             float max_cost = std::min(5.f, .40f * std::min(key.size(), name.size()));
             float d = distance(key, name, max_cost);
+            if (fragments && d > max_cost && partial_name(key, name))
+                d = std::min(max_cost, float(name.size() * .24));
             if (d <= max_cost)
                 out.push_back({id, d});
             if (out.size() > 16)
@@ -318,6 +366,8 @@ std::vector<Hit> Gazetteer::find(std::string_view key, bool approximate, bool an
             continue;
         }
         float cost = distance(key, word, limit);
+        if (limit && anchored && cost > limit && dropped_glyphs(key, word))
+            cost = limit;
         if (cost <= limit)
             result.push_back({i, cost});
     }

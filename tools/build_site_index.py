@@ -40,19 +40,23 @@ FEATURES = frozenset(
 )
 
 
-def public_sites(archive):
+def public_sites(archive, *, require_country=True):
     with ZipFile(archive) as data, data.open("allCountries.txt") as src:
         for line in src:
             if b"\tS\t" not in line and b"\tL\tPRK\t" not in line:
                 continue
             fields = line.decode("utf8").split("\t")
-            if fields[7] not in FEATURES or not fields[8] or abs(float(fields[4])) >= 85:
+            if (
+                fields[7] not in FEATURES
+                or (require_country and not fields[8])
+                or abs(float(fields[4])) >= 85
+            ):
                 continue
             yield fields[1], fields[2], float(fields[5]), float(fields[4]), fields[8] + "." + fields[10]
 
 
 def spellings(archive):
-    for name, alias, lon, lat, region in public_sites(archive):
+    for name, alias, lon, lat, region in public_sites(archive, require_country=False):
         for token in {key(name), key(alias)}:
             if 5 <= len(token.encode()) <= 80:
                 yield token, name, lon, lat, 0, region, "landmark"

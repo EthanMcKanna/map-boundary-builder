@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import re
+import unicodedata
 from collections import defaultdict
 from dataclasses import replace
 from math import hypot, pi
@@ -422,15 +423,32 @@ def _consistent(a, b, w, h):
 def _verified_marks(s, symbols, styles, w, h, needed):
     """Measure each symbol once, and check the entire implied map extent."""
     short = min(w, h)
-    if (
-        len(s.ids) < needed
-        or s.omission > 0.018 * short
-        or s.minor < max(0.015 * short, 8 * s.p90, 5 * s.omission)
-    ):
+    if len(s.ids) < needed or s.omission > 0.018 * short:
         return None
     observations = np.array([styles[j] for j in s.ids])
     size, _ = np.median(observations, axis=0)
-    if s.minor < 0.035 * short and (s.minor < 2 * size or s.omission > 0.5 * size):
+    # A corridor can be much narrower than the footprint of the map.
+    # Require separation relative to actual disk size and to fit noise.
+    narrow = s.minor < max(0.009 * short, 8 * s.p90, 5 * s.omission, 1.5 * size)
+    if narrow:
+        # Along a narrow corridor the two orientations look similar.
+        # Require precise, exact matches and reject a credible mirror
+        # even when all labels have already voted.
+        if (
+            s.minor < max(0.0042 * short, 4.5 * s.p90, 2.8 * s.omission, 0.70 * size)
+            or s.major < 0.195 * short
+            or s.p90 > 0.16 * size
+            or not all(symbols[j].exact for j in s.ids)
+        ):
+            return None
+        if any(
+            len(other.ids) >= len(s.ids) and other.score >= s.score * 0.90
+            for other in solve(symbols, w, h, max(size, 0.007 * short), reflected=True)
+        ):
+            return None
+    elif s.minor < 0.035 * short and (
+        s.omission > 0.5 * size or (s.minor < 0.015 * short and s.major < 0.16 * short)
+    ):
         return None
     if np.max(abs(observations[:, 0] - size)) > size * 0.4 or np.ptp(observations[:, 1]) > 85:
         return None
@@ -441,6 +459,76 @@ def _verified_marks(s, symbols, styles, w, h, needed):
     if any(abs(p - q) < size * 1.5 for j, p in enumerate(points) for q in points[:j]):
         return None
     return (support, size) if stable_projection(s, support, w, h) else None
+
+
+def _predicted_symbols(fits, symbols, labels, boxes, dots, by_box, w, h, radius):
+    """Look up obscured captions using a triangle of independent symbols.
+
+    The triangle alone cannot produce a location. It only narrows the
+    spelling search at another printed disk. Extra readings must still
+    pass the ordinary fit, including the leave-one-out and mirror checks.
+    """
+    s = fits[0]
+    short = min(w, h)
+    if (
+        len(s.ids) != 3
+        or s.uncertainty >= 0.006 * short
+        or s.p90 >= radius * 0.5
+        or s.major <= 0.12 * short
+        or s.minor
+        <= (0.006 if s.p90 < 0.0007 * short and s.omission < 0.0045 * short else 0.015) * short
+    ):
+        return
+    support = [symbols[k] for k in s.ids]
+    exact = sum(m.exact for m in support)
+    if exact < 2 or any(
+        other.score >= s.score * 0.9 and _change(other, s, w, h) > 0.04 * short
+        for other in fits[1:]
+    ):
+        return
+    used = {m.box for m in support}
+    origin, gain = complex(s.tx, s.ty), complex(s.real, s.imag)
+    limit = min(0.013 * short, max(radius, 2.5 * s.uncertainty)) * s.scale
+    for j, x, y, size, tone in dots:
+        i = boxes[int(j)]
+        if i in used or any(hypot(m.label.x - x, m.label.y - y) < 0.04 * short for m in support):
+            continue
+        label = labels[i]
+        token = key(label.text)
+        generic = token in landmarks._GENERIC
+        if not 4 <= len(token) <= 48 or token.isdecimal() or (generic and exact != 3):
+            continue
+        predicted = origin + gain * complex(x, -y)
+        if max(abs(predicted.real), abs(predicted.imag)) > 20_037_508:
+            continue
+        lon, lat = mercator_to_lonlat(predicted.real, predicted.imag)
+        for source in ("places", "neighborhoods", "public_sites"):
+            nearby = table(source).local(token, lon, lat, min(15000, limit), fragments=exact == 3)
+            for word, name, u, v, region, kind, cost in nearby:
+                position = complex(*lonlat_to_mercator(u, v))
+                if generic and (
+                    token != word or abs(position - predicted) > min(limit, 0.005 * short * s.scale)
+                ):
+                    continue
+                if not word or cost > min(5, 0.4 * len(word)) or abs(position - predicted) > limit:
+                    continue
+                if any(abs(complex(*m.world) - position) < 1 for m in by_box.get(i, ())):
+                    continue
+                # Even an exact spelling found by this location search
+                # is dependent evidence. It never adds an exact vote.
+                candidate = Association(
+                    i, label, name, u, v, kind, 0.6 / (1 + cost / len(word)), False, region
+                )
+                yield candidate, candidate._replace(label=replace(label, x=x, y=y)), (size, tone)
+
+
+def _plain_spelling(match):
+    """Recognize a missing non-ASCII letter only at a verified symbol."""
+    if match.exact:
+        return True
+    text = key(match.label.text)
+    plain = unicodedata.normalize("NFKD", match.name).encode("ascii", "ignore").decode()
+    return len(text) >= 5 and key(plain) == text
 
 
 def joint_markers(rgb, labels, city, minimum, *, extra=None, recovering=False, villages=False):
@@ -464,15 +552,25 @@ def joint_markers(rgb, labels, city, minimum, *, extra=None, recovering=False, v
     for m in matches:
         if m.kind not in _ROAD_TYPES and m.label.confidence >= 68:
             by_box[m.box].append(m)
-    if len(by_box) < needed:
+    recheck = recovering and not city and not villages and needed == 4 and len(labels) <= 64
+    if len(by_box) < (3 if recheck else needed):
         return None
     boxes = list(by_box)[:256]
+    if recheck:
+        boxes.extend(
+            i
+            for i, l in enumerate(labels)
+            if i not in by_box
+            and l.confidence >= 68
+            and 4 <= len(key(l.text)) <= 48
+            and not key(l.text).isdecimal()
+        )
     dots = native.dots(rgb, [labels[i].oriented_box for i in boxes])
     if len({(x, y) for _, x, y, _, _ in dots}) < needed:
         return None
     symbols, styles = [], []
     for i, x, y, size, tone in dots:
-        for m in by_box[boxes[int(i)]]:
+        for m in by_box.get(boxes[int(i)], ()):
             symbols.append(m._replace(label=replace(m.label, x=x, y=y)))
             styles.append((size, tone))
     h, w = rgb.shape[:2]
@@ -481,6 +579,19 @@ def joint_markers(rgb, labels, city, minimum, *, extra=None, recovering=False, v
     fits = solve(symbols, w, h, radius, scales=(0.25, 640), angle=pi if villages else 0.36)
     if not fits:
         return None
+    if recheck and len(fits[0].ids) == 3:
+        additions = list(
+            _predicted_symbols(fits, symbols, labels, boxes, dots, by_box, w, h, radius)
+        )
+        if not additions:
+            return None
+        for candidate, mark, style in additions:
+            matches.append(candidate)
+            symbols.append(mark)
+            styles.append(style)
+        fits = solve(symbols, w, h, radius, scales=(0.25, 640), angle=0.36)
+        if not fits:
+            return None
     s = fits[0]
     observations = _verified_marks(s, symbols, styles, w, h, needed)
     if observations is None:
@@ -495,11 +606,41 @@ def joint_markers(rgb, labels, city, minimum, *, extra=None, recovering=False, v
     # symbol lands inside its own radius. Still check contradictory regions.
     exact = sum(m.exact for m in support)
     precise = exact == len(support) and s.omission <= size * 0.5 and s.p90 <= size * 0.18 and span < 300_000
+    # Two readings with missing letters need proportionately stronger
+    # geometry. Every omitted point must land inside its observed disk.
+    corroborated = (
+        exact >= max(2, len(support) - 3)
+        and s.p90 < 0.17 * size
+        and s.omission < 0.45 * size
+        and span < 240_000
+        and s.minor > 0.026 * short
+        and s.major > 0.13 * short
+        and all(len(key(m.name)) >= 5 and m.label.confidence >= 74 for m in support if not m.exact)
+    )
+    # Integer centres introduce up to half a pixel on each axis.
+    rounding = 0.5 * hypot(1, 1) if exact == 4 and s.p90 < 0.17 * size else 0
+    # A relatively isolated point can move further on omission. Only
+    # allow this when the image corners are tightly constrained.
+    if rounding and s.uncertainty < 0.002 * short and s.minor > 0.05 * short:
+        rounding = max(rounding, 0.36 * size)
+    # Latin-only OCR sometimes drops an entire glyph. This evidence
+    # can only relax spelling checks when each omitted point still
+    # lands well inside its own disk. The reading remains inexact.
+    plain = all(_plain_spelling(m) for m in support)
     if (
-        exact < max(3, len(support) - 1)
-        # Four is the minimum. With so little redundancy, the other
-        # three points must predict each withheld point inside its disk.
-        or (len(support) == 4 and s.omission > 0.5 * size)
+        plain
+        and s.p90 < 0.15 * size
+        and s.omission < 0.3 * size
+        and s.uncertainty < 0.002 * short
+        and s.minor > 0.035 * short
+        and s.major > 0.15 * short
+        and span < 180000
+    ):
+        corroborated = True
+        precise = True
+    if (
+        (exact < max(3, len(support) - 1) and not corroborated)
+        or (len(support) == 4 and s.omission > 0.5 * size + rounding)
         or s.major < 0.11 * short
         or s.p90 > size * 0.65
         or s.uncertainty > 0.015 * short
@@ -781,6 +922,8 @@ def public_fit(rgb, labels, city=None, minimum=3, *, recovering=False):
         and result.residual_p90_m <= 0.033 * min(w, h) * pose.meters_per_pixel
     )
     source = "landmark-symbol-consensus" if pinned else "public-landmark-consensus"
+    if pose.source == "caption-offset-consensus":
+        source = pose.source
     camera = replace(pose, source=source, confidence=pose.confidence if verified else 0.4)
     result = replace(
         result, transform=camera, supported_radius_px=result.supported_radius_px if verified else None
