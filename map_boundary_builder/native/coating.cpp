@@ -203,7 +203,12 @@ Bytes focus(const Bytes& image, const Bytes& prior, const Bytes& mask, const Byt
                     auto& p = parts.parts[k];
                     keep[k] =
                         overlap[k] >= std::max({6., .18 * p.area, .00011 * n}) && p.area >= .00015 * n;
-                    if (keep[k] && p.area < .001 * n) {
+                    // An unrelated patch of terrain may nick the
+                    // original selection, then detach after interpolation.
+                    // Require some direct colour support when most of a
+                    // small component was outside the selected footprint.
+                    bool detached = p.area < .02 * n && overlap[k] < .50 * p.area;
+                    if (keep[k] && (p.area < .001 * n || detached)) {
                         int confirmed = 0;
                         int tolerance = std::clamp(pigment.delta(base) / 5, 5, 12);
                         Rect box = p.box;
@@ -211,7 +216,7 @@ Bytes focus(const Bytes& image, const Bytes& prior, const Bytes& mask, const Byt
                             for (int i = y * rgb.w + box.x0; i < y * rgb.w + box.x1; ++i)
                                 if (parts.label[i] == int(k))
                                     confirmed += Ink(rgb.data + 3 * i).delta(pigment) < tolerance;
-                        keep[k] = confirmed >= .14 * p.area;
+                        keep[k] = confirmed >= (p.area < .001 * n ? .14 : .06) * p.area;
                     }
                 }
                 for (int i = 0; i < n; ++i)

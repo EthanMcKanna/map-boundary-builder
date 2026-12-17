@@ -367,7 +367,7 @@ def _split_opening(prior, candidate, paper, paint):
     return prior - removed if removed.any() else None
 
 
-def reconstruct(image, prior, *, survey_rim=False, color=None):
+def reconstruct(image, prior, *, survey_rim=False, color=None, bordered=False):
     """Use local votes from quiet pixels, then interpolate across missing evidence."""
     short = min(prior.shape)
     count = cv2.countNonZero(prior)
@@ -393,10 +393,17 @@ def reconstruct(image, prior, *, survey_rim=False, color=None):
             dense = cv2.morphologyEx(prior, cv2.MORPH_CLOSE, np.ones((span, span), np.uint8))
             dense = cv2.erode(dense, np.ones((9, 9), np.uint8))
             sharp = cv2.compare(gradient, 134, cv2.CMP_GT)
-            if cv2.countNonZero(
-                cv2.bitwise_and(dense, sharp)
-            ) < count * 0.012 and not _missed_paint(image, prior, color, count):
-                return None
+            if cv2.countNonZero(cv2.bitwise_and(dense, sharp)) < count * 0.012:
+                # The stroke of a bordered proposal need not have the
+                # same colour as its fill. Measure the dominant tint
+                # before checking for a park interrupting the interior.
+                sample = color
+                if bordered:
+                    pair = native.surface_colors(image, prior)
+                    if pair is not None:
+                        sample = pair[1]
+                if not _missed_paint(image, prior, sample, count):
+                    return None
     # The hull is only a survey area. It lets us learn the appearance of
     # tinted parks missed in the first pass without imposing a convex zone.
     pieces = cv2.findContours(prior, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]

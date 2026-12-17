@@ -7,8 +7,10 @@ seen across the whole map. Never propose an exterior or a new hole here.
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from functools import cached_property
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import _boundary_native as native
 import cv2
@@ -17,6 +19,9 @@ import shapely
 from shapely.geometry import MultiPolygon, Polygon
 
 from .model_extract import load_onnx_session
+
+if TYPE_CHECKING:
+    from .proposals import Grid
 
 MODEL = Path(__file__).with_name("models") / "inclusions_v1.onnx"
 SIDE = 96
@@ -87,6 +92,65 @@ def _shapes(layer, low, high, origin, scale):
             yield shape
 
 
+def _chroma(colors):
+    # Four-level bins in the two chromatic directions. Ignore brightness
+    # differences from pavement, shading and white text.
+    r, g, b = colors.astype(np.int32).T
+    return (64 + (r - g) // 4) * 128 + 64 + (b - g) // 4
+
+
+@dataclass
+class _Surface:
+    grid: Grid
+    mask: np.ndarray
+    pair: tuple
+
+    @cached_property
+    def exposed(self):
+        bare = cv2.erode(1 - self.mask, np.ones((9, 9), np.uint8))
+        colors = self.grid.image[bare != 0]
+        return np.bincount(_chroma(colors), minlength=128**2) > 0.002 * len(colors)
+
+    def _colors(self, island):
+        grid = self.grid
+        ratio = np.array(grid.image.shape[1::-1]) / grid.source.shape[1::-1]
+        xy = (shapely.get_coordinates(island) - grid.window[:2] + 0.5) * ratio - 0.5
+        path = np.int32(np.rint(xy))
+        x, y, w, h = cv2.boundingRect(path)
+        x, y = max(x, 0), max(y, 0)
+        chip = grid.image[y : y + h, x : x + w]
+        mask = np.zeros(chip.shape[:2], np.uint8)
+        cv2.fillPoly(mask, [path], 1, offset=(-x, -y))
+        return chip[mask != 0]
+
+    def bare(self, island, contrary):
+        # A weak patch may have lost most of its chroma to JPEG and
+        # overprinting. Check the original samples before discarding it.
+        # A hue seen repeatedly on bare map can also come from a park.
+        colors = self._colors(island)
+        if len(colors) < 4:
+            return False
+        amount, cross = features(colors[None], *self.pair)[4:6, 0]
+        plausible = (amount + 0.5 > 0.18) & (np.abs(cross) < 0.10)
+        if np.mean(plausible) < 0.12 and np.median(amount + 0.5) < 0.18:
+            return True
+        # When some paint may have survived, require strong contrary
+        # evidence and an alternative explanation for the visible tint.
+        if not contrary:
+            return False
+        return np.mean(plausible & ~self.exposed[_chroma(colors)]) < 0.36
+
+    def terrain(self, island):
+        # A word printed on a different tint (e.g. a park) can show
+        # a convincing edge. Look for that tint in other unpainted
+        # areas. Purely occluded patches need to keep their estimate.
+        colors = self._colors(island)
+        if len(colors) < 4:
+            return False
+        _, cross = features(colors[None], *self.pair)[4:6, 0]
+        return np.mean((np.abs(cross) > 0.28) & self.exposed[_chroma(colors)]) > 0.40
+
+
 def _surfaces(grid, result):
     x, y, u, v = grid.window
     pixels = result.mask[y:v, x:u].view(np.uint8)
@@ -95,7 +159,7 @@ def _surfaces(grid, result):
     pair = native.surface_colors(grid.image, np.ascontiguousarray(pixels))
     if pair is None or np.ptp(np.subtract(*pair)) < 16:
         return None
-    return pair
+    return _Surface(grid, pixels, pair)
 
 
 def _material(samples, island, scale, origin):
@@ -125,7 +189,7 @@ def _estimate(chip, pair, offset, ratio):
 
 
 def confirm_island(chip, levels, origin, ratio, hole, weak, peak):
-    if peak >= 4.5 or not MODEL.is_file():
+    if not MODEL.is_file():
         return peak >= 1.35
     # A brightly coloured shield in a grey map is not the neutral
     # tint. Test the whole patch so coloured text alone cannot erase it.
@@ -135,9 +199,19 @@ def confirm_island(chip, levels, origin, ratio, hole, weak, peak):
         return False
     pair = [[c] * 3 for c in levels]
     aperture, core, score, _, scale = _estimate(chip, pair, origin, ratio)
-    if score < 0.4 or core.max() < 1 or not aperture:
+    # A word with a pale halo can give a strong response in the grey
+    # channel even on completely bare paper. Check the second reader
+    # for a clear contradiction before accepting that response.
+    if peak >= 4.5:
+        return score >= 0 or core.max() > 0
+    if not aperture:
         return False
-    if peak < 3.8 and score < 1.7:
+    minimum = 2.25 if peak < 1.35 else 1.65
+    if (peak < 1.35 or peak >= 3) and -1 < score < minimum and core.max() > 0:
+        # These two measurements disagree about a small, faint patch.
+        # Let the caller check its outline at different sampling scales.
+        return None
+    if score < minimum or core.max() < 1:
         return False
     if aperture.intersection(hole).area < 0.72 * max(hole.area, aperture.area):
         return False
@@ -187,6 +261,28 @@ def _edge(samples, scale, offset, path):
     return float(np.mean(step > 0.32)), float(np.mean(contrast > 0.47))
 
 
+def _depends_on_baseline(samples, scale, offset, shape, score, surface):
+    """Distinguish a crossing word from a stable patch of paint."""
+    if score >= 4 or shape.area > 0.12 * SIDE**2 * scale.prod():
+        return False
+    fraction, pen, partial = _material(samples, shape, scale, offset)
+    # A consistently tinted face survives even if subsampling weakened
+    # every pixel. The text itself can have a strong but intermittent edge.
+    if fraction >= 0.40 or pen >= 0.015 or partial >= 0.80:
+        return False
+    if _edge(samples, scale, offset, shape)[1] >= 0.70:
+        return False
+    # Lettering has a preferred direction. A faint park directly under
+    # a word can look like an island only when aligned to its baseline.
+    # Recheck just these weak observations in both transverse directions.
+    model = load_onnx_session(MODEL)
+    total = 0.0
+    for turn in (-1, 1):
+        view = np.ascontiguousarray(np.rot90(samples, turn, axes=(1, 2)))
+        total += float(model.run(None, {"pixels": view[None]})[0][0, 2].mean())
+    return total < 0 and surface.bare(shape, contrary=total < -2)
+
+
 def _center_stroke(grid, hole, prior):
     # A thick rim may take up most of a tiny island. If the original
     # polygon follows the inside edge, move it to the centre of the line.
@@ -209,7 +305,7 @@ def _center_stroke(grid, hole, prior):
     return prior
 
 
-def _local(grid, hole, previous, pair):
+def _local(grid, hole, previous, surface):
     original = (hole, previous)
     origin = np.array(grid.window[:2])
     ratio = np.array(grid.source.shape[1::-1]) / grid.image.shape[1::-1]
@@ -221,7 +317,7 @@ def _local(grid, hole, previous, pair):
     left, top = max(0, round(x - pad)), max(0, round(y - pad))
     chip = grid.image[top : round(v + pad) + 1, left : round(u + pad) + 1]
     offset = origin + np.array([left, top]) * ratio
-    aperture, core, score, samples, scale = _estimate(chip, pair, offset, ratio)
+    aperture, core, score, samples, scale = _estimate(chip, surface.pair, offset, ratio)
     if not aperture:
         return original
     overlap = aperture.intersection(hole).area
@@ -251,9 +347,21 @@ def _local(grid, hole, previous, pair):
     if previous is not None:
         if score < -1 and peak < -0.45:
             return hole, None
-        if (width >= 45 or score < 0) and score < 1.6 and peak < 1.6:
-            fraction, pen, _ = _material(samples, previous, scale, offset)
-            if fraction < 0.2 and pen < 0.012 and _edge(samples, scale, offset, previous)[1] < 0.45:
+        if width <= 44 and _depends_on_baseline(samples, scale, offset, previous, score, surface):
+            return hole, None
+        if score < 1.85 and peak < 1.85:
+            fraction, pen, partial = _material(samples, previous, scale, offset)
+            # JPEG can leave only a few aligned pixels on a tiny patch.
+            weak = width <= 44 and (score >= 0 or partial >= 0.12)
+            if (
+                not weak
+                and fraction < 0.2
+                and pen < 0.012
+                and (
+                    _edge(samples, scale, offset, previous)[1] < 0.45
+                    or (fraction < 0.07 and surface.terrain(previous))
+                )
+            ):
                 return hole, None
     # A confident centre establishes presence. The lower contour level
     # compensates for the inward rounding of a small shape on a 96px grid.
@@ -269,6 +377,12 @@ def _local(grid, hole, previous, pair):
     if len(pieces) != 1:
         return original
     candidate = pieces[0]
+    if (
+        previous is None
+        and width <= 44
+        and _depends_on_baseline(samples, scale, offset, candidate, score, surface)
+    ):
+        return original
     if previous is not None:
         overlap = previous.intersection(candidate).area
         if overlap < 0.43 * min(candidate.area, previous.area):
@@ -300,7 +414,7 @@ def _local(grid, hole, previous, pair):
             and _edge(samples, scale, offset, previous)[1] < 0.45
         ):
             return hole, None
-        if partial < 0.125 or width > 40:
+        if partial < 0.10 or width > 40:
             return original
     if previous is not None:
         overlap = previous.intersection(candidate).area
@@ -358,8 +472,8 @@ def verify(grid, result, allow_model):
         return result
     if allow_model and not allow_model():
         return result
-    pair = _surfaces(grid, result)
-    if pair is None:
+    surface = _surfaces(grid, result)
+    if surface is None:
         return result
     changes = []
     estimated = info.get("estimated_islands", 0)
@@ -374,7 +488,7 @@ def verify(grid, result, allow_model):
         before = islands[0] if islands else None
         if before is not None and (before.interiors or before.area > 0.42 * hole.area):
             continue
-        opened, after = _local(grid, hole, before, pair)
+        opened, after = _local(grid, hole, before, surface)
         if (
             method == "bordered"
             and before is not None

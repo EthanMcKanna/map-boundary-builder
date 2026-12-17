@@ -15,6 +15,7 @@ from map_boundary_builder.extract import ExtractionResult
 from map_boundary_builder.proposals import Grid, _rasterize, native
 from map_boundary_builder.segment import segment_image
 from tools.evaluate_cutouts import family, score
+from tools.evaluate_label_topology import evaluate
 from tools.evaluate_label_topology import family as annotated
 
 
@@ -144,11 +145,46 @@ def test_two_gaps_can_only_be_reconnected_across_observed_paper():
         (3131395852, "light", 208),  # faint type over a small island
         (2121774361, "light", 149),  # a street competes with the outer stroke
         (1044685702, "dark", None),
+        (1539317955, "color", None),
+        (3821004106, "color", None),
+        (252808941, "dark", None),  # a word halo appears to outline an island
+        (3424538925, "dark", None),  # a true island directly behind a word
+        (1370466067, "light", 165),
+        (1104022275, "light", 192),
+        (3225589359, "color", 149),
+        (3441774181, "color", 192),
+        (1515050421, "color", 165),
+        (2224315591, "color", 165),
+        (762643925, "color", 165),
+        (2983198055, "color", 137),
+        (4196412799, "color", 137),  # a separate patch of terrain in the margin
     ],
 )
 def test_same_labels_over_paint_holes_and_nested_shapes(seed, style, side):
     for case, image, truth, holes, islands, _ in family(seed, style, side):
         report = score(image, truth, holes, islands)
+        assert report["passed"], (case, report)
+
+
+@pytest.mark.parametrize(
+    "seed,style,thumbnail",
+    [
+        (2871124488, "light", True),
+        (596175395, "night", True),
+        (164230847, "flat", True),
+        (2989473371, "flat", True),
+        (2637851091, "flat", False),
+        (3773206166, "flat", False),
+        (461275462, "chalk", True),
+        (4223735072, "chalk", True),
+        (4192229592, "subtle", True),
+        (682142157, "flat", True),
+        (3215315979, "graphite", True),
+    ],
+)
+def test_type_over_parks_and_real_gaps(seed, style, thumbnail):
+    for case, image, truth, rings, _ in annotated(seed, style, thumbnail=thumbnail):
+        report = evaluate(image, truth, rings)
         assert report["passed"], (case, report)
 
 

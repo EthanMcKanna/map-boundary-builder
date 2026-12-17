@@ -118,6 +118,20 @@ def _colored_ring(chip, coordinates, width):
     return cv2.mean(np.uint8(np.ptp(chip, axis=2) > 31), band)[0] > 0.41
 
 
+def _stable_island(chip, levels, origin, scale, hole, patch, peak):
+    # Check the same region on either side of the nominal sample
+    # pitch. A high peak elsewhere in the opening is insufficient.
+    sides = (80, 96, 128) if peak >= 3 else (96, 128)
+    for side in sides:
+        (_, _, field), step = _read(chip, levels, side, minimum=side)
+        if not any(
+            hole.contains(p) and patch.intersection(p).area > 0.65 * max(patch.area, p.area)
+            for p in _shapes(field, -1.35, max(1.0, 0.4 * peak), origin, step * scale)
+        ):
+            return False
+    return True
+
+
 def _inside(image, levels, shell, scale, full):
     (_, void, _), ratio = full
     hints = _shapes(void, 0, 3.0, np.zeros(2), scale * ratio)
@@ -161,7 +175,14 @@ def _inside(image, levels, shell, scale, full):
         if len(parts) == 1:
             # A second measurement disambiguates interior patches of
             # paper which have nearly the same grey as the map tint.
-            if confirm_island(chip, levels, origin, scale, hole, parts[0], float(inn.max())):
+            confirmed = confirm_island(
+                chip, levels, origin, scale, hole, parts[0], float(inn.max())
+            )
+            if confirmed is None:
+                confirmed = _stable_island(
+                    chip, levels, origin, scale, hole, parts[0], float(inn.max())
+                )
+            if confirmed:
                 islands.extend(parts)
         elif parts:
             islands.extend(p for p in _shapes(inn, -1.35, 1.35, origin, s * scale) if p in parts)

@@ -272,7 +272,11 @@ class Proposal:
             self.method == "bordered" and self.support > 0.86 and self.density > 0.90
         ) or (self.method == "blocks" and self.evidence > 0.8)
         color = self.color if self.method == "fill" else None
-        inferred = reconstruct(grid.image, self.mask, color=color) if single else None
+        inferred = None
+        if single:
+            inferred = reconstruct(
+                grid.image, self.mask, color=color, bordered=self.method == "bordered"
+            )
         pixels = self.mask if inferred is None else inferred.mask
         geometry = vectorize(pixels, tolerance)
         # A visible word can split a translucent overlay into little
