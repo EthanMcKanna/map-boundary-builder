@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 from shapely.geometry import box
 
-from map_boundary_builder import alignment, sites
+from map_boundary_builder import alignment, pipeline, sites
 from map_boundary_builder.evidence import within_support
 from map_boundary_builder.georef_transform import mercator_to_lonlat
 from map_boundary_builder.records import OcrLabel
@@ -65,12 +65,32 @@ def layout(rows, seed, kind, mode):
     return frame, labels
 
 
-def evaluate(scene, kind, mode):
+def evaluate(scene, kind, mode, *, decision=False):
     town, country, center, gain, rows, seed = scene
     frame, labels = layout(rows, seed, kind, mode)
-    match = sites.joint_markers if kind in ("pin", "joined") else sites.public_fit
-    fit = match(frame, labels, None, 4, recovering=True)
-    return score(fit, town, country, center, gain, seed, kind, mode)
+    if decision:
+        # Exercise the real choice between a town-only solution and a
+        # facility with the same name, including the three-control shortcut.
+        # Skip reader and street inference. No street pixels are rendered.
+        search = pipeline._PlacementSearch(
+            None,
+            frame,
+            None,
+            labels,
+            None,
+            pipeline.PipelineOptions(),
+            {"timings": {}, "ocr_mode": "normal"},
+            False,
+        )
+        search._places()
+        if not search.prior or not search.prior.automatic:
+            search._recover_sites(labels)
+        fit = search.prior
+    else:
+        match = sites.joint_markers if kind in ("pin", "joined") else sites.public_fit
+        fit = match(frame, labels, None, 4, recovering=True)
+    row = score(fit, town, country, center, gain, seed, kind, mode)
+    return dict(row, decision=decision, source=fit.result.transform.source if fit else None)
 
 
 def score(fit, town, country, center, gain, seed, kind, mode):
@@ -144,6 +164,11 @@ def main():
     parser.add_argument("--kinds", choices=KINDS, nargs="+", default=KINDS)
     parser.add_argument("--modes", choices=MODES, nargs="+", default=MODES)
     parser.add_argument(
+        "--decision",
+        action="store_true",
+        help="Compare town and landmark placements in pipeline order",
+    )
+    parser.add_argument(
         "--projection-trials",
         type=int,
         default=0,
@@ -159,7 +184,7 @@ def main():
     with args.out.open("w") if args.out else nullcontext() as out:
         for kind in args.kinds:
             for mode in args.modes:
-                results = [evaluate(s, kind, mode) for s in scenes]
+                results = [evaluate(s, kind, mode, decision=args.decision) for s in scenes]
                 if out:
                     for row in results:
                         print(json.dumps(row, ensure_ascii=False), file=out)

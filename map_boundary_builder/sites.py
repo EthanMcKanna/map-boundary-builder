@@ -7,7 +7,7 @@ import re
 import unicodedata
 from collections import defaultdict
 from dataclasses import replace
-from math import hypot, pi
+from math import cos, hypot, pi, sin
 from pathlib import Path
 
 import _boundary_native as native
@@ -30,7 +30,7 @@ from .alignment import (
     stable_projection,
     table,
 )
-from .georef_transform import lonlat_to_mercator, mercator_to_lonlat
+from .georef_transform import lonlat_to_mercator, mercator_to_lonlat, pixel_to_lonlat
 from .resources import cached_resource
 
 
@@ -404,7 +404,7 @@ def _fit(name, matches, w, h, minimum, pinned, *, marker_size=0.0):
     )
 
 
-def _consistent(a, b, w, h):
+def _consistent(a, b, w, h, *, tolerance=0.065):
     # Two regions can share a name, or describe the same map using
     # different names. Compare where they put the image corners.
     def corners(t):
@@ -417,7 +417,27 @@ def _consistent(a, b, w, h):
                 yield origin + gain * complex(x - t.origin_x_ratio * w, t.origin_y_ratio * h - y)
 
     scale = min(a.meters_per_pixel, b.meters_per_pixel)
-    return all(abs(p - q) < 0.065 * min(w, h) * scale for p, q in zip(corners(a), corners(b)))
+    return all(abs(p - q) < tolerance * min(w, h) * scale for p, q in zip(corners(a), corners(b)))
+
+
+def extends_support(prior, refined, w, h):
+    """Keep the verified reach of the same placement after a stricter check."""
+    if prior is None or prior.result.supported_radius_px is None:
+        return False
+    before, after = prior.result, refined.result
+    if not refined.automatic and (after.supported_radius_px or 0) <= before.supported_radius_px:
+        return False
+    if refined.uncertainty_px > prior.uncertainty_px + 0.001 * min(w, h):
+        return False
+
+    # Searching for alternate readings slightly dilutes per-name weights.
+    # That can lower a score despite independently confirming every point.
+    def points(result):
+        return {(p.geocode.lon, p.geocode.lat) for p in result.control_points}
+
+    return points(before) <= points(after) and _consistent(
+        before.transform, after.transform, w, h, tolerance=0.006
+    )
 
 
 def _verified_marks(s, symbols, styles, w, h, needed):
@@ -867,7 +887,11 @@ def _local_readings(labels, matches, w, h):
         possibilities = []
         for source in ("places", "neighborhoods", "public_sites"):
             for word, name, lon, lat, region, kind, cost in table(source).local(
-                token, x, y, min(15000, radius * s.scale)
+                token,
+                x,
+                y,
+                min(15000, radius * s.scale),
+                fragments=all(a.exact for a in support) and s.uncertainty < 0.014 * short,
             ):
                 d = abs(complex(*lonlat_to_mercator(lon, lat)) - p) / s.scale
                 if d > radius or len(word) < 5:
@@ -875,7 +899,26 @@ def _local_readings(labels, matches, w, h):
                 score = cost / max(len(word), len(token)) + 0.15 * d / radius
                 # A reading selected with geographic help never counts as
                 # an independent exact anchor, even for a common namesake.
-                m = Association(i, l, name, lon, lat, kind, 0.6 / (1 + score), False, region)
+                # The end of a nearby word sometimes runs into a caption.
+                # If the entire name survived on one side, measure just
+                # its share of the printed line. Keep the inexact vote.
+                label = l
+                if (
+                    cost
+                    and len(token) > len(word)
+                    and len(word) >= 5
+                    and (token.startswith(word) or token.endswith(word))
+                ):
+                    advance = max(l.width - l.height * 0.55, 0) / len(token)
+                    diff = 0.5 * (len(token) - len(word)) * advance
+                    dx = -diff if token.startswith(word) else diff
+                    label = replace(
+                        l,
+                        x=l.x + cos(l.angle) * dx,
+                        y=l.y + sin(l.angle) * dx,
+                        width=l.width - 2 * diff,
+                    )
+                m = Association(i, label, name, lon, lat, kind, 0.6 / (1 + score), False, region)
                 possibilities.append((score, m))
         if not possibilities:
             continue
@@ -887,6 +930,61 @@ def _local_readings(labels, matches, w, h):
             continue
         additions.append(candidate)
     return additions
+
+
+def check_namesakes(fit, labels, w, h):
+    """Downgrade a loose town fit when a nearby facility shares a caption.
+
+    A station may be a kilometre from the town it serves. A three-point
+    interpolation can even leave that station out. Search around the
+    observed lines, including unused ones. Only the joint solver or an
+    independent street / symbol alignment can settle such an ambiguity.
+    """
+    short = min(w, h)
+    if not fit or len(labels) < 4:
+        return fit
+    result = fit.result
+    pose = result.transform
+    tight = fit.uncertainty_px < 0.01 * short
+    if (
+        pose.source != "place-consensus"
+        or len(result.control_points) > 5
+        or (tight and len(result.control_points) > 3)
+        or not (fit.automatic or result.supported_radius_px is not None)
+    ):
+        return fit
+    anchors = {
+        key(p.label.text): complex(*lonlat_to_mercator(p.geocode.lon, p.geocode.lat))
+        for p in result.control_points
+    }
+    radius = min(15000, 0.13 * short * pose.meters_per_pixel)
+    for label in labels[:80]:
+        token = key(label.text)
+        if not 5 <= len(token) <= 48 or label.confidence < 62 or token in landmarks._GENERIC:
+            continue
+        if tight and token in anchors:
+            continue
+        lon, lat = pixel_to_lonlat(label.x, label.y, w, h, pose)
+        predicted = complex(*lonlat_to_mercator(lon, lat))
+        for _, _, u, v, _, _, cost in table("public_sites").local(token, lon, lat, radius):
+            if cost:
+                continue
+            site = complex(*lonlat_to_mercator(u, v))
+            if abs(site - predicted) > radius:
+                continue
+            # A triangle has only two residual degrees of freedom. A
+            # fourth name is an independent prediction even if the first
+            # three fit nearly perfectly.
+            if tight and abs(site - predicted) <= 0.012 * short * pose.meters_per_pixel:
+                continue
+            anchor = anchors.get(token)
+            if anchor is not None and abs(anchor - site) < 0.006 * short * pose.meters_per_pixel:
+                continue
+            review = replace(
+                result, transform=replace(pose, confidence=0.4), supported_radius_px=None
+            )
+            return replace(fit, result=review, automatic=False)
+    return fit
 
 
 def public_fit(rgb, labels, city=None, minimum=3, *, recovering=False):

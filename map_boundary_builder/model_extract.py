@@ -132,7 +132,7 @@ def load_onnx_session(model_path: str | Path) -> InferenceSessionLike:
     return _load_session(Path(model_path).resolve())
 
 
-@cached_resource(maxsize=4)
+@cached_resource(maxsize=6)
 def _load_session(path: Path) -> InferenceSessionLike:
     packaged = path == Path(__file__).resolve().with_name("models") / "boundary_v1.onnx"
     if packaged and _BACKEND in {"auto", "native"} and _boundary_mask is not None:
@@ -169,7 +169,7 @@ def _cpu_session(path: Path, packaged: bool) -> InferenceSessionLike:
     return _ort_session(path)
 
 
-@cached_resource(maxsize=4)
+@cached_resource(maxsize=6)
 def _ort_session(model_path: Path, coreml_cache: Path | None = None) -> InferenceSessionLike:
     try:
         import onnxruntime as ort

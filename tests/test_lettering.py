@@ -1,0 +1,200 @@
+"""Small type should recover a camera only when independent points agree."""
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+from PIL import Image, ImageDraw, ImageFont
+from shapely.geometry import box
+
+from map_boundary_builder import alignment, evidence, lettering, pipeline, sites
+from map_boundary_builder.records import OcrLabel
+
+
+def test_packaged_readers_locate_short_and_long_lines_on_odd_size_map():
+    image = Image.new("RGB", (667, 483), (229, 238, 236))
+    draw = ImageDraw.Draw(image)
+    names = ["Radcliffe", "Latham Park", "Vernon Mall", "Briarwood", "Dover", "Sumner Houses"]
+    centers = {}
+    for i, name in enumerate(names):
+        x, y = 146 + (i % 2) * 352, 82 + (i // 2) * 130
+        centers[alignment.key(name)] = (x, y)
+        draw.text(
+            (x, y),
+            name,
+            font=ImageFont.load_default(14 + i % 3),
+            anchor="mm",
+            fill=(56, 62, 72),
+            stroke_width=1,
+            stroke_fill="white",
+        )
+        draw.ellipse((x - 2, y - 18, x + 2, y - 14), fill="black")
+    words = lettering.captions(np.array(image), (), 4).words
+    seen = set()
+    for word in words:
+        k = alignment.key(word.text)
+        if k in centers:
+            assert 60 <= word.confidence <= 100
+            assert (word.x, word.y) == pytest.approx(centers[k], abs=5)
+            seen.add(k)
+    assert seen == set(centers)
+
+
+def test_ctc_repetitions_need_a_blank_and_short_strings_are_dropped():
+    data = np.full((2, 8, len(lettering._ALPHABET)), -8.0, np.float32)
+    for j, line in enumerate(("baa_l_ly", "boo___kk")):
+        for i, ch in enumerate(line):
+            data[j, i, lettering._ALPHABET.index(ch)] = 12
+    box = (240, 145, 90, 26, 0.5, 1.0)
+    (word,) = lettering._decode(data, (box, box))
+    assert word.text == "bally"
+    assert word.oriented_box == box[:5]
+
+
+def search_for(names):
+    return pipeline._PlacementSearch(
+        None,
+        np.full((720, 960, 3), 245, np.uint8),
+        None,
+        tuple(names),
+        None,
+        pipeline.PipelineOptions(),
+        {"timings": {}, "ocr_mode": "normal"},
+        False,
+    )
+
+
+def test_crops_are_reused_without_promoting_a_partial_match(monkeypatch):
+    found = [
+        OcrLabel("Ratmalana", 218.41, 549.53, 90, 19, 96),
+        OcrLabel("Kottawa", 703.1, 349.94, 70, 19, 96),
+        OcrLabel("Kirilapone", 222.07, 258.53, 100, 19, 96),
+        OcrLabel("Battaramulla South", 409.72, 131.64, 180, 19, 96),
+    ]
+    calls = []
+
+    def captions(rgb, known, needed):
+        calls.append(needed)
+        return lettering.Scan((found[1], found[2], replace(found[2], x=found[2].x + 1)))
+
+    monkeypatch.setattr(lettering, "captions", captions)
+    search = search_for(found[:1])
+    assert not search._read_captions()
+    assert search.labels == (found[0],) and not search.prior
+    search._observe((found[0], found[3]))
+    fit = search._read_captions()
+    assert fit and fit.automatic
+    assert fit.result.transform.city == "Maharagama"
+    assert not search._read_captions()
+    assert calls == [4]
+
+
+def test_failed_model_does_not_cache_a_missed_placement_or_erase_previous_evidence(monkeypatch):
+    word = OcrLabel("Edmonton", 120, 71, 84, 22, 91)
+    search = search_for([word])
+
+    def error(*_):
+        raise RuntimeError("reader failed")
+
+    monkeypatch.setattr(lettering, "captions", error)
+    assert search._read_captions() is None
+    assert search.labels == (word,)
+    assert search.timings["caption_error"] == "RuntimeError"
+    assert not search.cacheable
+
+
+@pytest.mark.parametrize("flag", ["retry", "printed", "page", "unscaled", "roads"])
+def test_caption_retry_skipped_when_evidence_is_already_fixed(monkeypatch, flag):
+    search = search_for([])
+    setattr(search, flag, True)
+    monkeypatch.setattr(lettering, "captions", lambda *_: pytest.fail("unnecessary inference"))
+    assert not search._read_captions()
+
+
+def test_strokes_can_correct_a_cropped_center_without_a_location_hint():
+    ink = np.zeros((200, 320), np.uint8)
+    ink[49:60, 110:186:2] = 1
+    word = OcrLabel("Frankfurt", 144, 55, 90, 19, 99)
+    tilted = replace(word, angle=0.4)
+    scan = lettering.Scan((word,), ink, 1.0)
+    refined, unchanged = scan.centered((word, tilted))
+    assert refined.x == pytest.approx(147.5)
+    assert refined.y == pytest.approx(54.5)
+    assert unchanged is tilted and word.x == 144
+    # A few intersecting strokes do not establish the bounds of a name.
+    ink[:, 124:] = 0
+    assert scan.centered((word,)) == (word,)
+
+
+def test_sparse_town_fit_must_agree_with_an_unused_station():
+    labels = [
+        OcrLabel(name, x, y, len(name) * 10, 19, 96)
+        for name, x, y in [
+            ("Royapuram", 608.61, 242.46),
+            ("Puliantope", 414.04, 223.66),
+            ("Siruvallur", 277.17, 104.94),
+            ("Satyamurti Nagar", 210.41, 595.61),
+        ]
+    ]
+    triangle = alignment.match_places(labels, 960, 720)
+    assert triangle and triangle.automatic and len(triangle.result.control_points) == 3
+    search = search_for(labels)
+    search._places()
+    assert search.prior and not search.prior.automatic
+    assert search.prior.result.supported_radius_px is None
+    assert search.decide() is None
+
+
+def test_four_exact_positions_disambiguate_a_station_and_a_town():
+    labels = [
+        OcrLabel(*row, 96)
+        for row in [
+            ("Mushketove", 782, 512, 97, 30),
+            ("Donetsk", 478, 184, 68, 23),
+            ("Sotsmistechko", 516, 310, 114, 28),
+            ("Hladkivka", 510, 90, 69, 25),
+        ]
+    ]
+    initial = alignment.match_places(labels, 960, 720)
+    assert initial and initial.automatic and initial.uncertainty_px > 20
+    search = search_for(labels)
+    search._places()
+    search._recover_sites(labels)
+    assert search.prior and search.prior.uncertainty_px < 5
+    corrected = search.decide()
+    assert corrected and evidence.within_support(corrected, box(92, 134, 801, 617))
+    assert corrected.transform.source == "public-landmark-consensus"
+    station = next(p.geocode for p in corrected.control_points if p.label.text == "Mushketove")
+    assert station.place_type == "landmark"
+    assert (station.lon, station.lat) == pytest.approx((37.85793, 47.97738), abs=0.00001)
+
+
+def test_confirming_the_same_camera_can_increase_its_reach_but_shifting_it_cannot():
+    search = search_for(
+        [
+            OcrLabel(name, x, y, len(name) * 10, 19, 96)
+            for name, x, y in [
+                ("Miraflores Park", 488.7, 334.1),
+                ("Mall del Rio", 428.1, 401.8),
+                ("Deleg", 699.47, 118.07),
+                ("Sinincay", 458, 252.49),
+                ("Paccha", 613.74, 390.60),
+            ]
+        ]
+    )
+    region = box(92, 134, 801, 617)
+    search._places()
+    prior = search.prior
+    assert prior and not evidence.within_support(prior.result, region)
+    search._recover_sites(search.labels)
+    refined = search.prior
+    assert evidence.within_support(refined.result, region)
+    assert sites.extends_support(prior, refined, 960, 720)
+    result = refined.result
+    shifted = replace(result.transform, lon=result.transform.lon + 0.01)
+    for changed in [
+        replace(refined, result=replace(result, transform=shifted)),
+        replace(refined, result=replace(result, control_points=result.control_points[1:])),
+        replace(refined, uncertainty_px=prior.uncertainty_px + 2),
+    ]:
+        assert not sites.extends_support(prior, changed, 960, 720)

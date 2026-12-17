@@ -22,7 +22,7 @@ import shapely
 from PIL import features
 from shapely.geometry import mapping
 
-from . import atlas, diagrams, sites
+from . import atlas, diagrams, lettering, sites
 from .alignment import (
     Placement,
     match_places,
@@ -397,6 +397,7 @@ class _PlacementSearch:
         self.searched = False
         self.prior: Placement | None = None
         self.contrast_labels = ()
+        self.captions: lettering.Scan | None = None
         self.roads: GeoreferenceResult | None = None
 
     def _observe(self, labels):
@@ -457,6 +458,7 @@ class _PlacementSearch:
         seeds = []
         fit = match_places(self.labels, self.w, self.h, self.city, self.minimum, street_hints=seeds)
         fit = sites.refine_dots(self.rgb, fit, self.minimum)
+        fit = sites.check_namesakes(fit, self.labels, self.w, self.h)
         self.prior = _best(self.prior, fit)
         if check_sites:
             fit = self._public_sites(fit)
@@ -720,6 +722,9 @@ class _PlacementSearch:
         self.timings["supplement_s"] = _elapsed(start)
 
     def _recover_places(self, hint, known):
+        if self._read_captions():
+            return
+
         def unresolved():
             # A few namesakes can suggest a distant city. A review-only
             # fit must not block a better supported local interpretation.
@@ -834,7 +839,10 @@ class _PlacementSearch:
         if (
             fit
             and (fit.automatic or fit.result.supported_radius_px is not None)
-            and _best(self.prior, fit) is fit
+            and (
+                _best(self.prior, fit) is fit
+                or sites.extends_support(self.prior, fit, self.w, self.h)
+            )
         ):
             self._observe(labels)
             self.prior = fit
@@ -873,12 +881,59 @@ class _PlacementSearch:
         self.contrast_labels = more
         fit = match_places(labels, self.w, self.h, self.city, max(4, self.minimum))
         fit = sites.refine_dots(self.rgb, fit, max(4, self.minimum))
+        fit = sites.check_namesakes(fit, labels, self.w, self.h)
         if not fit or not fit.automatic:
             return self._recover_sites(labels)
         self._observe(labels)
         # New words can resolve a namesake just as on the first pass.
         # Recheck an imprecise town fit against nearby named landmarks.
         return self._public_sites(fit)
+
+    def _read_captions(self):
+        """Try map-specific lettering once. Reuse the crops after a detail pass."""
+        needed = max(4, self.minimum)
+        if (
+            self.retry
+            or self.printed
+            or self.unscaled
+            or self.page
+            or self.roads
+            or self.short < 320
+            or self.long > 1800
+            or len(self.labels) > 64
+            or "ocr_error" in self.timings
+            or (self.prior and self.prior.automatic)
+            or self._covers_proposals()
+        ):
+            return None
+        if self.captions is None:
+            start = time.perf_counter()
+            try:
+                self.captions = lettering.captions(self.rgb, self.labels, needed)
+            except Exception as exc:  # noqa: BLE001 - an optional reader cannot invalidate earlier evidence
+                self.timings["caption_error"] = type(exc).__name__
+                self.cacheable = False
+                self.captions = lettering.Scan()
+            finally:
+                self.timings["caption_s"] = _elapsed(start)
+        if not self.captions.words:
+            return None
+        labels = merge_labels(self.labels, self.contrast_labels, self.captions.words)
+        if len(labels) < needed or labels == self.labels:
+            return None
+        fit = self._recover_sites(labels)
+        if not fit:
+            fit = sites.joint_markers(self.rgb, labels, self.city, needed, recovering=True)
+            if fit:
+                self._observe(labels)
+                self.prior = fit
+        if not fit:
+            centered = self.captions.centered(labels)
+            if centered != labels:
+                fit = self._recover_sites(centered)
+        if fit:
+            self.summary["caption_read_count"] = len(self.captions.words)
+        return fit
 
     def initial(self):
         start = time.perf_counter()
@@ -900,7 +955,16 @@ class _PlacementSearch:
         fit = self._public_sites(fit)
         self.timings["names_s"] += _elapsed(start)
         original = self.labels
-        hint = self._read_markers() or self._faint() or fit or seed
+        hint = self._read_markers() or self._faint()
+        if (
+            not hint
+            and not self.city
+            and self.long <= 1280
+            and self.summary.get("ocr_mode") == "normal"
+            and 4 <= len(self.labels) <= 32
+        ):
+            hint = self._read_captions()
+        hint = hint or fit or seed
         if self.labels is not original:
             known = atlas.title_cities(self.labels, self.city)
         if not targeted or hint is not first:

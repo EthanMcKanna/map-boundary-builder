@@ -1,4 +1,4 @@
-"""Export a trained small segmentation model and its artifact manifest.
+"""Export a trained small map model and its artifact manifest.
 
 Run this from the checkout with the training dependencies installed. The
 serving image only needs the exported ONNX graph and the manifest.
@@ -22,6 +22,20 @@ def export(kind, checkpoint, path):
         input_name, output_name = "rgb", "seams"
         inputs, padding = 3, 8
         outputs = ["divider"]
+    elif kind == "lettering":
+        from tools.train_lettering import Text
+
+        model = Text()
+        input_name, output_name = "rgb", "words"
+        inputs, padding = 3, 8
+        outputs = ["line", "ink"]
+    elif kind == "caption":
+        from tools.train_caption import CHARS, Read
+
+        model = Read()
+        input_name, output_name = "text", "characters"
+        inputs, padding = 1, 8
+        outputs = ["blank", *CHARS[1:]]
     else:
         from tools.train_detail import Detail
 
@@ -36,6 +50,10 @@ def export(kind, checkpoint, path):
     torch.set_num_threads(1)
     sample = torch.ones(1, inputs, 160, 160)
     dimensions = {0: "n", 2: "h", 3: "w"}
+    axes = {input_name: dimensions, output_name: dimensions}
+    if kind == "caption":
+        sample = torch.ones(2, 1, 32, 224)
+        axes = {input_name: {0: "n", 3: "width"}, output_name: {0: "n", 1: "length"}}
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.onnx.export(
         model,
@@ -44,7 +62,7 @@ def export(kind, checkpoint, path):
         input_names=[input_name],
         output_names=[output_name],
         opset_version=17,
-        dynamic_axes={input_name: dimensions, output_name: dimensions},
+        dynamic_axes=axes,
         dynamo=False,
     )
     data = path.read_bytes()
@@ -65,6 +83,8 @@ def export(kind, checkpoint, path):
             },
         },
     }
+    if kind == "caption":
+        meta["production"]["height"] = 32
     path.with_suffix(path.suffix + ".json").write_text(
         json.dumps(meta, indent=2, sort_keys=True) + "\n"
     )
@@ -72,7 +92,7 @@ def export(kind, checkpoint, path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=("detail", "districts"))
+    parser.add_argument("kind", choices=("detail", "districts", "lettering", "caption"))
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()

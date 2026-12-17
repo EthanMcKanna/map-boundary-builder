@@ -882,7 +882,21 @@ def match_places(
         or s.omission > 0.16 * short
     ):
         return None
-    if len(solutions) > 1 and solutions[1].score >= 0.9 * s.score and len(solutions[1].ids) >= n - 1:
+    rivals = [r for r in solutions[1:] if r.score >= 0.9 * s.score and len(r.ids) >= n - 1]
+    # A town and its station can both score well in the broad search.
+    # Break a tie only if the closer fit predicts every omitted exact
+    # name and no rival explains the same pixels.
+    if rivals and not (
+        extra
+        and recovering
+        and not villages
+        and n >= 4
+        and exact == n
+        and s.p90 <= 0.006 * short
+        and s.omission <= 0.014 * short
+        and any(m.kind == "landmark" for m in support)
+        and all(r.p90 > max(3 * s.p90, 0.015 * short) for r in rivals)
+    ):
         return None
     # Larger angles, ambiguous labels and long extrapolations need extra
     # independent observations. An unverified street name is not a point.

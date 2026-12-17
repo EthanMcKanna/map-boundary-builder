@@ -38,6 +38,7 @@ PIPELINE_VERSION_FILES = (
     "coating.py",
     "detail.py",
     "reader.py",
+    "lettering.py",
     "sites.py",
     "public_sites.tsv.gz",
     "place_index.py",
@@ -130,6 +131,10 @@ PIPELINE_VERSION_FILES = (
 PIPELINE_VERSION_OPTIONAL_FILES = (
     "models/boundary_v1.onnx",
     "models/boundary_v1.onnx.json",
+    "models/lettering_v1.onnx",
+    "models/lettering_v1.onnx.json",
+    "models/caption_v1.onnx",
+    "models/caption_v1.onnx.json",
     "models/detail_v1.onnx",
     "models/detail_v1.onnx.json",
     "models/districts_v1.onnx",
