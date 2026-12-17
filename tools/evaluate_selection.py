@@ -15,6 +15,7 @@ from time import perf_counter
 
 import cv2
 import numpy as np
+import shapely
 
 from map_boundary_builder import atlas
 from map_boundary_builder.segment import segment_image
@@ -97,12 +98,33 @@ def measure(seed, count, style, rgb, truth):
 
     scores = [[iou(t, p.mask) for p in results] for t in truth]
     # Each prediction may satisfy at most one intended object.
-    worst = max(
+    worst, order = max(
         (
-            min(scores[i][j] for i, j in enumerate(order))
+            (min(scores[i][j] for i, j in enumerate(order)), order)
             for order in permutations(range(len(results)), count)
         ),
-        default=0.0,
+        default=(0.0, ()),
+    )
+
+    # A piece of a second outline can have almost no effect on the
+    # overlap score while adding a completely unrelated export polygon.
+    # Measure the actual export, including all small rings and islands.
+    def topology(mask):
+        contours, parents = cv2.findContours(
+            mask.astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE
+        )
+        if parents is None:
+            return 0, 0
+        # Ignore isolated sampling specks in the rasterized *reference*.
+        rings = [p[3] == -1 for c, p in zip(contours, parents[0]) if cv2.contourArea(c) >= 4]
+        return rings.count(True), rings.count(False)
+
+    def exported(geometry):
+        parts = shapely.get_parts(geometry)
+        return len(parts), sum(len(p.interiors) for p in parts)
+
+    topology_ok = len(results) == count and all(
+        topology(truth[i]) == exported(results[j].pixel_geometry) for i, j in enumerate(order)
     )
     return {
         "seed": seed,
@@ -111,7 +133,8 @@ def measure(seed, count, style, rgb, truth):
         "returned": len(results),
         "methods": [(p.diagnostics or {}).get("method", p.style) for p in results],
         "worst_iou": round(worst, 4),
-        "passed": len(results) == count and worst >= 0.90,
+        "topology_ok": topology_ok,
+        "passed": topology_ok and worst >= 0.90,
         "ms": round(elapsed, 2),
     }
 

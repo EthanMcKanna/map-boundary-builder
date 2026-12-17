@@ -36,6 +36,23 @@ def test_downsampling_preserves_choices_and_centres(group, style, seed, index, s
 
 
 @pytest.mark.parametrize(
+    "style,seed,index,side,quality",
+    [
+        ("outline", 262403045, 128, 240, 51),
+        ("outline", 1215581870, 190, 192, 51),
+        ("outline", 1122583807, 51, 288, 71),
+        ("mixed", 2147292170, 30, 192, 54),
+        ("same-mixed", 5854735, 63, 240, 51),
+        ("same-mixed", 9930125, 35, 192, 51),
+        ("same-mixed", 1416116586, 89, 160, 51),
+    ],
+)
+def test_compressed_outlines_belong_to_only_one_choice(style, seed, index, side, quality):
+    row = thumbnail("separate", style, seed, index, side, quality, False)
+    assert row["passed"] and row["topology_ok"], row
+
+
+@pytest.mark.parametrize(
     "style,seed",
     [("subtle", 2723358340), ("subtle", 3813056253), ("flat", 2731304636), ("light", 3811103062)],
 )

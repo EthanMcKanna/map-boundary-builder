@@ -443,6 +443,13 @@ std::vector<Candidate> propose_fill(const Scene& s, Paint paint, bool guided, bo
                 bool nested = box.contains(b.x0, b.y0) && box.contains(b.x1 - 1, b.y1 - 1);
                 int mid = (b.y0 + b.y1) / 2;
                 nested = nested && left[mid] < b.x0 && right[mid] >= b.x1;
+                // JPEG softens the corners of a small rectangular key.
+                // Away from the main object and close to two margins,
+                // it may look round enough to pass the usual shape test.
+                if (!nested && p.area < .0035 * s.n && p.area > .65 * b.area() &&
+                    std::min(b.x0, s.w - b.x1) < .05 * s.shorter &&
+                    std::min(b.y0, s.h - b.y1) < .05 * s.shorter)
+                    continue;
                 if (!nested && paint.wash && p.area > .039 * s.n && p.area > .15 * b.area())
                     nested = true;
                 if (gradient && p.area > .005 * largest && p.area > .16 * b.area())
@@ -567,6 +574,42 @@ namespace {
 using Color = std::array<int, 3>;
 using Seed = std::array<int, 2>;
 
+// A nearby outline drawn in the same ink may have contributed a few
+// detached arcs to a fill. Once both objects are known, give those arcs
+// to the line. Don't cut a connected fill or an island inside its bounds.
+void assign_arcs(const Scene& s, std::vector<Candidate>& selected) {
+    for (auto& fill : selected) {
+        if (!fill.grouped || fill.tiled || fill.outline)
+            continue;
+        for (const auto& peer : selected) {
+            if (!peer.outline || !peer.pale || peer.density < .94f)
+                continue;
+            Regions parts(fill.mask, s.w, s.h, true, true);
+            if (parts.parts.size() <= 2)
+                break;
+            auto outer = vote(peer.mask, s.w, s.h, 2, 1);
+            auto inner = vote(peer.mask, s.w, s.h, 2, 25);
+            std::vector<int> matches(parts.parts.size());
+            for (int i = 0; i < s.n; ++i)
+                if (fill.mask[i] && outer[i] && !inner[i] && !fill.main.box.contains(i % s.w, i / s.w))
+                    ++matches[parts.label[i]];
+            int kept = 0;
+            Mask arc(parts.parts.size());
+            for (size_t j = 1; j < parts.parts.size(); ++j) {
+                auto area = parts.parts[j].area;
+                arc[j] = area < .15 * peer.main.area && matches[j] > .85 * area;
+                kept += !arc[j];
+            }
+            if (kept && kept + 1 < int(parts.parts.size())) {
+                for (int i = 0; i < s.n; ++i)
+                    if (arc[parts.label[i]])
+                        fill.mask[i] = 0;
+                fill.grouped = kept > 1;
+            }
+        }
+    }
+}
+
 py::tuple proposal_item(const RGB& rgb, const Candidate& c) {
     Bytes mask({rgb.h, rgb.w});
     std::copy(c.mask.begin(), c.mask.end(), mask.mutable_data());
@@ -673,13 +716,20 @@ py::list propose(const Bytes& image, std::optional<Seed> tap, std::optional<Colo
             std::max_element(all.begin(), all.end(), [](const Candidate& a, const Candidate& b) {
                 return a.quality < b.quality;
             });
-        if (all.empty() || best->main.area < s.n * .052 || best->quality < .80f ||
+        bool diffuse = !all.empty() && best->tiled && best->quality < .86f && best->density < .60f &&
+                       best->color.chroma() < 40 && s.shorter <= 384;
+        if (all.empty() || diffuse || best->main.area < s.n * .052 || best->quality < .80f ||
             (!best->tiled && best->density < .73f) ||
             (best->evidence < .24f && best->quality < .825f) ||
             (best->color.chroma() < 20 && best->main.area < s.n * .12)) {
             int reference =
                 all.empty() || best->quality < .76f || best->evidence < .23f ? 0 : best->main.area;
-            for (auto& c : strokes(s))
+            auto loops = strokes(s);
+            if (loops.size() >= 2 && !all.empty() && best->tiled && (diffuse || best->quality < .8f) &&
+                std::all_of(loops.begin(), loops.end(),
+                            [](auto& c) { return c.pale && c.outline && c.density > .94f; }))
+                reference = 0;
+            for (auto& c : loops)
                 if (c.main.area > reference * .68 &&
                     (reference < s.n * .07 || c.main.area < 2.1 * reference))
                     all.emplace_back(std::move(c));
@@ -731,6 +781,8 @@ py::list propose(const Bytes& image, std::optional<Seed> tap, std::optional<Colo
             if (selected.size() >= (guided ? 1 : 5))
                 break;
         }
+        if (selected.size() > 1)
+            assign_arcs(s, selected);
     }
     py::list result;
     for (auto& c : selected)

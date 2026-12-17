@@ -391,11 +391,14 @@ def _independent_objects(choices):
     for other in choices[1:]:
         if other.area < 0.04 or other.edge > 0.04 or not first.peer(other):
             continue
-        if first.method == other.method == "stroke":
+        if first.method == other.method and first.method in {"stroke", "outline"}:
             # Neighbouring blocks of a street map can also be closed loops.
             # Bypass the foreground check only for clearly coloured ink.
             saturation = min(max(p.color) - min(p.color) for p in (first, other))
-            if saturation < 48 or min(first.density, other.density) <= 0.84:
+            if (
+                saturation < (17 if first.method == "outline" else 48)
+                or min(first.density, other.density) <= 0.84
+            ):
                 continue
             if max(abs(u - v) for u, v in zip(first.color, other.color)) > 36:
                 return True

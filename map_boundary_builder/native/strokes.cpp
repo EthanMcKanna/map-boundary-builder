@@ -536,19 +536,29 @@ std::optional<Ink> rim_ink(const Scene& s, Ink paint, const std::vector<int>& ed
 // The rim describes the outside of the area. A genuine cutout in
 // the fill need not have a second rim of its own. Carry through holes
 // already checked against the surrounding paper in the fill pass.
-void retain_cutouts(Mask& rim, const Mask& fill, const Scene& s) {
-    Regions gaps(fill, s.w, s.h, false);
+void retain_cutouts(Mask& rim, const Candidate& fill, const Scene& s) {
+    Regions gaps(fill.mask, s.w, s.h, false);
+    if (gaps.parts.size() <= 2)
+        return;
     Mask keep(gaps.parts.size());
     // Repair holes lost to the outside rim. An independently traced
     // hole may contain islands that were too small for the fill pass.
     // Replacing that entire face with empty space would erase them.
-    std::vector<int> covered(gaps.parts.size());
+    std::vector<int> covered(gaps.parts.size()), tinted(gaps.parts.size());
+    // A park below a translucent overlay may fall outside the dominant
+    // paint cluster. Don't carve it out of a closed face if the pixels
+    // still have both the colour and strength of the surrounding tint.
+    int tolerance = std::clamp(fill.color.chroma() / 3, 12, 26);
     for (int i = 0; i < s.n; ++i)
-        if (rim[i])
-            ++covered[gaps.label[i]];
+        if (int j = gaps.label[i]; j && rim[i] && !gaps.parts[j].edge) {
+            ++covered[j];
+            Ink c(s.rgb.data + 3 * i);
+            tinted[j] += c.delta(fill.color) <= tolerance && c.chroma() >= .75 * fill.color.chroma();
+        }
     for (size_t j = 1; j < keep.size(); ++j) {
         const auto& gap = gaps.parts[j];
-        if (!gap.edge && gap.area > std::max(36., .001 * s.n) && covered[j] > .75 * gap.area)
+        if (!gap.edge && gap.area > std::max(36., .001 * s.n) && covered[j] > .75 * gap.area &&
+            (fill.color.chroma() < 40 || tinted[j] < .75 * gap.area))
             keep[j] = 1;
     }
     for (int i = 0; i < s.n; ++i)
@@ -734,7 +744,7 @@ std::vector<Candidate> enclosed_zones(const Scene& s, const Candidate& fill, con
             if (!p.edge && p.area < .0013 * s.n)
                 mask[i] = 1;
         }
-        retain_cutouts(mask, fill.mask, s);
+        retain_cutouts(mask, fill, s);
         const Region& region = cells.parts[id];
         result.push_back({smooth(mask, s.w, s.h, 1), region, fill.color, fill.quality,
                           float(tint[id]) / region.area, fill.evidence, false, true});
@@ -843,7 +853,7 @@ bool colored_rim(const Scene& s, Candidate& fill, std::vector<Candidate>& divisi
             divisions = enclosed_zones(s, fill, faces, line, overlap);
         if (!divisions.empty())
             return true;
-        retain_cutouts(result, mask, s);
+        retain_cutouts(result, fill, s);
         fill.mask = std::move(result);
         fill.bordered = true;
         return true;
@@ -1007,7 +1017,7 @@ void complete_outline(Candidate& candidate, const Scene& s, std::vector<Candidat
             if (!p.edge && p.area < std::max(36., s.n * .0013))
                 restored[i] = 1;
         }
-        retain_cutouts(restored, candidate.mask, s);
+        retain_cutouts(restored, candidate, s);
         candidate.mask = smooth(restored, w, h, 1);
         candidate.bordered = true;
         return;
@@ -1078,27 +1088,21 @@ std::optional<Candidate> isolated_ink(RGB grid, RGB src) {
     return trace_freehand(grid);
 }
 
-// A line can be a peer of a filled zone or of another line. Remove
-// explained paint before counting independent loops, even if a stroke
-// uses exactly the same colour as a nearby fill.
-std::vector<Candidate> pigment_loops(const Scene& s, const std::vector<Candidate>& fills) {
-    if (s.photo || s.shorter < 20 || s.background.chroma() >= 32)
-        return {};
-    Mask ink(s.n);
-    for (int i = 0; i < s.n; ++i)
-        ink[i] = Ink(s.rgb.data + 3 * i).chroma() >= 54;
-    for (const auto& fill : fills) {
-        if (fill.quality < .77f)
-            continue;
-        for (int i = 0; i < s.n; ++i)
-            ink[i] &= !fill.mask[i];
-    }
+namespace {
+// Diffuse compression noise around a stroke can also suggest a weak
+// group of coloured blocks. Such a group must not mask the stroke.
+bool explains_ink(const Candidate& c) {
+    return c.quality >= .77f && !(c.tiled && c.density < .58f && c.quality < .89f);
+}
+
+std::vector<Candidate> loop_peers(const Scene& s, const std::vector<Candidate>& fills, Mask ink,
+                                  bool faint) {
     int count = std::accumulate(ink.begin(), ink.end(), 0);
-    if (count <= s.n * .002 || count >= s.n * .13)
+    if (count <= s.n * .002 || count >= s.n * (faint ? .2 : .13))
         return {};
     // A connected road network can enclose many blocks. It is still
     // a single line system, often leaving the frame.
-    int tolerance = std::max(1, s.shorter / 260);
+    int tolerance = faint ? 2 : std::max(1, s.shorter / 260);
     // A one-pixel oblique stroke is connected through corners. Use
     // complementary connectivity for ink (8) and enclosed faces (4).
     Regions pigments(close_gaps(ink, s.w, s.h, tolerance), s.w, s.h, true, true);
@@ -1107,7 +1111,8 @@ std::vector<Candidate> pigment_loops(const Scene& s, const std::vector<Candidate
     Mask independent(pigments.parts.size());
     for (size_t i = 1; i < pigments.parts.size(); ++i) {
         const auto& p = pigments.parts[i];
-        if (!p.edge && p.box.area() > .023 * s.n && p.area < .42 * p.box.area()) {
+        if ((!p.edge || (faint && p.edge < .08 * p.perimeter)) && p.box.area() > .023 * s.n &&
+            p.area < (faint ? .56 : .42) * p.box.area()) {
             independent[i] = 1;
             ++strokes;
         }
@@ -1115,7 +1120,7 @@ std::vector<Candidate> pigment_loops(const Scene& s, const std::vector<Candidate
     // Subpixel antialiasing can leave no exact RGB mode along a thin,
     // coloured line. A single pigment component is safe to propose if
     // the line is thin and nearly all its pigment follows the perimeter.
-    bool single = strokes == 1 && fills.empty() && count < .046 * s.n;
+    bool single = !faint && strokes == 1 && fills.empty() && count < .046 * s.n;
     if (strokes < count_needed && !single)
         return {};
     for (int i = 0; i < s.n; ++i)
@@ -1123,8 +1128,20 @@ std::vector<Candidate> pigment_loops(const Scene& s, const std::vector<Candidate
     std::vector<Candidate> out;
     closed_loops(s, ink, tolerance, out);
     std::erase_if(out, [&](const Candidate& c) {
-        if (c.color.chroma() < 48 || c.density < .86 || c.quality < .8)
+        if (c.color.chroma() < (faint ? 17 : 48) || c.density < (faint ? .94 : .86) || c.quality < .8)
             return true;
+        if (faint) {
+            int support = 0;
+            auto points = perimeter(c.mask, s.w, s.h);
+            for (int i : points) {
+                Ink q(s.rgb.data + 3 * i);
+                int along = q.u() * c.color.u() + q.v() * c.color.v();
+                int across = q.u() * c.color.v() - q.v() * c.color.u();
+                support += q.chroma() >= 8 && std::abs(across) < along;
+            }
+            if (support < .77 * points.size())
+                return true;
+        }
         if (single) {
             if (c.density < .94 || c.main.area < .065 * s.n)
                 return true;
@@ -1140,7 +1157,7 @@ std::vector<Candidate> pigment_loops(const Scene& s, const std::vector<Candidate
         // The artwork can have a bright frame around a paler fill.
         // A peer outline must describe an independent part of the map.
         for (const auto& fill : fills) {
-            if (fill.quality < .77f)
+            if (!explains_ink(fill))
                 continue;
             int common = 0;
             for (int i = 0; i < s.n; ++i)
@@ -1153,6 +1170,55 @@ std::vector<Candidate> pigment_loops(const Scene& s, const std::vector<Candidate
     if (out.size() < count_needed && !single)
         return {};
     return out;
+}
+} // namespace
+
+// A line can be a peer of a filled zone or of another line. Remove
+// explained paint before counting independent loops, even if a stroke
+// uses exactly the same colour as a nearby fill.
+std::vector<Candidate> pigment_loops(const Scene& s, const std::vector<Candidate>& fills) {
+    if (s.photo || s.shorter < 20 || s.background.chroma() >= 32)
+        return {};
+    // Chroma subsampling spreads the pigment of a narrow line. Its
+    // luminance usually remains sharp. Use it to locate the line,
+    // then require consistent hue around the complete perimeter.
+    bool neutral = s.shorter <= 384 && s.background.chroma() < 12;
+    Mask ink(s.n), band(neutral ? s.n : 0);
+    for (int i = 0; i < s.n; ++i) {
+        Ink c(s.rgb.data + 3 * i);
+        int chroma = c.chroma();
+        ink[i] = chroma >= 54;
+        if (neutral) {
+            int strength = std::abs(c.value() - s.background.value());
+            band[i] = strength >= 56 || (chroma >= 6 && strength >= 28) || chroma >= 48;
+        }
+    }
+    for (const auto& fill : fills) {
+        if (!explains_ink(fill))
+            continue;
+        for (int i = 0; i < s.n; ++i)
+            if (fill.mask[i]) {
+                ink[i] = 0;
+                // A fragment grouped with a distant fill can be part
+                // of a second outline drawn with the same pen.
+                if (neutral && (!fill.grouped || fill.main.box.contains(i % s.w, i / s.w)))
+                    band[i] = 0;
+            }
+    }
+    if (neutral) {
+        int weak = 0;
+        for (int i = 0; i < s.n; ++i)
+            weak += band[i] && !ink[i];
+        if (weak > .001 * s.n) {
+            auto peers = loop_peers(s, fills, std::move(band), true);
+            if (!peers.empty()) {
+                for (auto& c : peers)
+                    c.pale = true;
+                return peers;
+            }
+        }
+    }
+    return loop_peers(s, fills, std::move(ink), false);
 }
 
 std::vector<Candidate> strokes(const Scene& s) {
