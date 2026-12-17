@@ -291,7 +291,80 @@ def _missed_paint(image, prior, color, count):
     exposed = cv2.countNonZero(near)
     if not 0.002 * count < exposed < 0.08 * count:
         return False
-    return cv2.countNonZero(cv2.erode(near, np.ones((3, 3), np.uint8))) > 0.002 * count
+    if cv2.countNonZero(cv2.erode(near, np.ones((3, 3), np.uint8))) > 0.002 * count:
+        return True
+    # A road with the same hue as the wash can also bisect an opening.
+    # Nearby fragments trigger a fresh surface measurement. Do not join
+    # pieces based on their distance alone.
+    contours, tree = cv2.findContours(prior, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if tree is None:
+        return False
+    holes = [
+        cv2.boundingRect(c)
+        for c, node in zip(contours, tree[0])
+        if node[3] >= 0 and cv2.contourArea(c) > 0.001 * count
+    ]
+    if not 2 <= len(holes) <= 20:
+        return False
+    pad = round(0.02 * min(prior.shape))
+    for i, (x, y, w, h) in enumerate(holes):
+        for u, v, a, b in holes[:i]:
+            if max(u - x - w, x - u - a, v - y - h, y - v - b) <= pad:
+                return True
+    return False
+
+
+def _local_paint(recovered, paint, paper, count):
+    """Keep only independently supported pieces lost to a road or caption."""
+    # Compare cores instead of a one-pixel fringe around the whole map.
+    # The fringe can connect unrelated patches, and colour mixing at
+    # that edge is weak evidence of paint in either direction.
+    inset = cv2.erode(recovered, np.ones((3, 3), np.uint8))
+    minimum = max(40, 0.0004 * count)
+    if cv2.countNonZero(inset) < minimum:
+        return None
+    n, ids, stats, _ = cv2.connectedComponentsWithStats(inset)
+    if not 1 < n <= 1024:
+        return None
+    area = stats[:, cv2.CC_STAT_AREA]
+    supported = (area >= minimum) & (np.minimum(stats[:, 2], stats[:, 3]) >= 5)
+    supported[0] = False
+    if not supported.any():
+        return None
+    ink = np.bincount(ids[paint != 0], minlength=n)
+    bare = np.bincount(ids[paper != 0], minlength=n)
+    supported &= (ink > 0.2 * area) & (bare < 0.015 * area)
+    if not supported.any():
+        return None
+    patch = cv2.dilate(np.uint8(supported[ids]), np.ones((5, 5), np.uint8))
+    return recovered & patch
+
+
+def _split_opening(prior, candidate, paper, paint):
+    """Undo a road crossing only if it split one measured face into pieces."""
+    n, ids, stats, _ = cv2.connectedComponentsWithStats(1 - candidate, connectivity=4)
+    if n > 64:
+        return None
+    parts, original = cv2.connectedComponents(1 - prior, connectivity=4)
+    if parts > 64:
+        return None
+    h, w = prior.shape
+    removed = np.zeros_like(prior)
+    for i, (x, y, width, height, size) in enumerate(stats[1:], 1):
+        if not (x and y and x + width < w and y + height < h):
+            continue
+        if not 0.001 * prior.size < size < 0.16 * prior.size:
+            continue
+        rect = np.s_[y : y + height, x : x + width]
+        face = ids[rect] == i
+        overlap = np.bincount(original[rect][face], minlength=parts)
+        if np.count_nonzero(overlap[1:] > 0.05 * size) < 2 or not (0 < overlap[0] < 0.45 * size):
+            continue
+        change = face & (prior[rect] != 0)
+        exposed = np.count_nonzero(paper[rect][change])
+        if exposed > max(0.3 * overlap[0], 1.7 * np.count_nonzero(paint[rect][change])):
+            removed[rect][change] = 1
+    return prior - removed if removed.any() else None
 
 
 def reconstruct(image, prior, *, survey_rim=False, color=None):
@@ -410,28 +483,71 @@ def reconstruct(image, prior, *, survey_rim=False, color=None):
             votes = cv2.countNonZero(cv2.bitwise_and(paint, recovered))
             votes += cv2.countNonZero(cv2.bitwise_and(paper, removed))
             needs_rim = votes < max(0.006 * count, 0.25 * change)
+            if needs_rim and color is not None and common > 0.996 * count and change < 0.06 * count:
+                patch = _local_paint(recovered, paint, paper, count)
+                if patch is not None:
+                    return Coating(prior | patch, False, tuple(pair[3:]), 0)
+            if needs_rim and color is not None and common < 0.997 * count and votes > 0.30 * change:
+                split = _split_opening(prior, candidate, paper, paint)
+                if split is not None:
+                    return Coating(split, False, tuple(pair[3:]), 0)
     return Coating(candidate, needs_rim, tuple(pair[3:]), estimates)
 
 
-def stroke_envelope(image):
-    """Survey a potential opaque rim independently of the selected fill.
-
-    The convex hull is only a sampling area. A matching fill and a verified
-    source-resolution perimeter are required before using this hypothesis.
-    """
+def _stroke(image, *, faded=False):
     if min(image.shape[:2]) < 120:
         return None
     red, green, blue = cv2.split(image)
     chroma = cv2.max(red, cv2.max(green, blue)) - cv2.min(red, cv2.min(green, blue))
     hist = cv2.calcHist([chroma], [0], None, [256], [0, 256]).ravel()
-    surface, high = np.searchsorted(hist.cumsum(), [0.943 * chroma.size, 0.997 * chroma.size])
-    if high < surface + 23:
+    surface, tail, high = np.searchsorted(
+        hist.cumsum(), chroma.size * np.array([0.943, 0.995, 0.997])
+    )
+    if high < surface + (9 if faded else 23):
         return None
-    line = cv2.compare(chroma, float(max(45, surface + 15, 0.65 * high)), cv2.CMP_GT)
+    threshold = max(45, tail) if faded else max(45, surface + 15, 0.65 * high)
+    line = cv2.compare(chroma, float(threshold), cv2.CMP_GT)
     points = cv2.findNonZero(line)
     if points is None or len(points) < 0.002 * chroma.size:
         return None
     hull = cv2.convexHull(points)
     if not 0.08 * chroma.size < cv2.contourArea(hull) < 0.82 * chroma.size:
         return None
-    return cv2.fillConvexPoly(np.zeros_like(line), hull, 1)
+    return cv2.fillConvexPoly(np.zeros_like(line), hull, 1), line
+
+
+def stroke_envelope(image):
+    """Use the hull to sample a fill independently of the selected mask."""
+    result = _stroke(image)
+    return result[0] if result else None
+
+
+def faded_outline(image, prior):
+    """Test whether parks of similar hue have extended a wash beyond its rim."""
+    stroke = _stroke(image, faded=True)
+    if not stroke:
+        return None
+    survey, peaks = stroke
+    common = cv2.countNonZero(prior & survey)
+    if common < 0.64 * cv2.countNonZero(survey) or not (
+        0.65 * cv2.countNonZero(prior) < common < 0.97 * cv2.countNonZero(prior)
+    ):
+        return None
+    # Remeasure both materials using the visible rim for the survey.
+    # The inferred shape can have any concavities and interior rings.
+    fit = reconstruct(image, survey, survey_rim=True)
+    if fit is None or fit.needs_rim:
+        return None
+    contours = cv2.findContours(fit.mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+    if len(contours) != 1:
+        return None
+    edge = cv2.drawContours(np.zeros_like(peaks), contours, 0, 255, 1)
+    r = max(2, round(0.009 * min(image.shape[:2])))
+    band = np.ones((2 * r + 1,) * 2, np.uint8)
+    # Agreement in both directions. Scattered highlights cannot support
+    # an edge, and a small loop cannot account for a map full of lines.
+    follows = cv2.mean(cv2.dilate(peaks, band), edge)[0] / 255
+    explains = cv2.mean(cv2.dilate(edge, band), peaks)[0] / 255
+    if min(follows, explains) < 0.70:
+        return None
+    return fit, follows

@@ -17,6 +17,7 @@ import numpy as np
 import shapely
 from shapely.geometry import MultiPolygon, Polygon
 
+from .inclusions import _shapes, confirm_island
 from .model_extract import load_onnx_session
 
 MODEL = Path(__file__).with_name("models") / "tonal_v1.onnx"
@@ -107,28 +108,6 @@ def _trace(source, prior, direction, *, second_pass=False):
     return fit, support, step
 
 
-def _shapes(layer, low, high, origin, scale):
-    # A confident centre establishes existence. A lower threshold locates
-    # the margins hidden by overprinted labels.
-    candidates, _ = cv2.findContours(
-        np.uint8(layer > low), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-    )
-    for path in candidates:
-        if cv2.contourArea(path) < 0.00035 * layer.size:
-            continue
-        x, y, w, h = cv2.boundingRect(path)
-        if high > low and layer[y : y + h, x : x + w].max() < high:
-            continue
-        line = cv2.approxPolyDP(path, 0.0025 * min(layer.shape), True)
-        if not 3 <= len(line) <= 256:
-            continue
-        shape = Polygon((line[:, 0] + 0.5) * scale + origin - 0.5)
-        if not shape.is_valid:
-            shape = max(shapely.get_parts(shape.buffer(0)), key=lambda p: p.area, default=None)
-        if shape is not None and not shape.is_empty:
-            yield shape
-
-
 def _colored_ring(chip, coordinates, width):
     # A navigation pin on a monochrome map can have the colour of
     # unpainted paper at its centre. Sample its rim, since a real gap
@@ -174,9 +153,18 @@ def _inside(image, levels, shell, scale, full):
         if any(hole.intersects(a) for a in holes):
             continue
         holes.append(hole)
-        for piece in _shapes(inn, -1.35, 1.35, origin, s * scale):
-            if 0.008 * hole.area < piece.area < 0.68 * hole.area and hole.contains(piece):
-                islands.append(piece)
+        parts = [
+            p
+            for p in _shapes(inn, -1.35, 0, origin, s * scale)
+            if 0.008 * hole.area < p.area < 0.68 * hole.area and hole.contains(p)
+        ]
+        if len(parts) == 1:
+            # A second measurement disambiguates interior patches of
+            # paper which have nearly the same grey as the map tint.
+            if confirm_island(chip, levels, origin, scale, hole, parts[0], float(inn.max())):
+                islands.extend(parts)
+        elif parts:
+            islands.extend(p for p in _shapes(inn, -1.35, 1.35, origin, s * scale) if p in parts)
     if not holes:
         return shell
     body = Polygon(shell.exterior, [h.exterior for h in holes])
@@ -216,6 +204,30 @@ def detect(grid, allow_model):
 
             if not found or score(alt) > score(found):
                 found = alt
+            # An oblique street can attract the fitted line away from
+            # both surfaces, particularly after JPEG resampling. Smooth
+            # the prior and measure the edge again in the source pixels.
+            if (
+                found[1] < 0.78
+                and max(grid.image.shape[:2]) > 128
+                and estimate.exterior.hausdorff_distance(found[0].exterior) > 0.027 * side
+            ):
+                (smooth, _, _), shrink = _read(grid.image, levels, 128)
+                coarse = _surface(np.uint8(smooth > 0), scale * shrink)
+                retry = _trace(grid.source, coarse, direction, second_pass=True)
+                if retry and score(retry) > score(found):
+                    found = retry
+                if (
+                    retry
+                    and found[1] < 0.72
+                    and estimate.exterior.hausdorff_distance(found[0].exterior) > 0.029 * side
+                    and estimate.exterior.hausdorff_distance(coarse.exterior) < 0.021 * side
+                ):
+                    # Two independent scales support the same face. The
+                    # faint band confirms its existence but the path of
+                    # the line has jumped to a stronger street.
+                    smooth = estimate.simplify(max(0.9, 0.006 * side))
+                    found = (smooth, found[1], found[2])
     if not found:
         return None
     shell, support, step = found

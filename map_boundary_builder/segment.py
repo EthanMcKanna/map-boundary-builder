@@ -114,15 +114,17 @@ def segment_image(
         if result is None and (hints.seed_point is not None or hints.target_rgb is not None):
             result = select(grid, predict() or [], simplify_px, guided=True)
     if result is not None:
-        if (
-            not explicit
-            and hints.seed_point is None
-            and hints.target_rgb is None
-            and min(grid.image.shape[:2]) <= 384
-        ):
-            from .detail import refine
+        if not explicit and hints.seed_point is None and hints.target_rgb is None:
+            if min(grid.image.shape[:2]) <= 384:
+                from .detail import refine
 
-            return refine(grid, result, simplify_px, allow_model)
+                result = refine(grid, result, simplify_px, allow_model)
+            if not result.alternatives and (
+                result.pixel_geometry.geom_type != "Polygon" or result.pixel_geometry.interiors
+            ):
+                from .inclusions import verify
+
+                result = verify(grid, result, allow_model)
         return result
     raise ValueError("No service-area polygon could be extracted")
 

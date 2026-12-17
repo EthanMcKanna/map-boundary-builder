@@ -276,6 +276,32 @@ Bytes focus(const Bytes& image, const Bytes& prior, const Bytes& mask, const Byt
     return result;
 }
 
+using Tones = std::array<std::array<float, 3>, 2>;
+std::optional<Tones> tones(const RGB& rgb, const Byte* mask) {
+    Histogram hist[2];
+    for (int y = 0; y < rgb.h; y += 2)
+        for (int x = 0; x < rgb.w; x += 2)
+            hist[mask[y * rgb.w + x] != 0].add(rgb.at(x, y));
+    Tones pair{};
+    for (int j = 0; j < 2; ++j) {
+        const auto& a = hist[j].peak();
+        if (hist[j].total < rgb.w * rgb.h * .012f || a.n < .034f * hist[j].total || !a.n)
+            return {};
+        pair[j] = {float(a.r) / a.n, float(a.g) / a.n, float(a.b) / a.n};
+    }
+    return pair;
+}
+
+std::optional<Tones> surface_colors(const Bytes& image, const Bytes& prior) {
+    RGB rgb(image);
+    if (prior.ndim() != 2 || prior.shape(0) != rgb.h || prior.shape(1) != rgb.w ||
+        rgb.h * rgb.w > 768 * 768)
+        throw std::invalid_argument("Invalid surface grid");
+    const Byte* mask = prior.data();
+    py::gil_scoped_release unlock;
+    return tones(rgb, mask);
+}
+
 // Compute the conditioning features in a single pass over the full image.
 // Quantized modes make a street or label crossing a face an outlier. Use
 // colour differences orthogonal to luminance to measure the amount of ink.
@@ -288,20 +314,12 @@ py::object detail_input(const Bytes& image, const Bytes& prior) {
     float bg[3] = {}, delta[3] = {}, direction[3];
     auto prepare = [&]() {
         py::gil_scoped_release unlock;
-        Histogram hist[2];
-        for (int y = 0; y < h; y += 2)
-            for (int x = 0; x < w; x += 2)
-                hist[mask[y * w + x] != 0].add(rgb.at(x, y));
-        for (int j = 0; j < 2; ++j) {
-            const auto& a = hist[j].peak();
-            if (hist[j].total < w * h * .012f || a.n < .034f * hist[j].total || !a.n)
-                return false;
-            float v[3] = {float(a.r) / a.n, float(a.g) / a.n, float(a.b) / a.n};
-            for (int k = 0; k < 3; ++k)
-                if (j == 0)
-                    bg[k] = v[k];
-                else
-                    delta[k] = v[k] - bg[k];
+        auto pair = tones(rgb, mask);
+        if (!pair)
+            return false;
+        for (int k = 0; k < 3; ++k) {
+            bg[k] = (*pair)[0][k];
+            delta[k] = (*pair)[1][k] - bg[k];
         }
         auto spread = [](const float* a) {
             return std::max({a[0], a[1], a[2]}) - std::min({a[0], a[1], a[2]});
@@ -496,6 +514,7 @@ py::object detail_mask(const Bytes& prior, const Floats& scores, const Floats& f
 
 } // namespace
 void bind_coating(py::module_& m) {
+    m.def("surface_colors", &surface_colors);
     m.def("detail_input", &detail_input);
     m.def("detail_mask", &detail_mask, py::arg("prior"), py::arg("scores"), py::arg("features"),
           py::arg("interior") = py::none());

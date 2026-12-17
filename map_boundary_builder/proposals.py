@@ -15,7 +15,7 @@ import numpy as np
 import shapely
 from shapely.geometry import MultiPolygon, Polygon
 
-from .coating import reconstruct, stroke_envelope
+from .coating import faded_outline, reconstruct, stroke_envelope
 from .extract import ExtractionResult
 from .runtime_config import PROPOSAL_THREADS
 
@@ -726,6 +726,28 @@ def select(grid, candidates, tolerance, *, guided=False, engine=None):
         resolved = _enclosing_rim(grid, [lead], tolerance, engine)
         if resolved is not None:
             return resolved
+        if lead.method == "fill" and selected[0].contour_count > 1:
+            measured = faded_outline(grid.image, lead.mask)
+            if measured:
+                fit, support = measured
+                corrected = Proposal.measured(
+                    grid,
+                    fit.mask,
+                    lead.method,
+                    fit.color,
+                    lead.quality,
+                    lead.density,
+                    lead.evidence,
+                    False,
+                )
+                try:
+                    result = corrected.result(grid, tolerance, engine, single=False)
+                except ValueError:
+                    return selected[0]
+                result.diagnostics.update(coating_reconstructed=True, rim_support=round(support, 4))
+                if fit.estimated_islands:
+                    result.diagnostics["estimated_islands"] = fit.estimated_islands
+                return result
     return replace(selected[0], alternatives=tuple(selected[1:]))
 
 

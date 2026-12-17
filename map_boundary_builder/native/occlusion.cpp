@@ -47,6 +47,35 @@ struct Texture {
         bool plate = word && edges > .48 * n && strokes > .28 * n && changes > .16 * n;
         return variance > 625 && (fine || plate);
     }
+
+    bool fragment(const Region& p, const RGB& rgb) const {
+        // Some of a word can be covered by the reconstructed wash.
+        // Check for glyph edges continuing beyond the remaining gap,
+        // on both sides at the same height. A small isolated mark or
+        // a patch of paper in a road grid is not enough.
+        double n = p.area;
+        if (n > .001 * rgb.w * rgb.h || edges < .68 * n || strokes < .45 * n || changes < .34 * n ||
+            quiet > .26 * n)
+            return false;
+        int h = p.box.height();
+        if (h < 4 || p.box.width() > 3 * h || p.box.y1 >= rgb.h)
+            return false;
+        for (int start : {p.box.x0 - h, p.box.x1}) {
+            int first = std::max(1, start), end = std::min(rgb.w - 1, start + h);
+            if (end - first < h / 2)
+                return false;
+            int hits = 0;
+            for (int y = p.box.y0; y < p.box.y1; ++y)
+                for (int x = first; x < end; ++x) {
+                    auto c = rgb.at(x, y);
+                    int v = luma(c);
+                    hits += std::abs(v - luma(c + 3)) > 40 || std::abs(v - luma(c + 3 * rgb.w)) > 40;
+                }
+            if (hits < .17 * h * (end - first))
+                return false;
+        }
+        return true;
+    }
 };
 
 // A location marker is drawn above the map. Look for the repeated
@@ -143,14 +172,14 @@ bool marker(const RGB& rgb, Rect box) {
 }
 
 // A caption inside an exclusion can dominate its texture. Check for a
-// repeated, saturated perimeter on the map around the word. A few
+// repeated, contrasting perimeter on the map around the word. A few
 // isolated pixels or a single road through the box are not sufficient.
 bool surrounded(const RGB& rgb, Rect box) {
     int w = box.width(), h = box.height();
     if (std::min(w, h) < 12 || box.area() < .001 * rgb.w * rgb.h)
         return false;
     double cx = .5 * (box.x0 + box.x1 - 1), cy = .5 * (box.y0 + box.y1 - 1);
-    int votes[6]{};
+    int votes[6]{}, light = 0, dark = 0;
     for (int k = 0; k < 24; ++k) {
         double a = k * std::numbers::pi / 12;
         double dx = std::cos(a) * .5 * w, dy = std::sin(a) * .5 * h;
@@ -160,18 +189,28 @@ bool surrounded(const RGB& rgb, Rect box) {
             return rgb.at(x, y);
         };
         auto beyond = at(1.54);
-        int peak[6]{};
+        int peak[6]{}, lo = 255, hi = 0;
         for (double r = .7; r < 1.37; r += 1.5 / std::max(w, h)) {
             auto c = at(r);
+            int v = luma(c);
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
             for (int j = 0; j < 6; ++j)
                 peak[j] = std::max(peak[j], int(c[j % 3]) - c[(j % 3 + 1 + j / 3) % 3]);
         }
+        // A monochrome pen has the same polarity against both the
+        // interior paper and the exterior wash, nearly all the way
+        // around the gap. A line through a word will miss most rays.
+        int outer = luma(beyond), inner = luma(at(.5));
+        light += hi > std::max(outer, inner) + 55;
+        dark += lo + 55 < std::min(outer, inner);
         for (int j = 0; j < 6; ++j) {
             int background = beyond[j % 3] - beyond[(j % 3 + 1 + j / 3) % 3];
             votes[j] += peak[j] > std::max(48, background + 27);
         }
     }
-    return *std::max_element(votes, votes + 6) >= 15;
+    return *std::max_element(votes, votes + 6) >= 15 ||
+           (box.area() > .0025 * rgb.w * rgb.h && std::max(light, dark) >= 19);
 }
 
 Ink paper_color(const RGB& rgb, const Regions& gaps) {
@@ -220,7 +259,8 @@ int repair_labels(const RGB& rgb, Mask& area) {
     int count = 0;
     for (size_t k = 1; k < fill.size(); ++k) {
         auto& p = gaps.parts[k];
-        if (!p.edge && ((stats[k].caption(p, std::min(w, h)) && !surrounded(rgb, p.box)) ||
+        if (!p.edge && (((stats[k].caption(p, std::min(w, h)) || stats[k].fragment(p, rgb)) &&
+                         !surrounded(rgb, p.box)) ||
                         (p.area > .43 * p.box.area() && marker(rgb, p.box)))) {
             ++count;
             fill[k] = 1;

@@ -88,8 +88,12 @@ void seal(Mask& mask, const Scene& s, const Mask& raw, const Paint& paint) {
         // On a continuous translucent fill, another layer (a highway
         // or text) can own most of a real cutout. A compact interior
         // patch of clean background is positive evidence of a hole.
+        // Roads crossing several times can cover much of the paper.
+        // Give a broad, solid face more latitude than a thin text halo.
+        bool broad = p.area > .003 * s.n && p.area > .55 * p.box.area() &&
+                     std::min(p.box.width(), p.box.height()) >= .04 * s.shorter;
         bool cutout = !paint.wash && paint.ink.chroma() > 26 && p.area > .0014 * s.n &&
-                      p.area > .36 * p.box.area() && evidence[id] > .095 * p.area;
+                      p.area > .36 * p.box.area() && evidence[id] > (broad ? .055 : .095) * p.area;
         if (p.edge || cutout ||
             (p.area >= std::max(32., s.n * .00032) && p.area > .20 * p.box.area() &&
              std::min(p.box.width(), p.box.height()) >= s.shorter * .015 &&

@@ -56,6 +56,10 @@ def export(kind, checkpoint, path):
     if kind == "caption":
         sample = torch.ones(2, 1, 32, 224)
         axes = {input_name: {0: "n", 3: "width"}, output_name: {0: "n", 1: "length"}}
+    elif kind == "inclusions":
+        sample = torch.ones(1, inputs, 96, 96)
+        axes = None
+        outputs = ["aperture", "island", "presence"]
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.onnx.export(
         model,
@@ -87,6 +91,8 @@ def export(kind, checkpoint, path):
     }
     if kind == "caption":
         meta["production"]["height"] = 32
+    elif kind == "inclusions":
+        meta["production"].update(height=96, width=96)
     path.with_suffix(path.suffix + ".json").write_text(
         json.dumps(meta, indent=2, sort_keys=True) + "\n"
     )
@@ -94,7 +100,9 @@ def export(kind, checkpoint, path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=("detail", "tonal", "districts", "lettering", "caption"))
+    parser.add_argument(
+        "kind", choices=("detail", "tonal", "inclusions", "districts", "lettering", "caption")
+    )
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
