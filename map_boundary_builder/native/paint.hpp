@@ -85,6 +85,8 @@ struct ColorMask {
 };
 
 bool similar_ink(Ink a, Ink b);
+bool underlying(Ink a, Ink b, Ink paper, const std::vector<Ink>& surfaces, bool directional = false);
+std::vector<Ink> exposed_colors(const RGB& rgb, Ink paper, const float* inside);
 ColorMask classify(const Scene& scene, const Paint& paint);
 
 float shape_score(Region region, int w, int h);

@@ -40,3 +40,19 @@ def preserves_topology(mask, geometry):
     except ValueError:
         return False
     return projected.is_valid and _rings(projected) == expected
+
+
+def preserves_partition(masks, shapes):
+    """Shared arcs must match and the union must have exactly the intended openings."""
+    expected = _reference(np.logical_or.reduce(masks))
+
+    def matches(parts):
+        if not shapely.coverage_is_valid(parts):
+            return False
+        union = shapely.coverage_union_all(parts)
+        return union.is_valid and _rings(union) == expected
+
+    if not matches(shapes):
+        return False
+    h, w = masks[0].shape
+    return matches([shape(geometry_to_geojson(g, w, h, _CAMERA)) for g in shapes])

@@ -77,6 +77,8 @@ void bind_occlusion(py::module_&);
 void bind_centerlines(py::module_&);
 void bind_diagram(py::module_&);
 void bind_districts(py::module_&);
+void bind_neighbors(py::module_&);
+void bind_charts(py::module_&);
 void bind_text(py::module_&);
 void bind_rims(py::module_&);
 void bind_regions(py::module_&);
@@ -95,6 +97,8 @@ PYBIND11_MODULE(_boundary_native, m) {
     bind_occlusion(m);
     bind_diagram(m);
     bind_districts(m);
+    bind_neighbors(m);
+    bind_charts(m);
     bind_rims(m);
     bind_regions(m);
     bind_vectors(m);

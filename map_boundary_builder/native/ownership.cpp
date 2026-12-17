@@ -205,7 +205,7 @@ void trace_fragments(const Scene& s, Candidate& small, Candidate& large) {
     // A tip attached through a diagonal is still part of the parent.
     Regions diagonal(ink, s.w, s.h, true, true);
     int tol = std::clamp(int(small.color.chroma() * .36), 14, 42);
-    auto reach = vote(small.mask, s.w, s.h, std::max(1, s.shorter / 7), 1);
+    auto reach = vote(small.mask, s.w, s.h, std::max(1, s.shorter / 6), 1);
     Mask fragment(s.n);
     bool found = false;
     for (size_t id = 1; id < patches.parts.size(); ++id) {
@@ -217,13 +217,16 @@ void trace_fragments(const Scene& s, Candidate& small, Candidate& large) {
         if (std::min({b.x0, b.y0, s.w - b.x1, s.h - b.y1}) < pad || p.area < .18 * b.area())
             continue;
         int core = 0, total = 0, exposed = 0, adjacent = 0;
+        bool distinct = false;
         bool near = false;
         for (int y = b.y0 - pad; y < b.y1 + pad; ++y)
             for (int x = b.x0 - pad; x < b.x1 + pad; ++x) {
                 int i = y * s.w + x;
                 Ink c(s.rgb.data + 3 * i);
                 if (patches.label[i] == int(id)) {
-                    core += c.delta(small.color) < tol;
+                    int distance = c.delta(small.color);
+                    core += distance < tol;
+                    distinct |= 2 * distance < std::min(c.delta(large.color), c.delta(s.background));
                     near |= reach[i];
                 } else {
                     ++total;
@@ -231,7 +234,12 @@ void trace_fragments(const Scene& s, Candidate& small, Candidate& large) {
                     exposed += !large.mask[i] && c.delta(s.background) < 42;
                 }
             }
-        if (!near || core < .24 * p.area || exposed < .17 * total || adjacent < .15 * total)
+        // JPEG chroma can spread across almost the entire width of a
+        // narrow tip. Allow a smaller core if its colour is substantially
+        // closer to the small region than to either adjacent surface.
+        bool tip = distinct && core >= 3 && core >= .16 * p.area && exposed >= .25 * total &&
+                   adjacent >= .25 * total;
+        if (!near || (core < .24 * p.area && !tip) || exposed < .17 * total || adjacent < .15 * total)
             continue;
         found = true;
         for (int y = b.y0; y < b.y1; ++y)

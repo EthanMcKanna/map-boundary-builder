@@ -63,7 +63,7 @@ constexpr Layer lettering_v1[] = {
     {20, 20, 3, 3, 1, 1, -1, 239282, 253706},
     {20, 8, 3, 3, 1, 1, -1, 5554, 11335},
 };
-constexpr Layer parcels_v1[] = {
+constexpr Layer neighbors_v1[] = {
     {3, 16, 4, 4, 2, 2, -1, 16916, 20012},
     {16, 16, 3, 3, 1, 1, -1, 20108, 29348},
     {16, 24, 3, 3, 2, 2, -1, 29444, 43292},
@@ -109,7 +109,8 @@ constexpr Graph graphs[] = {
     {"adcfc6ffec7232b47bc3fd8759c4ee0b84b33f2af431cd004676ce3c912c31ec", "rgb", 213223, 150.0f, 80.0f, false, districts_v1}, // districts_v1.onnx
     {"11448fb193f886170824851e9f176f5f31702690b11df620ff1ee01c6caecf35", "pixels", 658571, 0.0f, 1.0f, false, detail_v1}, // inclusions_v1.onnx
     {"064cdbf1b37fe64fd243979a5b86a24b0b5e1ac759bdb04714c86d7703ad7d39", "rgb", 253860, 127.5f, 80.0f, false, lettering_v1}, // lettering_v1.onnx
+    {"373843dfba0ac2bfa3ca2b917ae0e9c03620420df1078f0da3216257cb910405", "rgb", 653453, 0.0f, 1.0f, false, neighbors_v1}, // neighbors_v1.onnx
     {"cb55e9c9b95f617f72c87e107b008c8ed3cb72d090a68f109eee5a18a0ece94f", "text", 874273, 127.5f, 80.0f, true, caption_v1}, // overprint_v1.onnx
-    {"3f7261c55702a3dae5ce88ebe752d21e9cf88d18bde30f579dcb66860fafb067", "rgb", 653453, 0.0f, 1.0f, false, parcels_v1}, // parcels_v1.onnx
+    {"3f7261c55702a3dae5ce88ebe752d21e9cf88d18bde30f579dcb66860fafb067", "rgb", 653453, 0.0f, 1.0f, false, neighbors_v1}, // parcels_v1.onnx
     {"fee2e20cc67102d8c4c6367ba47ff3ef0c395949aa73b4dccd495547234e1a94", "pixels", 654481, 0.0f, 1.0f, false, tonal_v1}, // tonal_v1.onnx
 };

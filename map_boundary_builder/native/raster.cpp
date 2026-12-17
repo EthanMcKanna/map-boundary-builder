@@ -10,13 +10,8 @@ namespace {
 // Look for a column of long narrow bars of different lengths with a
 // shared margin. In a list or document these are common, in a road grid
 // a line rarely has the same paper immediately above and below it.
-int text_bars(const Bytes& image) {
-    RGB rgb(image);
-    if (rgb.w < 96 || rgb.h < 96)
-        return 0;
-    py::gil_scoped_release release;
-    int step = std::max(1, rgb.w / 256), cols = (rgb.w + step - 1) / step;
-    int r = std::clamp(rgb.h / 61, 3, 12), margin = std::max(1, cols / 60);
+int aligned_runs(const std::vector<uint8_t>& luma, int cols, int height, int r, int contrast) {
+    int margin = std::max(1, cols / 60);
     struct Band {
         int last = -99, count = 0, lo = 65536, hi = 0;
     };
@@ -32,22 +27,30 @@ int text_bars(const Bytes& image) {
             b.last = y;
             b.lo = std::min(b.lo, across);
             b.hi = std::max(b.hi, across);
-            if (b.hi - b.lo > cols * .10)
+            // A justified paragraph or a stack of navigation cards
+            // can have exactly the same right margin throughout. Require
+            // some thickness in that case to spare parallel streets.
+            int mid = y * cols + (x + across) / 2;
+            bool thick = std::abs(luma[mid] - luma[mid - cols]) < 15 ||
+                         std::abs(luma[mid] - luma[mid + cols]) < 15;
+            if (b.hi - b.lo > cols * .10 ||
+                (contrast > 20 && thick && b.count >= 3 && (x < cols * .15 || x > cols * .85) &&
+                 std::abs(x - across) > cols * .27))
                 most = std::max(most, b.count);
         }
     };
-    for (int y = r; y < rgb.h - r; ++y) {
+    for (int y = r; y < height - r; ++y) {
         int start = 0, last = 0;
         for (int j = 0; j <= cols; ++j) {
             bool ink = false;
             if (j < cols) {
-                int x = j * step;
-                int a = Ink(rgb.at(x, y)).value();
+                int i = y * cols + j;
+                int a = luma[i];
                 if (!j || std::abs(a - last) < 9) {
-                    int top = Ink(rgb.at(x, y - r)).value();
-                    if (std::abs(top - a) > 15) {
-                        int bottom = Ink(rgb.at(x, y + r)).value();
-                        ink = std::abs(bottom - a) > 15 && std::abs(top - bottom) < 10;
+                    int top = luma[i - r * cols];
+                    if (std::abs(top - a) > contrast) {
+                        int bottom = luma[i + r * cols];
+                        ink = std::abs(bottom - a) > contrast && std::abs(top - bottom) < 10;
                     }
                 }
                 last = a;
@@ -64,6 +67,29 @@ int text_bars(const Bytes& image) {
             break;
     }
     return most;
+}
+
+int text_bars(const Bytes& image) {
+    RGB rgb(image);
+    if (rgb.w < 96 || rgb.h < 96)
+        return 0;
+    py::gil_scoped_release release;
+    int step = std::max(1, rgb.w / 256), cols = (rgb.w + step - 1) / step;
+    // A line height is independent of the viewport. Work from a single
+    // sampled strip so zoomed cards and small type cost no extra RGB reads.
+    std::vector<uint8_t> luma(cols * rgb.h);
+    for (int y = 0; y < rgb.h; ++y)
+        for (int j = 0; j < cols; ++j)
+            luma[y * cols + j] = Ink(rgb.at(j * step, y)).value();
+    int r = std::clamp(rgb.h / 61, 3, 12);
+    int count = aligned_runs(luma, cols, rgb.h, r, 15);
+    if (count < 5)
+        count = std::max(count, aligned_runs(luma, cols, rgb.h, (r * 3 + 2) / 5, 35));
+    if (count < 5)
+        count = std::max(count, aligned_runs(luma, cols, rgb.h, (r * 3 + 1) / 2, 35));
+    if (count < 3)
+        count = std::max(count, aligned_runs(luma, cols, rgb.h, r + 1, 35));
+    return count;
 }
 
 // Street matching can also ignore a full-width bottom sheet, or a very
@@ -156,6 +182,185 @@ std::array<int, 4> street_window(const Bytes& image) {
     return {0, first, w, border};
 }
 
+// Estimate an inset from support along its entire width and height. In
+// low quality JPEGs the true edge can be spread across multiple columns.
+// Fitting to both margins avoids snapping to the nearest dark road.
+std::optional<std::array<int, 4>> inset(const RGB& rgb) {
+    constexpr int threshold = 8;
+    int w = rgb.w, h = rgb.h;
+    int pad = std::max(2, w / 85);
+    std::array<int, 3> med;
+    for (int k = 0; k < 3; ++k) {
+        std::array<Byte, 128> samples;
+        for (int i = 0; i < 64; ++i) {
+            int y = h * (i * 2 + 1) / 128;
+            samples[2 * i] = rgb.at(pad, y)[k];
+            samples[2 * i + 1] = rgb.at(w - 1 - pad, y)[k];
+        }
+        std::nth_element(samples.begin(), samples.begin() + 64, samples.end());
+        med[k] = samples[64];
+    }
+    Ink paper(med[0], med[1], med[2]);
+    if (paper.chroma() > 16)
+        return {};
+    int matches = 0;
+    for (int i = 0; i < 64; ++i) {
+        int y = h * (i * 2 + 1) / 128;
+        for (int x : {pad, w - 1 - pad})
+            matches += Ink(rgb.at(x, y)).delta(paper) <= 10;
+    }
+    if (matches < 78)
+        return {};
+    auto mean = [](const auto& values, int first, int last) {
+        first = std::max(0, first);
+        last = std::min(int(values.size()), last);
+        if (first >= last)
+            return 0.;
+        return std::accumulate(values.begin() + first, values.begin() + last, 0.) / (last - first);
+    };
+    std::vector<float> rows(h), cols(w);
+    int top = 0, bottom = 0, start = 0, end = 0, active = 0, longest = 0;
+    for (int y = 0; y < h; ++y) {
+        int votes = 0, weak = 0, n = 0;
+        for (int x = w / 12; x < w - w / 12; x += std::max(1, w / 64)) {
+            int d = Ink(rgb.at(x, y)).delta(paper);
+            votes += d > threshold;
+            weak += d > 5;
+            ++n;
+        }
+        rows[y] = float(votes) / n;
+        if (rows[y] < .17f) {
+            if (active && weak > .20 * n && y - end <= std::max(3, w / 100))
+                end = y;
+            continue;
+        }
+        if (y - end > std::max(3, w / 100) || !active) {
+            start = y;
+            active = 0;
+        }
+        end = y;
+        if (++active > longest) {
+            longest = active;
+            top = start;
+            bottom = end + 1;
+        }
+    }
+    if (longest < w * .27 || bottom - top > h * .9 || top < 4 || h - bottom < 4)
+        return {};
+    int l = w, r = 0;
+    for (int x = 0; x < w; ++x) {
+        int votes = 0, n = 0;
+        for (int y = top; y < bottom; y += std::max(1, (bottom - top) / 82)) {
+            votes += Ink(rgb.at(x, y)).delta(paper) > threshold;
+            ++n;
+        }
+        cols[x] = float(votes) / n;
+        // Isolated columns can be ringing at the edge of a JPEG block.
+        if (x >= 2 && cols[x] > .5f && cols[x - 1] > .5f && cols[x - 2] > .5f) {
+            l = std::min(l, x - 2);
+            r = x + 1;
+        }
+    }
+    if (l >= r)
+        return {};
+    // Fit a change of surface, tolerating a single line of ringing
+    // on either side. Saturating the colour contrast stops a dark road
+    // just inside a light map from overwhelming the true edge.
+    auto refine = [&](int edge, int begin, int end, bool vertical, int dir) {
+        int size = vertical ? w : h;
+        int first = std::max(0, edge - 11), last = std::min(size, edge + 11);
+        std::array<float, 22> surface{};
+        for (int j = first; j < last; ++j) {
+            float value = 0;
+            for (int k = 1; k <= 64; ++k) {
+                int i = begin + (end - begin) * k / 65;
+                int d = Ink(vertical ? rgb.at(j, i) : rgb.at(i, j)).delta(paper);
+                value += std::clamp(d - 6, 0, 18) + .14f * std::clamp(d - 24, 0, 50);
+            }
+            surface[j - first] = value / 64;
+        }
+        float best = 2.7f;
+        int result = edge;
+        for (int j = first + 3; j <= last - 3; ++j) {
+            auto at = [&](int offset) { return surface[j - first - (dir < 0) + dir * offset]; };
+            float after = (at(0) * 3 + at(1) * 2 + at(2)) / 6;
+            float prior = (at(-1) * 3 + at(-2) * 2 + at(-3)) / 6;
+            float score = std::min(13.f, after) - 1.15f * std::min(12.f, prior) +
+                          .25f * (after - prior) - .16f * std::abs(j - edge) -
+                          1.8f * std::max(0, (j - edge) * dir - 6);
+            if (score > best) {
+                best = score;
+                result = j;
+            }
+        }
+        return result;
+    };
+    l = refine(l, top, bottom, true, 1);
+    r = refine(r, top, bottom, true, -1);
+    // A long stretch of map on one side may be the same colour
+    // as the card. Test the opposite margin before discarding the box.
+    if (std::abs(l - (w - r)) > .035 * w) {
+        auto extend = [&](int y, int dir) {
+            for (int i = y; i >= 0 && i < h && std::abs(i - y) < w / 5; i += dir) {
+                int votes = 0;
+                for (int x = 1; x < 65; ++x)
+                    votes += Ink(rgb.at(w * x / 65, i)).delta(paper) > 5;
+                if (votes < 12)
+                    return i - dir;
+            }
+            return y;
+        };
+        top = extend(top, -1);
+        bottom = extend(bottom - 1, 1) + 1;
+        l = std::min(l, w - r);
+        r = w - l;
+    }
+    top = refine(top, l, r, false, 1);
+    bottom = refine(bottom, l, r, false, -1);
+    if (l >= r || top >= bottom || std::min(l, w - r) < .018 * w || std::max(l, w - r) > .21 * w)
+        return {};
+    if (mean(cols, l, r) < .44 || mean(cols, 0, l - 3) + mean(cols, r + 3, w) > .66 ||
+        mean(cols, l - 8, l - 2) + mean(cols, r + 2, r + 8) > .85 ||
+        std::min(mean(rows, top - 13, top - 5), mean(rows, bottom + 5, bottom + 13)) > .27)
+        return {};
+    // Settle small disagreements using both margins together.
+    if (std::abs(l - (w - r)) >= 3) {
+        int offset = 0;
+        double best = 0;
+        for (int x = std::max(2, std::min(l, w - r) - 2); x <= std::max(l, w - r) + 2; ++x) {
+            double score = 0;
+            for (int i = 0; i < 64; ++i) {
+                int y = top + (bottom - top) * (2 * i + 1) / 128;
+                for (int dir : {1, -1}) {
+                    int j = dir == 1 ? x : w - 1 - x;
+                    Ink outer(rgb.at(j - dir, y)), inner(rgb.at(j, y));
+                    auto before = Ink(rgb.at(j - dir * 2, y));
+                    score += std::min(50, outer.delta(inner)) - std::min(40, outer.delta(paper)) -
+                             std::min(30, before.delta(paper));
+                }
+            }
+            if (score > best) {
+                best = score;
+                offset = x;
+            }
+        }
+        // With weak evidence err on the side of retaining the map.
+        l = best > 128 * 1.5 ? offset : std::min(l, w - r);
+        r = w - l;
+    }
+    int textured = 0;
+    // Streets in the outer margins indicate a full map.
+    for (int i = 0; i < 96; ++i) {
+        int y = top + (bottom - top) * (2 * i + 1) / 192;
+        for (int k = 0; k < 8; ++k)
+            for (int x : {l * k / 16, w - 1 - (w - r) * k / 16})
+                textured += Ink(rgb.at(x, y)).delta(paper) > 18;
+    }
+    if (textured > 36)
+        return {};
+    return std::array<int, 4>{l, top, r, bottom};
+}
+
 // A map embedded in a tall app card has long, repeated margins. Find the
 // largest such window without using the provider, device size or any text.
 // A false crop is worse than a few extra pixels, so require both side edges
@@ -167,7 +372,7 @@ std::array<int, 4> window(const Bytes& image) {
     if (std::min(w, h) < 100)
         return full;
     py::gil_scoped_release release;
-    int step = std::max(1, w / 640), pad = w / 72;
+
     // Some screenshots have a uniform bezel on all four sides.
     Ink bezel(rgb.at(2, 2));
     auto similar = [&](int x, int y) { return Ink(rgb.at(x, y)).delta(bezel) < 9; };
@@ -202,159 +407,7 @@ std::array<int, 4> window(const Bytes& image) {
     }
     if (h < w * 1.31)
         return full;
-    // Rows are allowed to disagree about the exact edge. A gradual tint
-    // often becomes indistinguishable from the margin on one side.
-    std::vector<Byte> active(h);
-    for (int y = 0; y < h; ++y) {
-        Ink a(rgb.at(pad, y)), b(rgb.at(w - pad - 1, y));
-        if (a.delta(b) > 10 || a.chroma() > 16)
-            continue;
-        int votes = 0;
-        for (int i = 2; i < 63; ++i)
-            votes += Ink(rgb.at(i * w / 64, y)).delta(a) > 6;
-        active[y] = votes >= 15;
-    }
-    int first = 0, last = 0, best = 0, runner = 0;
-    for (int y = 0; y < h;) {
-        if (!active[y]) {
-            ++y;
-            continue;
-        }
-        int start = y, end = y, votes = 0;
-        while (y < h && y <= end + std::clamp(w / 38, 5, 21)) {
-            if (active[y]) {
-                end = y;
-                ++votes;
-            }
-            ++y;
-        }
-        if (votes < (end - start) * .55)
-            continue;
-        if (votes > best) {
-            runner = best;
-            best = votes;
-            first = start;
-            last = end + 1;
-        } else
-            runner = std::max(runner, votes);
-    }
-    if (best < w * .30 || last - first > h * .89 || runner > best * .74)
-        return full;
-    // Estimate the inset jointly from both vertical borders. Score a
-    // persistent step away from the outside colour and penalize content
-    // already visible on its exterior. Multiple samples tolerate JPEG ringing.
-    double largest = 0;
-    int l = 0;
-    for (int offset = std::max(4, w / 54); offset < w / 5; ++offset) {
-        int outside = 0, inside = 0, n = 0;
-        double weight = 0;
-        for (int y = first; y < last; y += std::max(2, (last - first) / 128)) {
-            if (!active[y])
-                continue;
-            for (int dir : {1, -1}) {
-                int x = dir == 1 ? offset : w - offset - 1;
-                Ink paper(rgb.at(dir == 1 ? pad : w - 1 - pad, y));
-                Ink edge(rgb.at(x, y));
-                Ink previous(rgb.at(x - dir, y));
-                int border = Ink(rgb.at(x - dir * 3, y)).delta(paper);
-                int material = Ink(rgb.at(x + dir * 2, y)).delta(paper);
-                outside += border > 10;
-                inside += material > 6;
-                weight += std::clamp(edge.delta(paper) - previous.delta(paper), -10, 26) +
-                          .5 * std::clamp(material - border, -12, 20);
-                ++n;
-            }
-        }
-        if (n < 8 || outside > .23 * n || inside < .32 * n)
-            continue;
-        double score = (weight + inside * 5 - outside * 22) / n;
-        if (score > largest) {
-            l = offset;
-            largest = score;
-        }
-    }
-    if (!l || largest < 6)
-        return full;
-    int r = w - l;
-    int activity = 0, samples = 0;
-    for (int y = first; y < last; y += step * 4)
-        for (int x = l + 5; x < r - 5; x += step * 4) {
-            activity += Ink(rgb.at(x, y)).delta(Ink(rgb.at(x + 4, y))) > 5;
-            ++samples;
-        }
-    if (activity < samples * .035)
-        return full;
-    // Compression can spread a margin over several columns. Resolve the
-    // actual border at the most continuous change across the candidate edge.
-    auto snap = [&](int edge, int start, int stop, bool vertical) {
-        int span = vertical ? w : h, rad = std::max(9, w / 45);
-        int result = edge;
-        double best = 12;
-        for (int j = std::max(1, edge - rad); j < std::min(span, edge + rad); ++j) {
-            int count = 0;
-            double sum = 0;
-            for (int k = start; k < stop; k += step * 2) {
-                auto a = vertical ? rgb.at(j, k) : rgb.at(k, j);
-                auto b = vertical ? rgb.at(j - 1, k) : rgb.at(k, j - 1);
-                int d = Ink(a).delta(Ink(b));
-                sum += std::min(90, d);
-                count += d > 8;
-            }
-            double n = std::ceil(double(stop - start) / (step * 2));
-            double score = (sum + count * 18) / n;
-            if (count > .47 * n && score > best) {
-                best = score;
-                result = j;
-            }
-        }
-        return result;
-    };
-    int x0 = snap(l, first, last, true), x1 = snap(r, first, last, true);
-    // A pale caption can hide one corner in the margin. Continue along
-    // the visible edge while the *interior* still differs from the margins.
-    auto extend = [&](int y, int direction) {
-        int result = y;
-        for (int j = y + direction; j >= 0 && j < h && std::abs(j - y) < w / 14; j += direction) {
-            Ink a(rgb.at(pad, j)), b(rgb.at(w - 1 - pad, j));
-            if (a.delta(b) > 12)
-                break;
-            int n = 0;
-            for (int k = 1; k < 32; ++k)
-                n += Ink(rgb.at(x0 + (x1 - x0) * k / 32, j)).delta(a) > 15;
-            if (n >= 15)
-                result = j;
-            else if (std::abs(j - result) > 3)
-                break;
-        }
-        return result;
-    };
-    int y0 = snap(extend(first, -1), l, r, false), y1 = snap(extend(last - 1, 1) + 1, l, r, false);
-    // Empty land between streets sometimes resembles a phone bezel. A
-    // genuine inset ends in a straight cut even where the overlay stops.
-    auto seam = [&](int edge, int sign, bool vertical) {
-        if (edge < 4 || edge > (vertical ? w : h) - 4)
-            return false;
-        auto at = [&](int along, int across) {
-            return Ink(vertical ? rgb.at(across, along) : rgb.at(along, across));
-        };
-        const Ink margin = at(pad, edge - 3 * sign);
-        int start = vertical ? y0 : x0, end = vertical ? y1 : x1;
-        int cuts = 0, sustained = 0;
-        int distance = std::min({edge - 1, (vertical ? w : h) - edge - 1, std::max(8, w / 80)});
-        for (int i = 1; i <= 64; ++i) {
-            int along = start + (end - start) * i / 65;
-            Ink outside = at(along, edge - 3 * sign);
-            Ink inside = at(along, edge + 2 * sign);
-            cuts += outside.delta(margin) < 10 && outside.delta(inside) >= 7;
-            sustained += outside.delta(at(along, edge + distance * sign)) >= 7;
-        }
-        return cuts >= 24 && sustained >= 18;
-    };
-    // A single horizontal street can span the putative card. A real
-    // inset has a corresponding cut on a perpendicular side as well.
-    if ((!seam(y0, 1, false) && !seam(y1, -1, false)) || (!seam(x0, 1, true) && !seam(x1, -1, true)))
-        return full;
-    return {x0, y0, x1, y1};
+    return inset(rgb).value_or(full);
 }
 
 // A single unpainted street network often closes dozens of cells. A

@@ -124,7 +124,7 @@ def main():
                 quality = (0, 57, 79)[j % 3]
                 for excluded in (False, True):
                     image, masks = scene(seed, count, side, style, excluded, quality)
-                    row = measure(seed, count, style, image, masks)
+                    row = measure(seed, count, style, image, masks, partition=True)
                     row.update(side=side, quality=quality, excluded=excluded)
                     rows.append(row)
                     print(json.dumps(row), file=stream, flush=True)

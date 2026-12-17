@@ -28,7 +28,9 @@ from .runtime_config import (
     env_choice,
 )
 
-_BACKEND = env_choice("MAP_BOUNDARY_MODEL_BACKEND", "auto", {"auto", "native", "opencv", "ort", "coreml"})
+_BACKEND = env_choice(
+    "MAP_BOUNDARY_MODEL_BACKEND", "auto", {"auto", "native", "opencv", "ort", "coreml"}
+)
 _APPLE_ARM64 = platform.system() == "Darwin" and platform.machine() == "arm64"
 try:
     import _boundary_mask
@@ -212,7 +214,9 @@ def _load_session(path: Path) -> InferenceSessionLike:
 
 
 def _cpu_session(path: Path, packaged: bool) -> InferenceSessionLike:
-    if packaged and (_BACKEND in {"opencv", "coreml"} or (_BACKEND in {"auto", "native"} and _APPLE_ARM64)):
+    if packaged and (
+        _BACKEND in {"opencv", "coreml"} or (_BACKEND in {"auto", "native"} and _APPLE_ARM64)
+    ):
         try:
             return _OpenCVSession(path)
         except cv2.error:
@@ -253,6 +257,20 @@ def _ort_session(model_path: Path, coreml_cache: Path | None = None) -> Inferenc
         sess_options=options,
         providers=providers,
     )
+
+
+def rgb_fields(image: np.ndarray, session: InferenceSessionLike, side: int) -> np.ndarray:
+    """Run a fully convolutional field model without distorting the map aspect ratio."""
+    h, w = image.shape[:2]
+    scale = side / min(w, h)
+    interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+    view = cv2.resize(image, (round(w * scale), round(h * scale)), interpolation=interpolation)
+    a, b = view.shape[:2]
+    patch = cv2.copyMakeBorder(view, 0, -a % 16, 0, -b % 16, cv2.BORDER_REPLICATE)
+    tensor = np.ascontiguousarray(patch.transpose(2, 0, 1)[None], dtype=np.float32)
+    tensor -= 128
+    tensor *= 0.01
+    return session.run(None, {"rgb": tensor})[0][0, :, :a, :b]
 
 
 def extract_service_area_from_rgb_with_session(

@@ -600,8 +600,8 @@ py::object line_proposal(const Bytes& image, const Bytes& source) {
     return proposal_item(grid, *loop);
 }
 
-py::list propose(const Bytes& image, std::optional<Seed> tap, std::optional<Color> target,
-                 int threads) {
+py::object propose(const Bytes& image, std::optional<Seed> tap, std::optional<Color> target,
+                   int threads, bool include_palette) {
     if (threads < 1 || threads > 6)
         throw std::invalid_argument("Invalid proposal worker budget");
     RGB rgb(image);
@@ -614,10 +614,31 @@ py::list propose(const Bytes& image, std::optional<Seed> tap, std::optional<Colo
             if (v < 0 || v > 255)
                 throw std::invalid_argument("Invalid color");
     std::vector<Candidate> selected;
+    std::vector<Color> palette;
+    std::optional<Color> paper;
     {
         py::gil_scoped_release release;
         Scene s(rgb);
         bool guided = tap || target;
+        if (include_palette && !guided) {
+            paper = Color{s.background.r, s.background.g, s.background.b};
+            for (const auto& m : s.palette)
+                palette.push_back({m.color.r, m.color.g, m.color.b});
+            // A tiny adjacent face can have a clear peak without enough
+            // area to enter the competitive palette. Only ask the joint
+            // decoder about a second distinct, interior pigment.
+            if (s.palette.size() == 1 && s.shorter <= 320) {
+                Ink main = s.palette[0].color;
+                for (const auto& m : s.modes) {
+                    if (m.count < .003 * s.n || m.border || m.color.chroma() < 36 ||
+                        m.color.delta(s.background) < 38 || m.color.delta(main) < 36 ||
+                        similar_ink(main, m.color))
+                        continue;
+                    palette.push_back({m.color.r, m.color.g, m.color.b});
+                    break;
+                }
+            }
+        }
         std::optional<Ink> desired;
         if (target)
             desired = Ink((*target)[0], (*target)[1], (*target)[2]);
@@ -753,6 +774,8 @@ py::list propose(const Bytes& image, std::optional<Seed> tap, std::optional<Colo
     py::list result;
     for (auto& c : selected)
         result.append(proposal_item(rgb, c));
+    if (include_palette)
+        return py::make_tuple(result, paper, palette);
     return result;
 }
 } // namespace
@@ -760,6 +783,6 @@ py::list propose(const Bytes& image, std::optional<Seed> tap, std::optional<Colo
 void bind_paint(py::module_& m) {
     m.def("isolated_ink", &line_proposal);
     m.def("propose", &propose, py::arg("image"), py::arg("tap"), py::arg("target"),
-          py::arg("threads") = 1);
+          py::arg("threads") = 1, py::arg("include_palette") = false);
 }
 } // namespace boundary

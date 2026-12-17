@@ -18,7 +18,7 @@ import numpy as np
 
 from map_boundary_builder import atlas
 from map_boundary_builder.segment import segment_image
-from tools.export_checks import preserves_topology
+from tools.export_checks import preserves_partition, preserves_topology
 
 STYLES = ("day", "night", "pastel", "same", "outline")
 EXTRAS = ("mixed", "same-mixed")
@@ -58,7 +58,12 @@ def scene(seed, count, style):
             color = colors[0 if style in ("same", "same-mixed") else len(masks)]
             if style == "outline" or (style in EXTRAS and len(masks) % 2):
                 cv2.polylines(
-                    rgb, [ring], True, tuple(map(float, color)), int(rng.integers(3, 7)), cv2.LINE_AA
+                    rgb,
+                    [ring],
+                    True,
+                    tuple(map(float, color)),
+                    int(rng.integers(3, 7)),
+                    cv2.LINE_AA,
                 )
             else:
                 rgb[mask] = rgb[mask] * (1 - alpha) + alpha * color
@@ -76,7 +81,9 @@ def scene(seed, count, style):
     # The legend is another occurrence of one of the colours.
     rgb[12:31, 17:47] = colors[0]
     quality = int(rng.integers(52, 97))
-    jpg = cv2.imencode(".jpg", rgb.astype(np.uint8)[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, quality])[1]
+    jpg = cv2.imencode(
+        ".jpg", rgb.astype(np.uint8)[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, quality]
+    )[1]
     return cv2.imdecode(jpg, 1)[:, :, ::-1].copy(), masks
 
 
@@ -84,7 +91,7 @@ def evaluate(seed, count, style):
     return measure(seed, count, style, *scene(seed, count, style))
 
 
-def measure(seed, count, style, rgb, truth):
+def measure(seed, count, style, rgb, truth, *, partition=False):
     started = perf_counter()
     try:
         primary = segment_image(rgb)
@@ -112,6 +119,13 @@ def measure(seed, count, style, rgb, truth):
     topology_ok = len(results) == count and all(
         preserves_topology(truth[i], results[j].pixel_geometry) for i, j in enumerate(order)
     )
+    coverage_ok = None
+    if partition:
+        coverage_ok = (
+            topology_ok
+            and int(np.max(np.sum([p.mask for p in results], axis=0, dtype=np.uint8))) == 1
+            and preserves_partition(truth, [p.pixel_geometry for p in results])
+        )
     return {
         "seed": seed,
         "count": count,
@@ -120,7 +134,8 @@ def measure(seed, count, style, rgb, truth):
         "methods": [(p.diagnostics or {}).get("method", p.style) for p in results],
         "worst_iou": round(worst, 4),
         "topology_ok": topology_ok,
-        "passed": topology_ok and worst >= 0.90,
+        "coverage_ok": coverage_ok,
+        "passed": topology_ok and coverage_ok is not False and worst >= 0.90,
         "ms": round(elapsed, 2),
     }
 

@@ -1,0 +1,31 @@
+{
+  "architecture": "neighbors-v1",
+  "artifact": {
+    "bytes": 653453,
+    "sha256": "373843dfba0ac2bfa3ca2b917ae0e9c03620420df1078f0da3216257cb910405"
+  },
+  "license": "MIT",
+  "onnx_input_name": "rgb",
+  "onnx_output_name": "terrain",
+  "production": {
+    "input_channels": 3,
+    "logits": [
+      "coverage",
+      "shared_edge",
+      "multiple"
+    ],
+    "spatial_multiple": 16
+  },
+  "training": {
+    "checkpoint": "016000.pt",
+    "script": "tools/train_neighbors.py",
+    "source": "Procedurally generated maps only",
+    "versions": {
+      "numpy": "2.4.6",
+      "onnx": "1.22.0",
+      "opencv-python-headless": "4.10.0.84",
+      "pillow": "12.2.0",
+      "torch": "2.12.1"
+    }
+  }
+}

@@ -7,6 +7,7 @@ native code. Only the few plausible objects cross the Python boundary.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from itertools import pairwise
 from math import isfinite
 
 import _boundary_native as native
@@ -72,10 +73,10 @@ class Grid:
         return mask.view(np.bool_), geometry
 
 
-def vectorize(mask, tolerance):
+def vectorize(mask, tolerance, *, labels=None):
     """Keep the shell/hole tree intact even when a narrow neck simplifies away."""
     for epsilon in dict.fromkeys((tolerance, tolerance * 0.35, 0.0)):
-        rings = native.contours(mask, epsilon)
+        rings = native.contours(mask, epsilon, labels)
         parts = [Polygon(shell, holes) for shell, *holes in rings]
         if not parts:
             raise ValueError("Empty boundary")
@@ -257,7 +258,9 @@ class Proposal:
         ):
             return self._shares_edge(other)
         if other.method == "wash" and (
-            self.method != "wash" or self.color[0] > self.color[2] and other.color[0] < other.color[2]
+            self.method != "wash"
+            or self.color[0] > self.color[2]
+            and other.color[0] < other.color[2]
         ):
             return False
         if other.compact > 0.94 and self.compact < 0.9 and other.area < 0.55 * self.area:
@@ -381,6 +384,31 @@ class Proposal:
         )
 
 
+def shared_results(grid, proposals, simplify_px, engine=None):
+    """Treat the pixels as faces of a single subdivision during simplification."""
+    if not (isfinite(simplify_px) and simplify_px >= 0):
+        raise ValueError("Simplification must be finite and non-negative")
+    labels = np.zeros(grid.image.shape[:2], np.uint8)
+    for i, p in enumerate(proposals, 1):
+        if cv2.countNonZero(cv2.bitwise_and(labels, labels, mask=p.mask)):
+            raise ValueError("Districts overlap")
+        labels[p.mask.view(np.bool_)] = i
+    x, y, right, bottom = grid.window
+    h, w = labels.shape
+    scale = max((right - x) / w, (bottom - y) / h)
+    tolerance = min(simplify_px / scale, max(1.0, min(w, h) / 420))
+    # Very short necks can pinch off if a shortcut crosses another arc.
+    # In that case retry the entire subdivision at the same finer tolerance.
+    for epsilon in dict.fromkeys((tolerance, tolerance * 0.35, 0.0)):
+        shapes = [vectorize(p.mask, epsilon, labels=labels) for p in proposals]
+        if shapely.coverage_is_valid(shapes):
+            return [
+                p._finish(grid, *grid.expand(p.mask, shape), engine, None)
+                for p, shape in zip(proposals, shapes)
+            ]
+    raise ValueError("Unable to trace districts consistently")
+
+
 def _independent_objects(choices):
     """A single foreground prediction can erase genuine peer objects."""
     if len(choices) < 2:
@@ -457,10 +485,39 @@ def _partition(choices):
     )
 
 
+def _panels(choices):
+    if len(choices) < 2:
+        return False
+    p = choices[0]
+    width = p.mask.shape[1]
+    # A column of neutral cards may not contain text at all. Require
+    # both margins to repeat, with space for a caption between cards.
+    if len(choices) >= 3 and all(
+        q.method == "fill" and max(q.color) - min(q.color) < 16 and q.compact > 0.88
+        for q in choices[:3]
+    ):
+        boxes = sorted((cv2.boundingRect(q.mask) for q in choices[:3]), key=lambda b: b[1])
+        x0, _, w0, _ = boxes[0]
+        return (
+            w0 > 0.65 * width
+            and all(abs(x - x0) + abs(w - w0) < 0.05 * width for x, _, w, _ in boxes)
+            and all(a[1] + a[3] < b[1] for a, b in pairwise(boxes))
+        )
+    # Repeated unbacked loops on otherwise smooth panels often come
+    # from the axes and strokes of a line chart.
+    return (
+        p.method == "stroke"
+        and p.surroundings < 0.2
+        and p.texture < 0.2
+        and all(q.method == "stroke" and q.support < 0.12 and q.contrast < 35 for q in choices[:2])
+        and cv2.boundingRect(p.mask)[2] > 0.5 * width
+    )
+
+
 def _chart_baseline(p):
     if (
-        p.method not in {"fill", "stroke", "outline"}
-        or p.texture > 0.21
+        p.method not in {"fill", "wash", "stroke", "outline"}
+        or p.texture > (0.32 if p.noise < 0.12 else 0.21)
         or p.surroundings > 0.25
         or p.density < 0.84
         or p.compact > 0.92
@@ -495,6 +552,10 @@ def _needs_check(choices):
     if not choices:
         return True
     p = choices[0]
+    # A skyline or a patch of shadow can close a loop in a smooth
+    # photograph. Ask for independent evidence before tracing it.
+    if p.area < 0.12 and p.support < 0.60 and p.texture < 0.065 and p.surroundings < 0.05:
+        return True
     # Repeated panes of a chart can share their palette. A single
     # colour may then be a disconnected pair of wedges. Test the whole
     # scene before treating these repeated patches as map objects.
@@ -521,6 +582,20 @@ def _needs_check(choices):
         return True
     if p.method == "blocks":
         return p.quality < 0.8 or p.edge > 0.02
+    # A wide paint step enclosing the same street texture as the
+    # surroundings is strong evidence even on a very sparse map.
+    # A foreground model can split this surface at every crossing.
+    if (
+        len(choices) == 1
+        and p.method == "fill"
+        and p.area > 0.10
+        and p.edge < 0.01
+        and min(p.support, p.quality, p.density) > 0.95
+        and min(p.texture, p.surroundings) > 0.075
+        and 0.6 * p.surroundings < p.texture < 1.6 * p.surroundings
+        and max(p.color) - min(p.color) >= 24
+    ):
+        return False
     # Untextured panels and wedges pass a colour test with near-perfect
     # scores. Check the complete scene before treating a chart or button
     # as a set of map regions. Separated objects remain independent.
@@ -615,6 +690,34 @@ def _needs_check(choices):
         and any(c.method == "fill" and c.area > 0.015 for c in choices[1:])
         and p.area < 0.35
     )
+
+
+def _panel_item(bars, lead, votes):
+    """Distinguish floating controls and open routes from supported regions."""
+    if bars < 2:
+        return False
+    if (
+        lead.area < 0.025
+        and lead.quality < 0.94
+        and (lead.support < 0.4 or (bars >= 5 and lead.method == "model"))
+    ):
+        return True
+    if bars < 3:
+        return False
+    if lead.method == "fill":
+        # The local colour trace can be excellent on a rounded button.
+        return lead.area < 0.04 and lead.compact > 0.8 and bool(votes) and votes[0].support < 0.15
+    if lead.method == "wash" and (lead.support < 0.2 or (lead.edge > 0.02 and lead.contrast < 30)):
+        # A floating panel often sits above a strip of coastline or a
+        # muted street network. Check for independent support at its scale.
+        return bool(votes) and votes[0].support < 0.15 and votes[0].area < lead.area / 2
+    if lead.method == "model" and lead.area < 0.05 and lead.contrast < 25 and lead.quality < 0.95:
+        return True
+    if lead.area >= 0.075 or lead.support >= 0.35:
+        return False
+    if lead.method == "model":
+        return lead.quality < 0.94 or lead.contrast < 30
+    return lead.method in ("stroke", "outline") and lead.contrast < 12 and lead.support < 0.1
 
 
 def _reconcile(candidates, predictions):
@@ -774,8 +877,10 @@ def _ink_contour(grid, ranked, check):
     ink = Proposal.measured(grid, *item)
     if not ink.plausible() or ink.area < 0.065 or ink.compact > 0.95:
         return None
-    if ink.density < 0.93 and ink.evidence < 0.96 and not (
-        ink.density >= 0.76 and ink.evidence >= 0.78 and ink.quality > 0.88
+    if (
+        ink.density < 0.93
+        and ink.evidence < 0.96
+        and not (ink.density >= 0.76 and ink.evidence >= 0.78 and ink.quality > 0.88)
     ):
         return None
     if ranked:
@@ -798,7 +903,11 @@ def _ink_contour(grid, ranked, check):
         # Roads can split one saturated loop into several cells. Preserve
         # independent strokes beyond the rim, including different inks.
         for other in ranked[1:]:
-            if p.peer(other) and other.method == "stroke" and max(other.color) - min(other.color) >= 48:
+            if (
+                p.peer(other)
+                and other.method == "stroke"
+                and max(other.color) - min(other.color) >= 48
+            ):
                 overlap = cv2.countNonZero(cv2.bitwise_and(ink.mask, other.mask))
                 if overlap < 0.82 * other.area * other.mask.size:
                     return None
@@ -866,9 +975,8 @@ def _districts(grid, seed, tolerance, allow_model=None):
     if not (isfinite(tolerance) and tolerance >= 0):
         raise ValueError("Simplification must be finite and non-negative")
     try:
-        choices = [
-            Proposal.measured(grid, *row).result(grid, tolerance, single=False) for row in rows
-        ]
+        proposals = [Proposal.measured(grid, *row) for row in rows]
+        choices = shared_results(grid, proposals, tolerance)
     except ValueError:
         return None
     return replace(choices[0], alternatives=tuple(choices[1:]))
@@ -903,11 +1011,19 @@ def _neutral_overlay(grid, allow_model):
 
 
 def propose(grid, hints, tolerance, *, engine=None, predict=None, allow_model=None):
-    if predict and hints.target_rgb is None:
-        if hints.seed_point is None and native.bare_network(grid.image):
+    gradient = False
+    bars = 0
+    if predict and hints.target_rgb is None and hints.seed_point is None:
+        if native.bare_network(grid.image):
             return None
+        gradient = native.smooth_gradient(grid.image)
+        # Repeated lines of small text can resemble a grid of city
+        # blocks once the gaps between words have been downsampled.
+        bars = native.text_bars(grid.image)
+    if predict and hints.target_rgb is None and not gradient:
         if (
             hints.seed_point is None
+            and bars < 5
             and native.parcel_texture(grid.image)
             and (allow_model is None or allow_model())
         ):
@@ -924,37 +1040,52 @@ def propose(grid, hints, tolerance, *, engine=None, predict=None, allow_model=No
             if result is not None:
                 return result
     tap = grid.point(hints.seed_point)
-    candidates = [
-        Proposal.measured(grid, *item)
-        for item in native.propose(grid.image, tap, hints.target_rgb, PROPOSAL_THREADS)
-    ]
+    items, paper, palette = native.propose(
+        grid.image, tap, hints.target_rgb, PROPOSAL_THREADS, include_palette=True
+    )
+    candidates = [Proposal.measured(grid, *item) for item in items]
     if predict and tap is None and hints.target_rgb is None:
         ranked = _rank(candidates)
-        bars = native.text_bars(grid.image)
+        dashboard = (
+            not ranked
+            or max(len(palette), len(ranked)) >= 2
+            or (ranked[0].texture < 0.40 and ranked[0].surroundings < 0.28)
+        ) and native.chart_geometry(grid.image)
         # A small stack can also be a legend. Only require verification
         # when the leading region has little support of its own.
-        listed = bars >= 5
+        listed = bars >= 5 or gradient
         if bars >= 3 and ranked:
             lead = ranked[0]
-            listed |= (lead.method == "fill" and lead.evidence < 0.5) or (
-                lead.method == "stroke" and lead.support < 0.5
+            listed |= (
+                (bars >= 4 and lead.area < 0.12 and not palette)
+                or (lead.method == "fill" and lead.evidence < 0.5)
+                or (lead.method in {"stroke", "outline", "wash"} and lead.support < 0.5)
+                or (lead.area < 0.12 and lead.support < 0.6)
             )
-        chart = (
+        dashboard = dashboard or _panels(ranked)
+        chart = dashboard or (
             bool(ranked)
             and _chart_baseline(ranked[0])
             and (len(ranked) > 1 or ranked[0].surroundings > 0.01)
         )
+        if not chart and not listed:
+            from .neighbors import detect
+
+            partition = detect(grid, paper, palette, ranked, tolerance, allow_model)
+            if partition is not None:
+                return partition
         check = listed or chart or _needs_check(ranked)
         if (
             check
             and not listed
+            and not dashboard
             and len(ranked) > 1
             and (chart or ranked[0].texture < 0.12)
             and _partition(ranked)
         ):
             check = False
         ink = None
-        if not chart:
+        if not chart and not gradient:
             if bars < 3:
                 ink = _ink_contour(grid, ranked, check)
             elif ranked and ranked[0].method == "stroke" and ranked[0].density > 0.97:
@@ -973,15 +1104,9 @@ def propose(grid, hints, tolerance, *, engine=None, predict=None, allow_model=No
             # means the model was unavailable or deliberately skipped.
             predictions = predict()
             if predictions is not None:
-                candidates = _reconcile(ranked, _rank(predictions))
-                if (
-                    bars >= 3
-                    and candidates
-                    and candidates[0].method == "model"
-                    and candidates[0].area < 0.075
-                    and candidates[0].support < 0.2
-                    and candidates[0].quality < 0.94
-                ):
+                votes = _rank(predictions)
+                candidates = _reconcile(ranked, votes)
+                if candidates and _panel_item(bars, candidates[0], votes):
                     candidates = []
                 if not ranked and len(candidates) == 1:
                     p = candidates[0]
@@ -990,7 +1115,12 @@ def propose(grid, hints, tolerance, *, engine=None, predict=None, allow_model=No
                         and p.quality < 0.9
                         and p.support < 0.2
                         and p.contrast < 20
-                        and _unbacked_arc(grid.image, p.mask)
+                        and (
+                            # Extremely sparse charts can have a line
+                            # close to both sides of a small prediction.
+                            (p.area < 0.04 and p.contrast < 8 and p.texture < 0.06)
+                            or _unbacked_arc(grid.image, p.mask)
+                        )
                     ):
                         candidates = []
     return select(

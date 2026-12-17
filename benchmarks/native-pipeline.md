@@ -109,6 +109,10 @@ and vary with latitude for a given ground distance.
 
 ## Object selection
 
+The [shared boundary checks](neighbors.md) also test whether two exports
+meet exactly, whether text changes the number of exclusions and whether a
+phone frame changes the map extent.
+
 Measure the number of proposals independently of registration. Count a
 strict pass only when that number agrees and every reference mask has
 at least 90% intersection over union (IoU) with its match. These generated

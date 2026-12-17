@@ -13,7 +13,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .model_extract import load_onnx_session
+from .model_extract import load_onnx_session, rgb_fields
 from .proposals import Proposal, vectorize
 
 MODEL = Path(__file__).with_name("models") / "parcels_v1.onnx"
@@ -21,15 +21,7 @@ MODEL = Path(__file__).with_name("models") / "parcels_v1.onnx"
 
 def _fields(image, side=176):
     h, w = image.shape[:2]
-    scale = side / min(w, h)
-    interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
-    view = cv2.resize(image, (round(w * scale), round(h * scale)), interpolation=interpolation)
-    a, b = view.shape[:2]
-    patch = cv2.copyMakeBorder(view, 0, -a % 16, 0, -b % 16, cv2.BORDER_REPLICATE)
-    tensor = np.ascontiguousarray(patch.transpose(2, 0, 1)[None], dtype=np.float32)
-    tensor -= 128
-    tensor *= 0.01
-    logits = load_onnx_session(MODEL).run(None, {"rgb": tensor})[0][0, :, :a, :b]
+    logits = rgb_fields(image, load_onnx_session(MODEL), side)
     # The grid classifier is trained on a spatial average. An isolated
     # patch of regular streets doesn't make the whole map a parcel layer.
     if logits[2].mean() < 6:

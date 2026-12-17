@@ -42,24 +42,6 @@ bool same_pigment(Ink a, Ink b) {
     return (a.r * a.r + a.g * a.g + a.b * a.b) - double(dot) * dot / scale < 18;
 }
 
-// The same ink transmits a fraction of the contrast between two
-// underlying surfaces. If both surfaces are visible elsewhere on the
-// map, that colour shift is not evidence for an additional zone.
-bool underlying(Ink a, Ink b, Ink paper, const std::vector<Ink>& surfaces, bool directional = false) {
-    int r = a.r - b.r, g = a.g - b.g, z = a.b - b.b;
-    for (Ink c : surfaces) {
-        int x = c.r - paper.r, y = c.g - paper.g, v = c.b - paper.b;
-        int scale = x * x + y * y + v * v;
-        int d = r * x + g * y + z * v;
-        if (!scale || (directional && d <= 0) || std::abs(d) < .10 * scale || std::abs(d) > .85 * scale)
-            continue;
-        float residual = r * r + g * g + z * z - float(d) * d / scale;
-        if (residual < 25)
-            return true;
-    }
-    return false;
-}
-
 // Opponent distance is squared. Neighbouring JPEG bins below the first
 // limit represent a single observed mode. Beyond the second limit only
 // a direct colour match can make two tints compete.
@@ -237,6 +219,44 @@ void read_palette(Scene& scene, const std::vector<Bin>& peaks) {
 }
 
 } // namespace
+
+// The same ink transmits a fraction of the contrast between two
+// underlying surfaces. If both surfaces are visible elsewhere on the
+// map, that colour shift is not evidence for an additional zone.
+bool underlying(Ink a, Ink b, Ink paper, const std::vector<Ink>& surfaces, bool directional) {
+    int r = a.r - b.r, g = a.g - b.g, z = a.b - b.b;
+    for (Ink c : surfaces) {
+        int x = c.r - paper.r, y = c.g - paper.g, v = c.b - paper.b;
+        int scale = x * x + y * y + v * v;
+        int d = r * x + g * y + z * v;
+        if (!scale || (directional && d <= 0) || std::abs(d) < .10 * scale || std::abs(d) > .85 * scale)
+            continue;
+        float residual = r * r + g * g + z * z - float(d) * d / scale;
+        if (residual < 25)
+            return true;
+    }
+    return false;
+}
+
+// The regular palette includes peaks from under the overlay. For a
+// proposed subdivision we need independent evidence that the same land
+// cover is also present away from the paint.
+std::vector<Ink> exposed_colors(const RGB& rgb, Ink paper, const float* inside) {
+    std::vector<Bin> hist(32768);
+    const int n = rgb.w * rgb.h;
+    for (int i = 0; i < n; i += 3) {
+        if (inside[i] >= -2.f)
+            continue;
+        Ink c(rgb.data + 3 * i);
+        if (c.chroma() > 12 && c.delta(paper) < 45)
+            hist[index(c)].add(c, false);
+    }
+    std::vector<Ink> surfaces;
+    for (auto& bin : hist)
+        if (bin.total >= .001 * n)
+            surfaces.push_back(bin.average());
+    return surfaces;
+}
 
 bool similar_ink(Ink a, Ink b) {
     if (a.delta(b) < 23 && a.value() >= 238 && b.value() >= 238 && a.chroma() + b.chroma() >= 2 &&
