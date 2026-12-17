@@ -3,7 +3,8 @@
 The marks never enter inference. OpenStreetMap also supplies the road layers,
 so these check image registration, not the accuracy of OpenStreetMap itself.
 Use with the raw output of tools.evaluate_transit_placement and its --pairs
-directory, or pass the original --grand-rapids and --san-francisco images.
+directory, pass the original --grand-rapids and --san-francisco images,
+or specify --real-screenshots to include Las Vegas, Tampa and Orlando.
 """
 
 import argparse
@@ -19,9 +20,15 @@ import numpy as np
 
 from map_boundary_builder.georef_transform import lonlat_to_mercator, pixel_to_lonlat
 from map_boundary_builder.pipeline import PipelineOptions, run_pipeline
+from map_boundary_builder.real_benchmark import resolve_image_path
 from tools.build_street_names import _ways
 
 MARKS = Path(__file__).resolve().parents[1] / "benchmarks" / "junctions.csv"
+SCREENSHOTS = {
+    "vegas": ("zoox-las-vegas-service-area", (622, 584)),
+    "tampa": ("tampa-tesla-sparse-labels", (1048, 988)),
+    "orlando": ("orlando-tesla-sparse-labels", (1100, 994)),
+}
 
 
 def junctions(region, extracts):
@@ -118,6 +125,7 @@ def main():
     parser.add_argument("--placements", type=Path)
     parser.add_argument("--grand-rapids", type=Path)
     parser.add_argument("--san-francisco", type=Path)
+    parser.add_argument("--real-screenshots", type=Path, metavar="DIR")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if bool(args.pairs) != bool(args.placements):
@@ -126,6 +134,14 @@ def main():
         ("gr", args.grand_rapids, (1280, 1012)),
         ("sf", args.san_francisco, (2880, 1620)),
     ]
+    if args.real_screenshots:
+        cases = json.loads(MARKS.with_name("real-screenshot-stress.json").read_text())["cases"]
+        paths = {case["slug"]: case["image"] for case in cases}
+        for name, (slug, size) in SCREENSHOTS.items():
+            path = resolve_image_path(paths[slug], args.real_screenshots)
+            if path is None:
+                parser.error(f"Missing screenshot for {slug}")
+            images.append((name, path, size))
     if not args.pairs and not any(path for _, path, _ in images):
         parser.error("Supply a panel benchmark or at least one original image")
     index = {}

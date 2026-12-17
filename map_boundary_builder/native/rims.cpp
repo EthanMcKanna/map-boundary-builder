@@ -313,13 +313,18 @@ Line axis(const Ring& pixels) {
     return {center, {std::cos(angle), std::sin(angle)}};
 }
 
-Ring intersect(const Ring& pixels, const Ring& rough, double scale, double spacing) {
+Ring intersect(const Ring& pixels, const Ring& rough, double scale, double spacing,
+               bool interrupted = false) {
+    // Across missing ink, match each fitted line to its original endpoint.
+    Ring anchors;
     std::vector<Line> lines;
     Ring observed;
     std::vector<double> dev;
     for (size_t j = 1; j < rough.size(); ++j) {
         P a = rough[j - 1], dir = rough[j] - a;
         double d = length(dir);
+        if (interrupted && d < std::max(5., 1.35 * scale))
+            continue;
         if (d < 2)
             return {};
         dir = dir * (1 / d);
@@ -331,11 +336,17 @@ Ring intersect(const Ring& pixels, const Ring& rough, double scale, double spaci
                 std::abs(dot(p - a, normal(dir))) < scale * 1.32)
                 observed.push_back(p);
         }
-        if (observed.size() < std::max(4., d * .24 / spacing))
+        if (observed.size() < std::max(4., d * .24 / spacing)) {
+            if (interrupted)
+                continue;
             return {};
+        }
         Line line = axis(observed);
-        if (std::abs(dot(line.dir, dir)) < .94)
+        if (std::abs(dot(line.dir, dir)) < .94) {
+            if (interrupted)
+                continue;
             return {};
+        }
         dev.clear();
         auto error = [&](P p) { return std::abs(dot(p - line.center, normal(line.dir))); };
         for (P p : observed)
@@ -344,10 +355,16 @@ Ring intersect(const Ring& pixels, const Ring& rough, double scale, double spaci
         std::nth_element(dev.begin(), mid, dev.end());
         double limit = std::max(1.5, 2 * (*mid));
         std::erase_if(observed, [&](P p) { return error(p) > limit; });
-        if (observed.size() < 3)
+        if (observed.size() < 3) {
+            if (interrupted)
+                continue;
             return {};
+        }
+        anchors.push_back(rough[j]);
         lines.push_back(axis(observed));
     }
+    if (lines.size() < 3)
+        return {};
     Ring polygon;
     for (size_t j = 0; j < lines.size(); ++j) {
         auto a = lines[(j + lines.size() - 1) % lines.size()], b = lines[j];
@@ -356,7 +373,8 @@ Ring intersect(const Ring& pixels, const Ring& rough, double scale, double spaci
         if (std::abs(det) < .018)
             return {};
         P p = a.center + a.dir * (dot(b.center - a.center, n) / det);
-        if (length(p - rough[j]) > scale * 4.5)
+        if (length(p - anchors[(j + anchors.size() - 1) % anchors.size()]) >
+            scale * (interrupted ? 8.5 : 4.5))
             return {};
         polygon.push_back(p);
     }
@@ -364,10 +382,34 @@ Ring intersect(const Ring& pixels, const Ring& rough, double scale, double spaci
     return polygon;
 }
 
+// Intersecting extrapolated sides can produce a small loop at an
+// occluded corner. Exclude it from the competition so it cannot hide a
+// valid second fit. Each candidate has fewer than a hundred edges.
+bool simple(const Ring& ring) {
+    auto cross = [](P p, P q, P r) { return dot(normal(q - p), r - p); };
+    for (size_t i = 1; i < ring.size(); ++i) {
+        P a = ring[i - 1], b = ring[i];
+        for (size_t j = i + 2; j < ring.size(); ++j) {
+            if (i == 1 && j + 1 == ring.size())
+                continue;
+            P c = ring[j - 1], d = ring[j];
+            if (std::max(a[0], b[0]) < std::min(c[0], d[0]) ||
+                std::max(c[0], d[0]) < std::min(a[0], b[0]) ||
+                std::max(a[1], b[1]) < std::min(c[1], d[1]) ||
+                std::max(c[1], d[1]) < std::min(a[1], b[1]))
+                continue;
+            if (cross(a, b, c) * cross(a, b, d) <= 0 && cross(c, d, a) * cross(c, d, b) <= 0)
+                return false;
+        }
+    }
+    return true;
+}
+
 struct Outline {
     Ring polygon;
     double coverage = 0, score = 0;
     Pigment ink{};
+    double step = 0;
 };
 
 // A colour-difference ridge can vanish in a JPEG thumbnail. Measure the
@@ -537,15 +579,21 @@ Outline trace_hairline(const RGB& rgb, const Ring& shell) {
     return {std::move(polygon), coverage, coverage, Pigment{3, 0, 0, 0}};
 }
 
-Outline recover(const RGB& rgb, const Ring& exterior, bool tonal, std::optional<Pigment> known = {}) {
-    int side = std::min(rgb.w, rgb.h);
-    if (side < 120 || exterior.size() < 4 || exterior.size() > 4097)
-        return {};
+bool valid_shell(const RGB& rgb, const Ring& exterior) {
+    if (std::min(rgb.w, rgb.h) < 120 || exterior.size() < 4 || exterior.size() > 4097)
+        return false;
     if (exterior.front() != exterior.back())
         throw std::invalid_argument("Expected a closed shell");
     for (P p : exterior)
         if (!(p[0] >= -1 && p[1] >= -1 && p[0] <= rgb.w && p[1] <= rgb.h))
             throw std::invalid_argument("Shell is outside the raster");
+    return true;
+}
+
+Outline recover(const RGB& rgb, const Ring& exterior, bool tonal, std::optional<Pigment> known = {}) {
+    if (!valid_shell(rgb, exterior))
+        return {};
+    int side = std::min(rgb.w, rgb.h);
     int radius = std::clamp(int(.012 * side), 4, 32);
     double spacing = std::max(1., side / 1280.);
     auto path = uniform(simplify(exterior, .008 * side), spacing);
@@ -597,6 +645,554 @@ Outline recover(const RGB& rgb, const Ring& exterior, bool tonal, std::optional<
     return best;
 }
 
+// A road badge can be the same shade as the fill. Trace the narrow line
+// itself, independently of that fill. Each trial starts on a visible
+// crossing of the coarse shell. Only the visited boundary pixels are read.
+double signed_area(const Ring& ring) {
+    double twice = 0;
+    for (size_t i = 1; i < ring.size(); ++i)
+        twice += dot(normal(ring[i - 1]), ring[i]);
+    return twice * .5;
+}
+
+struct Ridge {
+    const RGB& rgb;
+    int polarity;
+    double threshold;
+    int a = 3, b = 0; // a == 3 selects luminance
+    // A very narrow stroke is blended with two different backgrounds.
+    // Estimate and subtract that step before measuring its centroid.
+    P recenter(P p, P ray) const {
+        double left = level(p - ray * 3.25), right = level(p + ray * 3.25), top = level(p);
+        if (std::max(left, right) >= top - 6)
+            return p;
+        double w = 0, offset = 0;
+        for (double k = -2; k <= 2; k += .5) {
+            double base = left + (right - left) * std::clamp(.5 + .52 * k, 0., 1.);
+            double value = std::max(0., level(p + ray * k) - base);
+            offset += k * value;
+            w += value;
+        }
+        return p + ray * std::clamp(offset / std::max(w, 1.), -.62, .62);
+    }
+    bool on(int x, int y) const {
+        return unsigned(x) < unsigned(rgb.w) && unsigned(y) < unsigned(rgb.h) &&
+               polarity * (a == 3 ? luma(rgb.at(x, y)) : int(rgb.at(x, y)[a]) - rgb.at(x, y)[b]) >
+                   threshold;
+    }
+    double level(P p) const {
+        auto c = rgb.bilinear(p[0], p[1]);
+        return polarity * (a == 3 ? .30 * c[0] + .59 * c[1] + .11 * c[2] : double(c[a] - c[b]));
+    }
+
+    // Follow the outside of 8-connected ink with the background on the
+    // left. The oriented edge, not just the pixel, identifies the stop.
+    Ring walk(int x, int y, int dx, int dy, int& budget) const {
+        int sx = x, sy = y, nx = dx, ny = dy;
+        Ring loop;
+        do {
+            if (--budget <= 0 || loop.size() >= 24000)
+                return {};
+            P p{double(x), double(y)};
+            if (loop.empty() || p != loop.back())
+                loop.push_back(p);
+            int tx = -dy, ty = dx;
+            if (on(x + tx + dx, y + ty + dy)) {
+                x += tx + dx;
+                y += ty + dy;
+                dx = -tx;
+                dy = -ty;
+            } else if (on(x + tx, y + ty)) {
+                x += tx;
+                y += ty;
+            } else {
+                dx = tx;
+                dy = ty;
+            }
+        } while (x != sx || y != sy || dx != nx || dy != ny);
+        if (loop.back() != loop.front())
+            loop.push_back(loop.front());
+        return loop;
+    }
+    Ring locate(const Ring& path, int span, int radius, double area) const {
+        int n = int(path.size());
+        int budget = 72000;
+        for (int j = 0; j < n && budget > 0; j += std::max(1, n / 32)) {
+            P out = direction(path, j, span) * (area > 0 ? -1 : 1);
+            bool horizontal = std::abs(out[0]) > std::abs(out[1]);
+            int dx = horizontal ? (out[0] > 0 ? 1 : -1) : 0;
+            int dy = horizontal ? 0 : (out[1] > 0 ? 1 : -1);
+            int x = int(path[j][0] + .5), y = int(path[j][1] + .5);
+            for (int i = radius * 2; i >= -radius * 2 && budget > 0; --i) {
+                int u = x + i * dx, v = y + i * dy;
+                if (!on(u, v) || on(u + dx, v + dy))
+                    continue;
+                auto loop = walk(u, v, dx, dy, budget);
+                if (loop.size() >= 64 &&
+                    std::abs(signed_area(loop) - std::abs(area)) < .16 * std::abs(area))
+                    return loop;
+            }
+        }
+        return {};
+    }
+
+    // Sample only the run crossing this edge, ignoring parallel letters
+    // and rejecting broad areas where the stroke merges into a symbol.
+    Ring midpoints(const Ring& loop, int span, int radius) const {
+        Ring points;
+        int n = int(loop.size()) - 1;
+        for (int j = 0; j < n; ++j) {
+            P p = loop[j], ray = direction(loop, j, span);
+            auto extent = [&](P delta) {
+                double last = level(p);
+                for (double d = .5; d <= radius; d += .5) {
+                    double v = level(p + delta * d);
+                    if (v <= threshold)
+                        return d - .5 * (threshold - v) / std::max(.01, last - v);
+                    last = v;
+                }
+                return double(radius);
+            };
+            double a = extent(ray), b = extent(ray * -1);
+            if (a + b < radius && a + b > .45) {
+                P c = p + ray * ((a - b) * .5);
+                points.push_back(a + b < 2.6 ? recenter(c, ray) : c);
+            }
+        }
+        return points;
+    }
+
+    // If an opaque panel cuts the rim in two, collect isolated transverse
+    // runs from normals to the rough polygon instead of requiring a loop.
+    Ring fragments(const Ring& path, int span, int radius, double height) const {
+        Ring pixels;
+        for (int i = 0; i < int(path.size()); i++) {
+            P p = path[i], normal = direction(path, i, span);
+            double best = 0, shift = 0;
+            double sum = 0, weighted = 0, peak = 0, start = 0;
+            for (double a = -radius * 2.7; a <= radius * 2.7; a += .5) {
+                double v = level(p + normal * a) - threshold;
+                if (v > 0) {
+                    if (!sum)
+                        start = a;
+                    sum += v;
+                    weighted += a * v;
+                    peak = std::max(peak, v);
+                } else if (sum > 0) {
+                    double x = weighted / sum;
+                    double score = std::min(height, peak) * std::exp(-.55 * std::abs(x) / radius);
+                    if (a - start < radius && peak > .1 * height && score > best) {
+                        best = score;
+                        shift = x;
+                    }
+                    sum = weighted = peak = 0;
+                }
+            }
+            if (best > 0) {
+                P c = p + normal * shift;
+                pixels.push_back(height < 70 ? recenter(c, normal) : c);
+            }
+        }
+        return pixels;
+    }
+};
+
+// A shield touching the stroke can introduce a sharp pair of corners with
+// very little support. Remove narrow spurs by the area of their triangles.
+Ring remove_spurs(Ring rough, double limit) {
+    while (rough.size() > 4) {
+        int n = int(rough.size()) - 1, at = -1;
+        double smallest = limit;
+        for (int j = 0; j < n; ++j) {
+            double score =
+                std::abs(dot(normal(rough[(j + n - 1) % n] - rough[j]), rough[j + 1] - rough[j]));
+            if (score < smallest) {
+                smallest = score;
+                at = j;
+            }
+        }
+        if (at < 0)
+            break;
+        rough.erase(rough.begin() + at);
+        rough.back() = rough.front();
+    }
+    return rough;
+}
+
+// A badge interrupting a stroke may create several short but visually
+// sharp turns. Find straight sections supported on either side of a gap,
+// in the original contour order, before estimating their intersections.
+Ring straight(const Ring& pixels, double side, double spacing, double gap_fraction) {
+    const double min_span = gap_fraction * .52;
+    int n = int(pixels.size());
+    if (n < 60 || n > 10000)
+        return {};
+    auto pos = [&](int i) { return pixels[(i + n) % n]; };
+    double width = std::max(.78, .0014 * side);
+    int r = std::clamp(int(.019 * side / spacing), 4, 36);
+    int gap = std::max(6, int(gap_fraction * side / spacing));
+    struct Track {
+        Line model;
+        int a, b, weight;
+    };
+    std::vector<Track> lines;
+    Ring pts;
+    int budget = 360000;
+    for (int i = 0; i < n; i += r) {
+        pts.clear();
+        for (int k = i - r; k <= i + r; k++)
+            pts.push_back(pos(k));
+        if (length(pts.front() - pts.back()) < r)
+            continue;
+        auto line = axis(pts);
+        auto error = [&](P p) { return std::abs(dot(p - line.center, normal(line.dir))); };
+        if (std::count_if(pts.begin(), pts.end(), [&](P p) { return error(p) > width; }) > r / 3)
+            continue;
+        int a = i, b = i;
+        for (int loop = 0; loop < 3; loop++) {
+            double tol = (loop == 0 ? 1.5 : 1) * width;
+            pts.clear();
+            a = b = i;
+            for (int sign : {-1, 1}) {
+                int& end = sign < 0 ? a : b;
+                for (int k = i + (sign == 1); std::abs(k - i) < n / 2 && std::abs(k - end) < gap;
+                     k += sign) {
+                    P p = pos(k);
+                    if (--budget <= 0)
+                        return {};
+                    if (error(p) > tol)
+                        continue;
+                    if (length(p - pos(end)) > (gap_fraction + .03) * side)
+                        break;
+                    pts.push_back(p);
+                    end = k;
+                }
+            }
+            if (pts.size() < size_t(r))
+                break;
+            line = axis(pts);
+        }
+        double span = length(pos(a) - pos(b));
+        if (span < min_span * side || pts.size() * spacing < .47 * span || pts.size() < .37 * (b - a))
+            continue;
+        lines.push_back({line, a, b, int(pts.size())});
+    }
+    // Keep the best-supported estimate for each side.
+    std::stable_sort(lines.begin(), lines.end(),
+                     [](const auto& a, const auto& b) { return a.weight > b.weight; });
+    std::vector<Track> kept;
+    Mask seen(n);
+    for (auto& line : lines) {
+        int count = 0;
+        for (int k = line.a; k <= line.b; k++)
+            count += !seen[(k + n) % n];
+        if (count < .56 * (line.b - line.a) || count * spacing < min_span * .38 * side)
+            continue;
+        for (int k = line.a; k <= line.b; k++)
+            seen[(k + n) % n] = 1;
+        kept.push_back(line);
+    }
+    int size = int(kept.size());
+    if (size < 3 || size > 64)
+        return {};
+    auto index = [&](auto& a) { return ((a.a + a.b + 2 * n) % (2 * n)); };
+    std::sort(kept.begin(), kept.end(), [&](auto& a, auto& b) { return index(a) < index(b); });
+    Ring polygon;
+    for (int i = 0; i < size; i++) {
+        auto &prev = kept[(i + size - 1) % size], &next = kept[i];
+        auto a = prev.model, b = next.model;
+        double det = dot(a.dir, normal(b.dir));
+        if (std::abs(det) < .02)
+            return {};
+        P p = a.center + a.dir * (dot(b.center - a.center, normal(b.dir)) / det);
+        if (length(p - pos(prev.b)) > .16 * side || length(p - pos(next.a)) > .16 * side)
+            return {};
+        polygon.push_back(p);
+    }
+    polygon.push_back(polygon.front());
+    return polygon;
+}
+
+// Score competing reconstructions against the original raster. A road
+// shield can have the right colour on its edge, but rarely carries the
+// same inside/outside step. A pair of tight turns on a very short edge
+// also requires stronger evidence than an uninterrupted line.
+struct RimFit {
+    const Ridge& ridge;
+    double low, high, side, spacing;
+    int radius, span;
+    size_t samples;
+    Pigment ink;
+    Outline& best;
+    bool estimated_surface;
+
+    void evaluate(Ring poly) const {
+        if (poly.size() < 4)
+            return;
+        for (P p : poly)
+            if (!(p[0] >= -1 && p[0] <= ridge.rgb.w && p[1] >= -1 && p[1] <= ridge.rgb.h))
+                return;
+        Ring scan = uniform(poly, spacing);
+        if (scan.size() < size_t(4 * span) || scan.size() > 2 * samples)
+            return;
+        double winding = signed_area(poly) > 0 ? 1. : -1.;
+        int hits = 0;
+        double gradient = 0, total = 0;
+        for (int j = 0; j < int(scan.size()); ++j) {
+            P p = scan[j], delta = direction(scan, j, span) * radius;
+            double peak = ridge.level(p);
+            double left = ridge.level(p + delta), right = ridge.level(p - delta);
+            gradient += std::clamp(winding * (left - right) / 32., -1., 1.);
+            hits += peak > low + .38 * (high - low) && peak - std::max(left, right) > .2 * (high - low);
+            total += std::clamp((peak - low) / (high - low), 0., 1.);
+        }
+        double coverage = double(hits) / scan.size();
+        if (coverage <= .64 &&
+            !(estimated_surface && side <= 384 && coverage >= .29 && gradient > .65 * scan.size()))
+            return;
+        double kinks = 0;
+        for (size_t j = 0; j + 1 < poly.size(); ++j) {
+            P u = poly[j] - poly[j ? j - 1 : poly.size() - 2], v = poly[j + 1] - poly[j];
+            double a = length(u), b = length(v);
+            if (std::min(a, b) < .1)
+                return;
+            double bend = 1 - dot(u, v) / (a * b);
+            kinks += bend * std::max(0., 1 - std::min(a, b) / (.115 * side));
+        }
+        double step = gradient / scan.size();
+        double score =
+            total / scan.size() + .45 * step + coverage - .006 * poly.size() -
+            .90 * scan.size() / samples -
+            .04 * kinks *
+                (estimated_surface && step < .94 ? 1 : std::clamp((.97 - coverage) * 10., 0., 1.));
+        if (score > best.score && simple(poly))
+            best = {std::move(poly), coverage, score, ink, step};
+    }
+
+    void solve(const Ring& pixels, double pitch) const {
+        // Try progressively larger gaps for interrupted straight sides.
+        for (double gap : {.044, .076, .11, .158})
+            evaluate(straight(pixels, side, pitch, gap));
+
+        // Non-uniform sides can be too short to grow a line from. Use
+        // ordered vertices at several scales, then refit their supports.
+        Ring reference = filtered_ring(pixels), previous;
+        auto fit = [&](const Ring& rough, double tolerance) {
+            if (rough.size() < 4 || rough.size() > 96 || previous == rough)
+                return;
+            previous = rough;
+            if (best.coverage < .83 && estimated_surface)
+                evaluate(rough);
+            evaluate(intersect(pixels, rough, std::max({tolerance, .0035 * side, 1.55}), pitch, true));
+        };
+        for (double fraction : {.002, .0038, .008, .015}) {
+            double tolerance = std::max(.82, side * fraction);
+            fit(simplify(reference, tolerance), tolerance);
+        }
+        double tolerance = std::max(.85, .0025 * side);
+        auto rough = simplify(reference, tolerance);
+        if (rough.size() > 111)
+            return;
+        for (double area : {.00025, .00065, .0013, .0025, .005}) {
+            rough = remove_spurs(std::move(rough), area * side * side);
+            fit(rough, tolerance);
+        }
+    }
+};
+
+double median(std::vector<double>& values) {
+    auto mid = values.begin() + values.size() / 2;
+    std::nth_element(values.begin(), mid, values.end());
+    return *mid;
+}
+
+Outline trace_rim(const RGB& rgb, const Ring& exterior, bool tonal, int surface_polarity = 0) {
+    if (!valid_shell(rgb, exterior))
+        return {};
+    double area = signed_area(exterior);
+    if (std::abs(area) < .015 * rgb.w * rgb.h)
+        return {};
+    int side = std::min(rgb.w, rgb.h);
+    int radius = std::clamp(int(.012 * side), 5, 32);
+    double spacing = std::max(1., side / 1280.);
+    auto path = uniform(simplify(exterior, .008 * side), spacing);
+    int span = std::max(3, int(radius / spacing));
+    if (path.size() < size_t(4 * span) || path.size() > 12000)
+        return {};
+
+    Outline best;
+    std::optional<Pigment> color;
+    if (!surface_polarity)
+        color = pigment(rgb, path, span, radius * 2, false);
+    if (!color && !tonal)
+        return {};
+    Pigment ink = color.value_or(Pigment{3, 0, 0, 0});
+    for (int polarity : {1, -1}) {
+        if ((surface_polarity && surface_polarity != polarity) || (color && polarity < 0))
+            continue;
+        Ridge ridge{rgb, polarity, 0, ink.a, ink.b};
+        std::vector<double> peaks, flanks;
+        for (int j = 0; j < int(path.size()); j += std::max(1, int(path.size() / 192))) {
+            P ray = direction(path, j, span);
+            auto sample = [&](int k) { return ridge.level(path[j] + ray * k); };
+            double high = -256;
+            for (int k = -radius; k <= radius; ++k)
+                high = std::max(high, sample(k));
+            peaks.push_back(high);
+            flanks.push_back(std::max(sample(-2 * radius), sample(2 * radius)));
+        }
+        double high = median(peaks), low = median(flanks);
+        // At thumbnail scale subpixel strokes can disappear into the
+        // baseline across much of the perimeter. Look for a brighter
+        // population, then apply the same full perimeter support test.
+        if (surface_polarity && high - low < 32) {
+            auto q = peaks.begin() + peaks.size() * 73 / 100;
+            std::nth_element(peaks.begin(), q, peaks.end());
+            high = *q;
+        }
+        if (high - low < (surface_polarity && side <= 384 ? 12 : 19))
+            continue;
+        RimFit fit{ridge,       low, high, double(side),          spacing, radius, span,
+                   path.size(), ink, best, bool(surface_polarity)};
+        if (surface_polarity)
+            for (double eps : {.002, .004, .007, .012}) {
+                auto initial = simplify(exterior, eps * side);
+                if (initial.size() <= 96)
+                    fit.evaluate(initial);
+            }
+        struct Trial {
+            double level;
+            bool closed;
+        };
+        for (auto trial : std::array<Trial, 5>{
+                 {{.54, true}, {.62, false}, {.36, true}, {.34, false}, {.72, true}}}) {
+            ridge.threshold = low + trial.level * (high - low);
+            if (trial.closed) {
+                Ring loop = ridge.locate(path, span, radius, area);
+                if (loop.empty())
+                    continue;
+                auto pixels = ridge.midpoints(loop, std::min(radius, 10), radius);
+                if (pixels.size() >= .58 * loop.size())
+                    fit.solve(pixels, 1.);
+            } else {
+                auto pixels = ridge.fragments(path, span, radius, high - ridge.threshold);
+                if (pixels.size() >= 8 && pixels.size() >= .42 * path.size())
+                    fit.solve(pixels, spacing);
+            }
+            if (best.coverage > .993 && best.polygon.size() < 15)
+                return best;
+        }
+        // A coarse trace may detour around a label by more than the
+        // search radius. Resample from the first supported fit.
+        if (best.coverage < .987 && !best.polygon.empty()) {
+            auto aligned = uniform(best.polygon, spacing);
+            for (double fraction : {.37, .65}) {
+                ridge.threshold = low + fraction * (high - low);
+                auto pix = ridge.fragments(aligned, span, radius, high - ridge.threshold);
+                if (pix.size() >= 8 && pix.size() >= .52 * aligned.size())
+                    fit.solve(pix, spacing);
+            }
+        }
+    }
+    return best;
+}
+
+// Two surfaces sufficiently far apart in brightness to support a
+// neutral overlay. Sample before allocating a full-resolution plane.
+// The border selects the background, not the size of either region.
+std::optional<std::array<int, 2>> tone_levels(const Bytes& image) {
+    RGB rgb(image);
+    if (std::min(rgb.w, rgb.h) < 120)
+        return {};
+    int dx = std::max(1, rgb.w / 65), dy = std::max(1, rgb.h / 65);
+    std::array<int, 256> values{}, edge{};
+    std::array<int, 256> red{}, blue{};
+    int total = 0, outer = 0, tint = 0;
+    for (int y = 0; y < rgb.h; y += dy) {
+        for (int x = 0; x < rgb.w; x += dx) {
+            auto c = rgb.at(x, y);
+            tint += std::max({c[0], c[1], c[2]}) - std::min({c[0], c[1], c[2]}) > 30;
+            ++values[c[1]];
+            red[c[1]] += std::clamp(c[0] - c[1], -40, 40);
+            blue[c[1]] += std::clamp(c[2] - c[1], -40, 40);
+            ++total;
+            if (x < 5 * dx || y < 5 * dy || x + 5 * dx >= rgb.w || y + 5 * dy >= rgb.h) {
+                ++edge[c[1]];
+                ++outer;
+            }
+        }
+    }
+    if (tint > .15 * total)
+        return {};
+    auto quantile = [](const auto& hist, int rank) {
+        for (int i = 0; i < 255; ++i)
+            if ((rank -= hist[i]) < 0)
+                return i;
+        return 255;
+    };
+    int base = quantile(edge, outer / 2);
+    bool light = base >= 128;
+    if (light) {
+        std::reverse(values.begin(), values.end());
+        base = 255 - base;
+    }
+    int lo = quantile(values, total / 5), hi = quantile(values, total * 3 / 4);
+    if (hi - lo < 21)
+        return {};
+    auto mode = [&](int a, int b) {
+        int best = a, weight = 0;
+        for (int i = a; i < b; i++) {
+            int sum = 0;
+            for (int k = std::max(i - 4, 0); k <= std::min(i + 4, 255); k++)
+                sum += values[k] * (5 - std::abs(k - i));
+            if (sum > weight) {
+                weight = sum;
+                best = i;
+            }
+        }
+        return best;
+    };
+    int mid = lo + int(std::round(.52 * (hi - lo)));
+    int low_mode = mode(0, mid);
+    hi = mode(mid, 256);
+    if (hi - low_mode < 21 && hi - base >= 22)
+        low_mode = mode(0, std::min(mid, base + 9));
+    lo = low_mode;
+    if (hi - lo < 21 || base > lo + .45 * (hi - lo))
+        return {};
+    // A faint dye can shift every pixel by a little in the same
+    // direction without any single pixel looking very saturated.
+    // Retain that information for the colour separator. Group by the
+    // two measured levels so isolated symbols have little influence.
+    auto tint_at = [&](int level, const auto& channel) {
+        int sum = 0, n = 0;
+        for (int i = std::max(0, level - 5); i <= std::min(255, level + 5); ++i) {
+            n += values[i];
+            sum += channel[light ? 255 - i : i];
+        }
+        return double(sum) / std::max(1, n);
+    };
+    double u = tint_at(hi, red) - tint_at(lo, red);
+    double v = tint_at(hi, blue) - tint_at(lo, blue);
+    if (std::max({std::abs(u), std::abs(v), std::abs(u - v)}) >= 18)
+        return {};
+    return std::array<int, 2>{light ? 255 - lo : lo, light ? 255 - hi : hi};
+}
+
+py::object band(const Bytes& image, const Ring& shell, int polarity) {
+    RGB rgb(image);
+    if (polarity != 1 && polarity != -1)
+        throw std::invalid_argument("Expected light or dark ink");
+    Outline best;
+    {
+        py::gil_scoped_release unlock;
+        best = trace_rim(rgb, shell, true, polarity);
+    }
+    if (best.polygon.empty())
+        return py::none();
+    return py::make_tuple(best.polygon, best.coverage, best.step);
+}
+
 py::object outline(const Bytes& image, const Ring& shell, const std::vector<Ring>& holes, bool tonal) {
     RGB src(image);
     Outline best;
@@ -604,6 +1200,12 @@ py::object outline(const Bytes& image, const Ring& shell, const std::vector<Ring
     {
         py::gil_scoped_release unlock;
         best = recover(src, shell, tonal);
+        bool strong = best.coverage > .965 && best.ink.a < 3 && best.polygon.size() <= 28;
+        if (!strong && (tonal || !best.polygon.empty())) {
+            auto ridge = trace_rim(src, shell, tonal);
+            if (ridge.coverage > .86)
+                best = std::move(ridge);
+        }
         if (tonal && best.polygon.empty())
             best = trace_hairline(src, shell);
         if (!best.polygon.empty() && best.ink.a < 3 && holes.size() <= 32) {
@@ -622,6 +1224,8 @@ py::object outline(const Bytes& image, const Ring& shell, const std::vector<Ring
 } // namespace
 
 void bind_rims(py::module_& m) {
+    m.def("tone_levels", &tone_levels);
+    m.def("band", &band);
     m.def("outline", &outline);
 }
 } // namespace boundary

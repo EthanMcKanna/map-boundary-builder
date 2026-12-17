@@ -451,15 +451,28 @@ py::object detail_mask(const Bytes& prior, const Floats& scores, const Floats& f
                 // Demand stronger material evidence outside an exclusion,
                 // where an embedded island cannot explain the extra patch.
                 if (fg && outer[k] > .86 * part.area) {
-                    if (!backing || coating[k] < .72 * part.area)
+                    if (!matched || !backing || coating[k] < .72 * part.area)
                         keep = keep && peak[k] >= 5.3f;
+                    if (!backing && coating[k] < .65 * part.area)
+                        keep = false;
                 }
+                // A park inside the cutout can be a convincing island
+                // by shape. If it was absent from the colour trace and
+                // its pixels still show no tint, require a clear margin.
+                // Tiny islands can fit entirely under a word or its halo.
+                if (fg && part.area > 200 && !prior_votes[k] && !backing && !clear && peak[k] < 4.5f)
+                    keep = false;
                 if (!fg && !matched) {
                     if (!backing && peak[k] < 5.8f)
                         keep = false;
                     if (backing && visible[k] > .52 * part.area && peak[k] > 2.f &&
                         coating[k] > -.06f * part.area)
                         keep = true;
+                    // A sliver of bright plate beside a pin can vote
+                    // for paper locally. Check the entire proposed gap.
+                    if ((coating[k] > .62 * part.area && peak[k] < 5.8f) ||
+                        (part.area < .003 * size && peak[k] < 3.5f))
+                        keep = false;
                 }
                 discard[k] = part.area < std::max(9., .00027 * size) || !keep;
             }

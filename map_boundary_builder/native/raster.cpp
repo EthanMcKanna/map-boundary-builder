@@ -91,7 +91,8 @@ std::array<int, 4> street_window(const Bytes& image) {
             return 0;
         };
         int l = edge(true, false), r = edge(true, true), t = edge(false, false), b = edge(false, true);
-        if (l > w * .035 && t > h * .035 && std::abs(l - r) <= w * .012 && std::abs(t - b) <= h * .015) {
+        if (l > w * .035 && t > h * .035 && std::abs(l - r) <= w * .012 &&
+            std::abs(t - b) <= h * .015) {
             int visible = 0;
             for (int i = 0; i < 50; ++i) {
                 int x = l + (w - r - l - 1) * i / 49, y = t + (h - b - t - 1) * i / 49;
@@ -330,22 +331,124 @@ std::array<int, 4> window(const Bytes& image) {
     int y0 = snap(extend(first, -1), l, r, false), y1 = snap(extend(last - 1, 1) + 1, l, r, false);
     // Empty land between streets sometimes resembles a phone bezel. A
     // genuine inset ends in a straight cut even where the overlay stops.
-    auto seam = [&](int edge, int sign) {
-        if (edge < 4 || edge > h - 4)
+    auto seam = [&](int edge, int sign, bool vertical) {
+        if (edge < 4 || edge > (vertical ? w : h) - 4)
             return false;
-        const Ink margin(rgb.at(pad, edge - 3 * sign));
-        int cuts = 0;
+        auto at = [&](int along, int across) {
+            return Ink(vertical ? rgb.at(across, along) : rgb.at(along, across));
+        };
+        const Ink margin = at(pad, edge - 3 * sign);
+        int start = vertical ? y0 : x0, end = vertical ? y1 : x1;
+        int cuts = 0, sustained = 0;
+        int distance = std::min({edge - 1, (vertical ? w : h) - edge - 1, std::max(8, w / 80)});
         for (int i = 1; i <= 64; ++i) {
-            int x = x0 + (x1 - x0) * i / 65;
-            Ink outside(rgb.at(x, edge - 3 * sign));
-            Ink inside(rgb.at(x, edge + 2 * sign));
+            int along = start + (end - start) * i / 65;
+            Ink outside = at(along, edge - 3 * sign);
+            Ink inside = at(along, edge + 2 * sign);
             cuts += outside.delta(margin) < 10 && outside.delta(inside) >= 7;
+            sustained += outside.delta(at(along, edge + distance * sign)) >= 7;
         }
-        return cuts >= 24;
+        return cuts >= 24 && sustained >= 18;
     };
-    if (!seam(y0, 1) && !seam(y1, -1))
+    // A single horizontal street can span the putative card. A real
+    // inset has a corresponding cut on a perpendicular side as well.
+    if ((!seam(y0, 1, false) && !seam(y1, -1, false)) || (!seam(x0, 1, true) && !seam(x1, -1, true)))
         return full;
     return {x0, y0, x1, y1};
+}
+
+// A single unpainted street network often closes dozens of cells. A
+// recognizer can confidently pick one, especially when a label is present.
+// Require one flat, neutral surface and a single network which continues
+// through all four sides. Spare any broad patch or independent stroke.
+bool bare_network(const Bytes& image) {
+    RGB rgb(image);
+    int w = rgb.w, h = rgb.h, n = w * h, side = std::min(w, h);
+    if (side < 120 || n > 1024 * 1024)
+        return false;
+    py::gil_scoped_release unlock;
+    std::array<int, 256> levels{};
+    int tint = 0, sampled = 0;
+    int step = std::max(1, side / 72);
+    for (int y = 0; y < h; y += step)
+        for (int x = (y / step) % step; x < w; x += step) {
+            Ink c(rgb.at(x, y));
+            tint += c.chroma() > 30;
+            levels[c.value()]++;
+            ++sampled;
+        }
+    if (tint > .0015 * sampled)
+        return false;
+    int paper = std::max_element(levels.begin(), levels.end()) - levels.begin();
+    int plain = std::accumulate(levels.begin() + std::max(0, paper - 5),
+                                levels.begin() + std::min(256, paper + 6), 0);
+    if (plain < .53 * sampled || plain > .99 * sampled)
+        return false;
+    Mask ink(n), dist(n);
+    std::array<int, 256> counts{};
+    int total = 0;
+    tint = 0;
+    for (int i = 0; i < n; i++) {
+        Ink pixel(rgb.data + 3 * i);
+        int d = std::abs(pixel.value() - paper);
+        dist[i] = Byte(d);
+        counts[d]++;
+        tint += pixel.chroma() > 30;
+        ink[i] = d > 12;
+        total += ink[i];
+    }
+    if (tint > .0015 * n || total < .014 * n || total > .45 * n)
+        return false;
+    Regions regions(ink, w, h, true, true);
+    int main = 0;
+    for (size_t k = 1; k < regions.parts.size(); ++k) {
+        auto& p = regions.parts[k];
+        if (p.area > .57 * total && p.box.width() == w && p.box.height() == h)
+            main = int(k);
+        else if (p.box.area() > .10 * n)
+            return false;
+    }
+    if (!main)
+        return false;
+    int exits = 0;
+    auto count = [&](int i, int length, int stride) {
+        bool previous = false;
+        for (int j = 0; j < length; j++, i += stride) {
+            bool present = regions.label[i] == main;
+            exits += present && !previous;
+            previous = present;
+        }
+    };
+    count(0, w, 1);
+    count(n - w, w, 1);
+    count(0, h, w);
+    count(w - 1, h, w);
+    if (exits < 6)
+        return false;
+    // A separate wash can overlap the street component. It will contain
+    // a two-dimensional patch of tone away from the paper.
+    int r = std::max(3, int(std::ceil(.034 * side)));
+    for (int i = 0; i < n; ++i)
+        ink[i] = dist[i] >= 7;
+    auto interior = smooth(ink, w, h, r, .93);
+    if (std::count(interior.begin(), interior.end(), Byte(1)) > .002 * n)
+        return false;
+    // The perimeter may have stronger contrast than the streets. A long
+    // connected trace in that band is distinct evidence, unlike glyphs.
+    // A uniformly painted hairline can have a higher histogram peak
+    // than all the compressed streets. Compare to their median instead.
+    int contrast = 13, rank = (total + 1) / 2;
+    while (contrast < 255 && (rank -= counts[contrast]) > 0)
+        ++contrast;
+    for (int i = 0; i < n; i++)
+        ink[i] = dist[i] > contrast * 1.55;
+    Regions strong(ink, w, h, true, true);
+    for (size_t j = 1; j < strong.parts.size(); ++j) {
+        auto& part = strong.parts[j];
+        if (part.box.area() > .018 * n || part.area > .006 * n)
+            return false;
+    }
+    return true;
 }
 
 std::array<double, 9> measure(const Bytes& image, const Bytes& bitmap, std::array<int, 3> color) {
@@ -370,8 +473,8 @@ std::array<double, 9> measure(const Bytes& image, const Bytes& bitmap, std::arra
         for (int x = 0, i = y * w; x < w; ++x, ++i) {
             Ink c(src.data + 3 * i);
             if (x > 0 && y > 0) {
-                int lap =
-                    std::max(c.delta(Ink(src.data + 3 * (i - 1))), c.delta(Ink(src.data + 3 * (i - w))));
+                int lap = std::max(c.delta(Ink(src.data + 3 * (i - 1))),
+                                   c.delta(Ink(src.data + 3 * (i - w))));
                 if (mask[i]) {
                     inside += lap > 5;
                     deviation += lap;
@@ -536,6 +639,7 @@ void bind_raster(py::module_& m) {
     m.def("window", &window);
     m.def("street_window", &street_window);
     m.def("text_bars", &text_bars);
+    m.def("bare_network", &bare_network);
     m.def("measure", &measure);
     m.def("learned", &learned);
 }

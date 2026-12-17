@@ -299,13 +299,15 @@ std::vector<Candidate> shaded_blocks(const Scene& s, const Paint& paint, const M
         if (shape < .72f)
             continue;
         Mask mask(s.n);
-        int backing = 0, cores = 0, near = 0;
+        int backing = 0, cores = 0, near = 0, gap_light = 0;
         for (int i = 0; i < s.n; ++i)
             if (zones.label[i] == id) {
                 mask[i] = 1;
                 backing += raw[i];
                 cores += core[i];
                 near += color[i];
+                if (!core[i])
+                    gap_light += Ink(s.rgb.data + 3 * i).value();
             }
         float density = float(balanced ? near : backing) / r.area;
         // Secondary ink can classify the shadow of an adjacent zone.
@@ -317,7 +319,17 @@ std::vector<Candidate> shaded_blocks(const Scene& s, const Paint& paint, const M
         // Dense paint with few block-sized cores is usually a continuous
         // tint interrupted by type. On a real block map the intervening
         // roads leave visible unshaded gaps, even on an irregular grid.
-        if (density > .80f && 3 * support < 2 * strong)
+        if ((density > .80f && 3 * support < 2 * strong) ||
+            (density > .90f && 8 * support < 7 * strong))
+            continue;
+        // With a continuous translucent wash even the streets carry the
+        // tint. Between the solid cores their tone can go further away
+        // from the paper, instead of returning towards the bare map.
+        // Leave that surface to the fill tracer, which can see islands
+        // smaller than a block or an unpainted gap under a label.
+        int gaps = r.area - cores;
+        if (density > .70f && cores > .40 * r.area && std::abs(paint.value) >= 12 &&
+            paint.sign * (gap_light - gaps * paint.ink.value()) > 9 * gaps)
             continue;
         float confidence = .58f * shape + .24f * std::min(1.f, (balanced ? 2.7f : 2.f) * density) +
                            .18f * std::min(1.f, paint.ink.chroma() / 60.f);

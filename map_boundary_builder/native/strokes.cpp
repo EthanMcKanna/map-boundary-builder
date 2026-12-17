@@ -253,6 +253,47 @@ void closed_loops(const Scene& s, const Mask& line, int tolerance, std::vector<C
                                (part.area < s.n * .009 && surface[gap] < .36 * part.area)))
                 mask[i] = 1;
         }
+        // Counters in map lettering (O, D, etc.) are genuine closed
+        // faces with map pixels inside. Compare their pen to the outside
+        // line at the same offset from the two adjacent faces.
+        struct Pen {
+            int r = 0, g = 0, b = 0, count = 0;
+            void add(Ink c) {
+                r += c.r;
+                g += c.g;
+                b += c.b;
+                ++count;
+            }
+            Ink mean() const { return {r / count, g / count, b / count}; }
+        };
+        if (rest.parts.size() > 2) {
+            Pen outside;
+            std::vector<Pen> pens(rest.parts.size());
+            for (int i = w; i < s.n - w; ++i) {
+                if (mask[i] || !(mask[i - 1] || mask[i + 1] || mask[i - w] || mask[i + w]))
+                    continue;
+                int gap = rest.label[i];
+                Ink c(s.rgb.data + 3 * i);
+                // At one pixel wide the exact centre can be on either
+                // side of the quantized edge. Take the strongest sample.
+                for (int d : {-1, 1, -w, w}) {
+                    Ink adjacent(s.rgb.data + 3 * (i + d));
+                    if (adjacent.delta(s.background) > c.delta(s.background))
+                        c = adjacent;
+                }
+                (rest.parts[gap].edge ? outside : pens[gap]).add(c);
+            }
+            if (outside.count) {
+                Ink pen = outside.mean();
+                Mask label(pens.size());
+                for (size_t j = 1; j < pens.size(); ++j)
+                    label[j] = pens[j].count && rest.parts[j].area < .004 * s.n &&
+                               pens[j].mean().delta(pen) > 36;
+                if (std::find(label.begin(), label.end(), 1) != label.end())
+                    for (int i = 0; i < s.n; ++i)
+                        mask[i] |= label[rest.label[i]];
+            }
+        }
         int edges = 0, touched = 0, r = 0, g = 0, b = 0;
         auto near = vote(line, w, h, 2, 1);
         auto box = p.box;
@@ -905,7 +946,7 @@ void complete_outline(Candidate& candidate, const Scene& s, std::vector<Candidat
     }
     if (main && cell.area > candidate.main.area * .68 && foreground[main] > .82 * cell.area &&
         cell.area < candidate.main.area * 1.32) {
-        std::vector<int> material(count), distance(count), shift(count), exact(count);
+        std::vector<int> material(count), distance(count), shift(count), exact(count), sample(count);
         Paint paint(candidate.color, s.background);
         for (int i = 0; i < s.n; ++i) {
             int id = cells.label[i];
@@ -913,6 +954,7 @@ void complete_outline(Candidate& candidate, const Scene& s, std::vector<Candidat
                 continue;
             Ink c(s.rgb.data + 3 * i);
             material[id] += paint(c);
+            sample[id] = i;
             exact[id] += c.delta(candidate.color) < 24;
             int along = (c.u() - paint.paper.u()) * paint.u + (c.v() - paint.paper.v()) * paint.v;
             shift[id] += std::clamp(int(along * 100.f / std::max(paint.norm, 1.f)), 0, 100);
@@ -921,6 +963,7 @@ void complete_outline(Candidate& candidate, const Scene& s, std::vector<Candidat
         // Once a closed rim independently agrees with the large face, let
         // each inner face vote. This rescues a tiny island across a wide rim.
         Mask accepted(count), restored(s.n);
+        std::optional<Regions> cavities;
         for (int id = 1; id < int(count); ++id) {
             auto& p = cells.parts[id];
             bool interior =
@@ -928,6 +971,18 @@ void complete_outline(Candidate& candidate, const Scene& s, std::vector<Candidat
             int minimum = std::max(15, int((interior ? .00006 : .0017) * s.n));
             if (p.edge || p.area < minimum || p.area < .2 * p.box.area())
                 continue;
+            // The bounding box of a concave zone includes exterior map
+            // labels. Only rescue a weak island in a bounded cavity.
+            if (interior && foreground[id] <= .36 * p.area && id != main) {
+                if (!cavities) {
+                    Mask outside(s.n);
+                    for (int i = 0; i < s.n; ++i)
+                        outside[i] = cells.label[i] != main;
+                    cavities.emplace(outside, w, h);
+                }
+                if (cavities->parts[cavities->label[sample[id]]].edge)
+                    continue;
+            }
             bool tinted = material[id] > .42 * p.area && distance[id] < p.area * 72;
             // A highway through an exclusion can match the hue but
             // much less often the actual material of the main face.
@@ -1057,7 +1112,11 @@ std::vector<Candidate> pigment_loops(const Scene& s, const std::vector<Candidate
             ++strokes;
         }
     }
-    if (strokes < count_needed)
+    // Subpixel antialiasing can leave no exact RGB mode along a thin,
+    // coloured line. A single pigment component is safe to propose if
+    // the line is thin and nearly all its pigment follows the perimeter.
+    bool single = strokes == 1 && fills.empty() && count < .046 * s.n;
+    if (strokes < count_needed && !single)
         return {};
     for (int i = 0; i < s.n; ++i)
         ink[i] &= independent[pigments.label[i]];
@@ -1066,6 +1125,18 @@ std::vector<Candidate> pigment_loops(const Scene& s, const std::vector<Candidate
     std::erase_if(out, [&](const Candidate& c) {
         if (c.color.chroma() < 48 || c.density < .86 || c.quality < .8)
             return true;
+        if (single) {
+            if (c.density < .94 || c.main.area < .065 * s.n)
+                return true;
+            Mask edge(s.n);
+            for (int i : perimeter(c.mask, s.w, s.h))
+                edge[i] = 1;
+            auto near = vote(edge, s.w, s.h, std::clamp(s.shorter / 110, 3, 7), 1);
+            int aligned = 0;
+            for (int i = 0; i < s.n; ++i)
+                aligned += ink[i] & near[i];
+            return aligned < .88 * count;
+        }
         // The artwork can have a bright frame around a paler fill.
         // A peer outline must describe an independent part of the map.
         for (const auto& fill : fills) {
@@ -1079,7 +1150,7 @@ std::vector<Candidate> pigment_loops(const Scene& s, const std::vector<Candidate
         }
         return false;
     });
-    if (out.size() < count_needed)
+    if (out.size() < count_needed && !single)
         return {};
     return out;
 }

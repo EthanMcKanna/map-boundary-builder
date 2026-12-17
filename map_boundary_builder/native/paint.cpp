@@ -475,6 +475,10 @@ std::vector<Candidate> propose_fill(const Scene& s, Paint paint, bool guided, bo
                             raw_count += raw[i];
                             supported += Ink(s.rgb.data + 3 * i).delta(paint.ink) < 25;
                         }
+                    // A panel or legend can enclose a patch of road grey.
+                    // Require matching paint before promoting it to an island.
+                    if (paint.ink.chroma() < 25 && supported < .20 * p.area)
+                        continue;
                     if (p.area < .015 * s.n && paint.ink.chroma() < 45) {
                         if (raw_count < .78 * p.area || supported < .15 * p.area)
                             continue;

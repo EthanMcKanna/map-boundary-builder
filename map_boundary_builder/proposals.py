@@ -123,6 +123,16 @@ def _refine_outline(grid, mask, geometry, *, allow_tonal=False):
     common = body.intersection(refined).area
     if common < 0.84 * (refined.area + body.area - common):
         return mask, geometry, None
+    # A thin line can disappear behind a word at a sharp corner.
+    # Tracing straight across the word loses little area but moves
+    # the corner a long way. Keep the surface estimate in that case.
+    side = min(right - x, bottom - y)
+    if (
+        side <= 384
+        and support < 0.94
+        and body.exterior.hausdorff_distance(refined.exterior) > 0.05 * side
+    ):
+        return mask, geometry, None
     parts[k] = refined
     result = parts[0] if len(parts) == 1 else MultiPolygon(parts)
     if not result.is_valid:
@@ -144,13 +154,17 @@ def _refine_outline(grid, mask, geometry, *, allow_tonal=False):
             parts[k] = refined
     # Redraw the same rings for overlays and previews. Interior exclusions
     # and disconnected components remain independent of the outside line.
+    return _rasterize(parts, mask.shape), result, round(support, 4)
+
+
+def _rasterize(parts, shape):
     rings = [
         np.rint(shapely.get_coordinates(ring) * 16).astype(np.int32)
         for poly in parts
         for ring in (poly.exterior, *poly.interiors)
     ]
-    pixels = cv2.fillPoly(np.zeros(mask.shape, np.uint8), rings, 1, shift=4)
-    return pixels.view(np.bool_), result, round(support, 4)
+    pixels = cv2.fillPoly(np.zeros(shape, np.uint8), rings, 1, shift=4)
+    return pixels.view(np.bool_)
 
 
 @dataclass(frozen=True)
@@ -281,7 +295,11 @@ class Proposal:
                 mask,
                 geometry,
                 allow_tonal=(inferred is not None and self.method != "bordered")
-                or (single and self.method == "fill" and min(grid.image.shape[:2]) <= 384),
+                or (
+                    single
+                    and self.method in ("fill", "stroke")
+                    and (min(grid.image.shape[:2]) <= 384 or max(self.color) - min(self.color) < 22)
+                ),
             )
         if inferred is not None and outline is None:
             if inferred.needs_rim or delineated:
@@ -289,7 +307,34 @@ class Proposal:
             if self.method == "bordered":
                 direct = self.result(grid, simplify_px, engine, single=False)
                 if direct.diagnostics.get("outline_support"):
+                    # The stroke measures the outside, even where the
+                    # surface estimate stops at a word on the perimeter.
+                    # It supplies no evidence about holes inside the ink.
+                    # Keep the independently verified coating in there.
+                    rim = direct.pixel_geometry
+                    if (
+                        isinstance(rim, Polygon)
+                        and isinstance(geometry, Polygon)
+                        and len(rim.interiors) > len(geometry.interiors)
+                        and direct.diagnostics.get("occlusions_repaired")
+                    ):
+                        fitted = Polygon(rim.exterior, geometry.interiors)
+                        if fitted.is_valid and fitted.intersection(geometry).area > 0.95 * max(
+                            fitted.area, geometry.area
+                        ):
+                            return self._finish(
+                                grid,
+                                _rasterize([fitted], mask.shape),
+                                fitted,
+                                engine,
+                                direct.diagnostics["outline_support"],
+                                inferred,
+                                repaired,
+                            )
                     return direct
+        return self._finish(grid, mask, geometry, engine, outline, inferred, repaired)
+
+    def _finish(self, grid, mask, geometry, engine, outline, inferred=None, repaired=None):
         count = len(geometry.geoms) if isinstance(geometry, MultiPolygon) else 1
         details = {
             "segmentation_engine": engine or self.method,
@@ -700,9 +745,27 @@ def _ink_contour(grid, ranked, check):
     ink = Proposal.measured(grid, *item)
     if not ink.plausible() or ink.area < 0.065 or ink.compact > 0.95:
         return None
-    if ink.density < 0.93 and ink.evidence < 0.96:
+    if ink.density < 0.93 and ink.evidence < 0.96 and not (
+        ink.density >= 0.76 and ink.evidence >= 0.78 and ink.quality > 0.88
+    ):
         return None
     if ranked:
+        # A grid of streets may consume most of a common grey pigment.
+        # Its cells reach the frame, unlike the independently observed
+        # closed line that the streets cross.
+        if (
+            p.method == "stroke"
+            and p.edge < 0.005
+            and p.density > 0.97
+            and p.quality > 0.90
+            and ink.edge > 0.025
+            and ink.evidence < 0.94
+        ):
+            # A valid continuous zone can be clipped by the screen.
+            # Only prefer the other trace if this one breaks into cells.
+            faces = cv2.findContours(ink.mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+            if len(faces) > 5:
+                return p
         # Roads can split one saturated loop into several cells. Preserve
         # independent strokes beyond the rim, including different inks.
         for other in ranked[1:]:
@@ -782,11 +845,45 @@ def _districts(grid, seed, tolerance, allow_model=None):
     return replace(choices[0], alternatives=tuple(choices[1:]))
 
 
+def _neutral_overlay(grid, allow_model):
+    from .tonal import detect
+
+    result = detect(grid, allow_model)
+    if result is None:
+        return None
+    shape, support, step, fill, matching = result
+    x, y, right, bottom = grid.window
+    if x or y:
+        shape = shapely.set_coordinates(shape, shapely.get_coordinates(shape) + [x, y])
+    mask = _rasterize(shapely.get_parts(shape), (grid.height, grid.width))
+    small = mask[y:bottom, x:right].view(np.uint8)
+    if grid.image.shape[:2] != small.shape:
+        small = cv2.resize(small, grid.image.shape[1::-1], interpolation=cv2.INTER_NEAREST_EXACT)
+    quality = 0.6 * support + 0.4 * step
+    proposal = Proposal.measured(
+        grid,
+        np.ascontiguousarray(small),
+        "tone",
+        (fill,) * 3,
+        quality,
+        cv2.mean(matching, small)[0],
+        support,
+        isinstance(shape, MultiPolygon),
+    )
+    return proposal._finish(grid, mask, shape, None, round(support, 4))
+
+
 def propose(grid, hints, tolerance, *, engine=None, predict=None, allow_model=None):
     if predict and hints.target_rgb is None:
+        if hints.seed_point is None and native.bare_network(grid.image):
+            return None
         result = _districts(grid, hints.seed_point, tolerance, allow_model)
         if result is not None:
             return result
+        if hints.seed_point is None:
+            result = _neutral_overlay(grid, allow_model)
+            if result is not None:
+                return result
     tap = grid.point(hints.seed_point)
     candidates = [
         Proposal.measured(grid, *item)
@@ -817,7 +914,19 @@ def propose(grid, hints, tolerance, *, engine=None, predict=None, allow_model=No
             and _partition(ranked)
         ):
             check = False
-        ink = _ink_contour(grid, ranked, check) if bars < 3 and not chart else None
+        ink = None
+        if not chart:
+            if bars < 3:
+                ink = _ink_contour(grid, ranked, check)
+            elif ranked and ranked[0].method == "stroke" and ranked[0].density > 0.97:
+                # Several labels may align by chance. Require the stroke
+                # and its exact-ink trace to enclose the same region.
+                loop = _ink_contour(grid, ranked, check)
+                if loop and loop.evidence > 0.97 and loop.density > 0.97:
+                    lead = ranked[0]
+                    common = cv2.countNonZero(cv2.bitwise_and(loop.mask, lead.mask))
+                    if common >= 0.95 * max(loop.area, lead.area) * loop.mask.size:
+                        ink = loop
         if ink:
             candidates = [ink]
         elif check:

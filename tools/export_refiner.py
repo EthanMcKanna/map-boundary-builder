@@ -39,10 +39,12 @@ def export(kind, checkpoint, path):
     else:
         from tools.train_detail import Detail
 
-        model = Detail()
-        weights = weights["weights"]
+        inputs = 4 if kind == "tonal" else 8
+        model = Detail(inputs)
+        if kind == "detail":
+            weights = weights["weights"]
         input_name, output_name = "pixels", "detail"
-        inputs, padding = 8, 16
+        padding = 16
         outputs = ["foreground", "inside_exclusion", "island"]
 
     model.load_state_dict(weights)
@@ -92,7 +94,7 @@ def export(kind, checkpoint, path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=("detail", "districts", "lettering", "caption"))
+    parser.add_argument("kind", choices=("detail", "tonal", "districts", "lettering", "caption"))
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()

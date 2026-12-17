@@ -156,3 +156,49 @@ sf,San Francisco,1474,238,Embarcadero,Jefferson
 sf,San Francisco,1216,1447,Mission,Cesar Chavez
 sf,San Francisco,1225,360,Van Ness,Lombard
 sf,San Francisco,1242,684,Van Ness,Geary
+tampa,Tampa,685,94,Florida Avenue,Busch Boulevard
+tampa,Tampa,746,95,Nebraska Avenue,Busch Boulevard
+tampa,Tampa,501,281,Armenia Avenue,Sligh Avenue
+tampa,Tampa,685,281,Florida Avenue,Sligh Avenue
+tampa,Tampa,747,281,Nebraska Avenue,Sligh Avenue
+tampa,Tampa,501,403,Armenia Avenue,Hillsborough Avenue
+tampa,Tampa,686,402,Florida Avenue,Hillsborough Avenue
+tampa,Tampa,747,403,Nebraska Avenue,Hillsborough Avenue
+tampa,Tampa,748,463,Nebraska Avenue,Osborne Avenue
+tampa,Tampa,347,524,Dale Mabry Highway,Martin Luther King
+tampa,Tampa,501,524,Armenia Avenue,Martin Luther King
+tampa,Tampa,686,524,Florida Avenue,Martin Luther King
+tampa,Tampa,748,524,Nebraska Avenue,Martin Luther King
+tampa,Tampa,347,648,Dale Mabry Highway,Columbus Drive
+tampa,Tampa,500,647,Armenia Avenue,Columbus Drive
+tampa,Tampa,348,832,Dale Mabry Highway,Kennedy Boulevard
+tampa,Tampa,499,832,Armenia Avenue,Kennedy Boulevard
+orlando,Orlando,322,210,Semoran Boulevard,Curry Ford Road
+orlando,Orlando,483,280,Goldenrod Road,Curry Ford Road
+orlando,Orlando,645,334,Chickasaw Trail,Curry Ford Road
+orlando,Orlando,741,333,Econlockhatchee Trail,Curry Ford Road
+orlando,Orlando,323,435,Semoran Boulevard,Pershing Avenue
+orlando,Orlando,516,434,Goldenrod Road,Pershing Avenue
+orlando,Orlando,324,467,Semoran Boulevard,Gatlin Avenue
+orlando,Orlando,324,596,Semoran Boulevard,Hoffner Avenue
+orlando,Orlando,496,609,South Goldenrod Road,Hoffner Avenue
+orlando,Orlando,325,700,Semoran Boulevard,Lee Vista Boulevard
+orlando,Orlando,482,724,Goldenrod Road,Lee Vista Boulevard
+orlando,Orlando,592,726,Narcoossee Road,Lee Vista Boulevard
+vegas,Las Vegas,184,90,Decatur Boulevard,Sahara Avenue
+vegas,Las Vegas,263,91,Valley View Boulevard,Sahara Avenue
+vegas,Las Vegas,506,94,Maryland Parkway,Sahara Avenue
+vegas,Las Vegas,590,94,Eastern Avenue,Sahara Avenue
+vegas,Las Vegas,265,171,Valley View Boulevard,Desert Inn Road
+vegas,Las Vegas,505,174,Maryland Parkway,Desert Inn Road
+vegas,Las Vegas,590,174,Eastern Avenue,Desert Inn Road
+vegas,Las Vegas,265,192,Valley View Boulevard,Spring Mountain Road
+vegas,Las Vegas,266,254,Valley View Boulevard,Flamingo Road
+vegas,Las Vegas,503,259,Maryland Parkway,Flamingo Road
+vegas,Las Vegas,588,260,Eastern Avenue,Flamingo Road
+vegas,Las Vegas,267,336,Valley View Boulevard,Tropicana Avenue
+vegas,Las Vegas,507,336,Maryland Parkway,Tropicana Avenue
+vegas,Las Vegas,589,341,Eastern Avenue,Tropicana Avenue
+vegas,Las Vegas,266,419,Valley View Boulevard,Russell Road
+vegas,Las Vegas,508,406,Maryland Parkway,Russell Road
+vegas,Las Vegas,266,502,Valley View Boulevard,Sunset Road

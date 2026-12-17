@@ -26,6 +26,7 @@ from map_boundary_builder.segment import segment_image
 LAYERS = ("labels", "pin", "open", "ring", "island")
 SYMBOLS = ("marker", "shield", "station", "marker-gap", "shield-gap", "station-gap")
 STYLES = ("night", "light", "flat", "subtle")
+NEUTRAL_STYLES = ("chalk", "graphite")
 WORDS = (
     "North End",
     "Dunbar",
@@ -127,12 +128,16 @@ def _symbol(image, kind, anchor, side, accent):
 def family(seed, style, *, symbols=False, thumbnail=False):
     """Render all variants before JPEG encoding. The truth precedes annotation."""
     rng = np.random.default_rng(seed)
-    dark = style == "night" or (style in ("subtle", "flat") and bool(seed % 2))
+    dark = style in ("night", "chalk") or (style in ("subtle", "flat") and bool(seed % 2))
     w = int(rng.choice([470, 620, 760, 912, 1240]))
     h = round(w * rng.uniform(0.71, 1.07))
     side = min(w, h)
     background = _paper(rng, w, h, dark)
     accent = ACCENTS[int(rng.integers(len(ACCENTS)))]
+    if style in NEUTRAL_STYLES:
+        gray = cv2.cvtColor(background, cv2.COLOR_RGB2GRAY)
+        background = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+        accent = (239,) * 3 if dark else (35,) * 3
     alpha = rng.uniform(*{"subtle": (0.13, 0.22), "flat": (0.26, 0.56)}.get(style, (0.19, 0.38)))
     stroke = max(1, round(side * rng.uniform(0.002, 0.006)))
     shell = _polygon(rng, w * 0.5, h * 0.5, w * 0.405, h * 0.413, int(rng.integers(8, 22)), 0.157)
@@ -299,7 +304,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--seed", type=int, required=True)
     p.add_argument("--rounds", type=int, default=20)
-    p.add_argument("--styles", choices=STYLES, nargs="+", default=STYLES)
+    p.add_argument("--styles", choices=STYLES + NEUTRAL_STYLES, nargs="+", default=STYLES)
     p.add_argument(
         "--symbols", action="store_true", help="Draw symbols over tint and real exclusions"
     )

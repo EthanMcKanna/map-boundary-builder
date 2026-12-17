@@ -494,9 +494,9 @@ def block(i, o, k=3, stride=1):
 
 
 class Detail(nn.Module):
-    def __init__(self):
+    def __init__(self, inputs=8):
         super().__init__()
-        self.stem = nn.Sequential(block(8, 16, 4, 2), block(16, 16))
+        self.stem = nn.Sequential(block(inputs, 16, 4, 2), block(16, 16))
         self.shallow = nn.Sequential(block(16, 24, 3, 2), block(24, 24), block(24, 24))
         self.middle = nn.Sequential(block(24, 40, 3, 2), block(40, 40), block(40, 40))
         self.context = nn.Sequential(block(40, 56, 3, 2), block(56, 56), block(56, 56))
