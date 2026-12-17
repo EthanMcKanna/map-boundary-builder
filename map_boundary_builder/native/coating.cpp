@@ -307,6 +307,65 @@ std::optional<Tones> surface_colors(const Bytes& image, const Bytes& prior) {
     return tones(rgb, mask);
 }
 
+// A translucent wash over two materials preserves the difference between
+// those materials up to a common attenuation. A pair of unrelated coloured
+// regions has no reason to repeat that difference outside the selection.
+bool shared_tint(const Bytes& image, const Bytes& hull) {
+    RGB rgb(image);
+    int n = rgb.w * rgb.h;
+    if (hull.ndim() != 2 || hull.shape(0) != rgb.h || hull.shape(1) != rgb.w || n > 384 * 768)
+        throw std::invalid_argument("Invalid tint survey");
+    const auto* mask = hull.data();
+    py::gil_scoped_release unlock;
+    auto pair = tones(rgb, mask);
+    if (!pair)
+        return false;
+    auto color = [&](int k) {
+        auto& a = (*pair)[k];
+        return Ink(int(a[0] + .5), int(a[1] + .5), int(a[2] + .5));
+    };
+    Ink paper = color(0), paint = color(1);
+    if (paint.delta(paper) < 22)
+        return false;
+
+    Histogram remaining;
+    int inner = 0;
+    for (int i = 0; i < n; ++i)
+        if (mask[i]) {
+            ++inner;
+            auto q = rgb.data + 3 * i;
+            if (Ink(q).delta(paint) > 10)
+                remaining.add(q);
+        }
+    auto& mode = remaining.peak();
+    if (!mode.n || mode.n < .012 * inner)
+        return false;
+    Ink other = mode.mean();
+    if (other.delta(paint) < 15 || other.delta(paint) > 48)
+        return false;
+    // The original colour difference will be at least as large as
+    // the one under the wash. Quantisation may split a peak over bins.
+    auto exposed = [&](double gain) {
+        return Ink(paper.r + int(std::round(gain * (other.r - paint.r))),
+                   paper.g + int(std::round(gain * (other.g - paint.g))),
+                   paper.b + int(std::round(gain * (other.b - paint.b))));
+    };
+    Ink bare[] = {exposed(1), exposed(1.25), exposed(1.6)};
+    int match[3]{}, inside = 0, outside = 0;
+    for (int i = 0; i < n; ++i) {
+        Ink c(rgb.data + 3 * i);
+        if (mask[i])
+            inside += c.delta(other) <= 8;
+        else {
+            outside += c.delta(other) <= 8;
+            for (int j = 0; j < 3; ++j)
+                match[j] += c.delta(bare[j]) <= 8;
+        }
+    }
+    return inside > .055 * inner && outside < .012 * (n - inner) &&
+           std::max({match[0], match[1], match[2]}) > .02 * (n - inner);
+}
+
 // Compute the conditioning features in a single pass over the full image.
 // Quantized modes make a street or label crossing a face an outlier. Use
 // colour differences orthogonal to luminance to measure the amount of ink.
@@ -520,6 +579,7 @@ py::object detail_mask(const Bytes& prior, const Floats& scores, const Floats& f
 } // namespace
 void bind_coating(py::module_& m) {
     m.def("surface_colors", &surface_colors);
+    m.def("shared_tint", &shared_tint);
     m.def("detail_input", &detail_input);
     m.def("detail_mask", &detail_mask, py::arg("prior"), py::arg("scores"), py::arg("features"),
           py::arg("interior") = py::none());

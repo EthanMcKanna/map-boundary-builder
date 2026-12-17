@@ -115,10 +115,9 @@ def segment_image(
             result = select(grid, predict() or [], simplify_px, guided=True)
     if result is not None:
         if not explicit and hints.seed_point is None and hints.target_rgb is None:
-            if min(grid.image.shape[:2]) <= 384:
-                from .detail import refine
+            from .detail import refine
 
-                result = refine(grid, result, simplify_px, allow_model)
+            result = refine(grid, result, simplify_px, allow_model)
             if not result.alternatives and (
                 result.pixel_geometry.geom_type != "Polygon" or result.pixel_geometry.interiors
             ):

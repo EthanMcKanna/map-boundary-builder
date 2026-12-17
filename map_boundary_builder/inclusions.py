@@ -305,7 +305,53 @@ def _center_stroke(grid, hole, prior):
     return prior
 
 
-def _local(grid, hole, previous, surface):
+def _matching_rim(grid, hole, candidate):
+    """Find both edges of a closed stroke in the ink of the enclosing rim."""
+    # A road underneath the island can change its entire interior colour.
+    # Use only the print measured around the opening as a reference.
+    origin = np.array(grid.window[:2])
+    rays = _profiles(hole, 1, origin, np.arange(-5, 6))
+    sample = cv2.remap(grid.source, rays, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    level = np.median(cv2.cvtColor(sample, cv2.COLOR_RGB2GRAY), axis=0)
+    low, high = sorted((level[0], level[-1]))
+    dark = low - level[5] > level[5] - high
+    contrast = low - level[5] if dark else level[5] - high
+    if contrast < 65:
+        return None
+    x, y, u, v = np.rint(np.array(candidate.bounds) - np.tile(origin, 2)).astype(int)
+    pad = max(8, round(max(u - x, v - y) * 0.35))
+    x, y = max(0, x - pad), max(0, y - pad)
+    gray = cv2.cvtColor(grid.source[y : v + pad, x : u + pad], cv2.COLOR_RGB2GRAY)
+    line = gray < level[5] + 0.2 * contrast if dark else gray > level[5] - 0.2 * contrast
+    rings, tree = cv2.findContours(line.view(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if tree is None:
+        return None
+    for inner, node in zip(rings, tree[0]):
+        if node[3] < 0 or cv2.contourArea(inner) < 0.34 * candidate.area:
+            continue
+        outer = rings[node[3]]
+        area = cv2.contourArea(outer)
+        if not 0.65 * candidate.area < area < 2.1 * candidate.area:
+            continue
+        # Recover the stroke centre. A single dark blob, a character
+        # counter or an open path cannot provide the two nested edges.
+        half = (area - cv2.contourArea(inner)) / (
+            cv2.arcLength(inner, True) + cv2.arcLength(outer, True)
+        )
+        if not 0.5 <= half <= 4:
+            continue
+        center = Polygon(inner[:, 0] + origin + [x, y]).buffer(half, quad_segs=2)
+        if (
+            center.geom_type == "Polygon"
+            and not center.interiors
+            and hole.contains(center)
+            and center.intersection(candidate).area > 0.64 * max(center.area, candidate.area)
+        ):
+            return center
+    return None
+
+
+def _local(grid, hole, previous, surface, *, bordered=False):
     original = (hole, previous)
     origin = np.array(grid.window[:2])
     ratio = np.array(grid.source.shape[1::-1]) / grid.image.shape[1::-1]
@@ -323,6 +369,33 @@ def _local(grid, hole, previous, surface):
     overlap = aperture.intersection(hole).area
     agreement = overlap / (hole.area + aperture.area - overlap)
     if agreement < 0.5:
+        return original
+    peak = float(core.max())
+    # A broad patch may itself be the feature of interest. Only
+    # reconsider it if both the local prediction and the printed
+    # colours contradict the crossing inferred from the full map.
+    if (
+        previous is not None
+        and previous.area > 0.42 * hole.area
+        and (
+            score >= -2
+            or peak >= -1
+            or _material(samples, previous, scale, offset)[0] > 0.20
+            or _edge(samples, scale, offset, previous)[1] > 0.45
+        )
+    ):
+        return original
+    if previous is not None and agreement < 0.72:
+        # A bundle of roads can look like a filled patch while also
+        # distorting the opening. Keep the original rim, but discard a
+        # patch with no visible edge whose colours recur on bare map.
+        if (
+            score < -2
+            and peak < -1
+            and _edge(samples, scale, offset, previous)[1] < 0.25
+            and surface.bare(previous, contrary=True)
+        ):
+            return hole, None
         return original
     if agreement < 0.80 and previous is None and width > 36:
         # A park of the same hue may be connected to the rim. Only
@@ -343,7 +416,6 @@ def _local(grid, hole, previous, surface):
             return original
     elif agreement < 0.72:
         return original
-    peak = float(core.max())
     if previous is not None:
         if score < -1 and peak < -0.45:
             return hole, None
@@ -377,6 +449,20 @@ def _local(grid, hole, previous, surface):
     if len(pieces) != 1:
         return original
     candidate = pieces[0]
+    if (
+        bordered
+        and width > 40
+        and candidate.area > 64
+        and (previous is not None or (score >= 2 and peak >= 2))
+        and (previous is None or previous.area < 0.75 * candidate.area)
+        and _edge(samples, scale, offset, candidate)[1] >= 0.8
+        and _material(samples, candidate, scale, offset)[2] >= 0.10
+    ):
+        traced = _matching_rim(grid, hole, candidate)
+        if traced is not None and (
+            previous is None or traced.intersection(previous).area > 0.70 * previous.area
+        ):
+            return hole, traced
     if (
         previous is None
         and width <= 44
@@ -414,7 +500,20 @@ def _local(grid, hole, previous, surface):
             and _edge(samples, scale, offset, previous)[1] < 0.45
         ):
             return hole, None
-        if partial < 0.10 or width > 40:
+        # A thick stroke can cover most of the paint. If the original
+        # trace saw the tinted centre, its surrounding stroke can still
+        # establish the full extent of that same island.
+        outlined = (
+            previous is not None
+            and score >= 2
+            and peak >= 2
+            and partial >= 0.25
+            and candidate.area > previous.area
+            and candidate.intersection(previous).area >= 0.85 * previous.area
+            and _material(samples, previous, scale, offset)[0] >= 0.10
+            and _edge(samples, scale, offset, candidate)[1] >= 0.85
+        )
+        if not outlined and (partial < 0.10 or width > 40):
             return original
     if previous is not None:
         overlap = previous.intersection(candidate).area
@@ -486,9 +585,9 @@ def verify(grid, result, allow_model):
         if len(islands) > 1:
             continue
         before = islands[0] if islands else None
-        if before is not None and (before.interiors or before.area > 0.42 * hole.area):
+        if before is not None and (before.interiors or before.area > 0.60 * hole.area):
             continue
-        opened, after = _local(grid, hole, before, surface)
+        opened, after = _local(grid, hole, before, surface, bordered=method == "bordered")
         if (
             method == "bordered"
             and before is not None

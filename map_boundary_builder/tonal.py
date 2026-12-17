@@ -108,6 +108,31 @@ def _trace(source, prior, direction, *, second_pass=False):
     return fit, support, step
 
 
+def _thin_rim(source, surface, direction, levels):
+    # On very small screenshots the two sides of a narrow line can
+    # occupy a single pixel. Interpolate the intensity profiles before
+    # measuring their peaks. Still require a strong step across the line.
+    if surface is None or min(source.shape[:2]) > 192 or max(source.shape[:2]) > 384:
+        return None
+    large = cv2.resize(source, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    prior = shapely.transform(surface, lambda xy: (xy + 0.5) * 2 - 0.5)
+    found = _trace(large, prior, direction, second_pass=True)
+    if not found or found[1] < 0.38 or found[2] < 0.75:
+        return None
+    shape, support, step = found
+    fit = shapely.transform(shape, lambda xy: (xy + 0.5) / 2 - 0.5)
+    side = min(source.shape[:2])
+    if surface.exterior.hausdorff_distance(fit.exterior) > 0.035 * side:
+        # The interpolated band may track a street near the edge.
+        # Keep the surface only if the edge is stable at another scale.
+        (smooth, _, _), shrink = _read(source, levels, 112)
+        coarse = _surface(np.uint8(smooth > 0), shrink)
+        if not coarse or surface.exterior.hausdorff_distance(coarse.exterior) > 0.028 * side:
+            return None
+        fit = surface.simplify(max(0.9, 0.006 * side))
+    return fit, support, step
+
+
 def _colored_ring(chip, coordinates, width):
     # A navigation pin on a monochrome map can have the colour of
     # unpainted paper at its centre. Sample its rim, since a real gap
@@ -122,6 +147,10 @@ def _stable_island(chip, levels, origin, scale, hole, patch, peak):
     # Check the same region on either side of the nominal sample
     # pitch. A high peak elsewhere in the opening is insufficient.
     sides = (80, 96, 128) if peak >= 3 else (96, 128)
+    if peak < 1.35 and max(chip.shape[:2]) > 160:
+        # For fine type on a large opening, don't discard the only
+        # visible stroke by shrinking it below a single sample.
+        sides = (160, 192)
     for side in sides:
         (_, _, field), step = _read(chip, levels, side, minimum=side)
         if not any(
@@ -249,6 +278,8 @@ def detect(grid, allow_model):
                     # the line has jumped to a stronger street.
                     smooth = estimate.simplify(max(0.9, 0.006 * side))
                     found = (smooth, found[1], found[2])
+        if not found:
+            found = _thin_rim(grid.source, estimate, direction, levels)
     if not found:
         return None
     shell, support, step = found
