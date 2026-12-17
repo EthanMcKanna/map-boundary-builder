@@ -8,11 +8,11 @@ from typing import Any
 
 from .pipeline_version import PIPELINE_VERSION_ENV
 
-
 GENERATION_ENV_DEFAULTS = {
     "MAP_BOUNDARY_BLOCK_NETWORK": "",
     "MAP_BOUNDARY_MODEL_BACKEND": "auto",
-    "MAP_BOUNDARY_LOOKUP_SECONDS": "12.0",
+    "MAP_BOUNDARY_READER_BACKEND": "auto",
+    "MAP_BOUNDARY_LOOKUP_SECONDS": "0.0",
     "MAP_BOUNDARY_CACHE_DIR": ".cache/map-boundary-builder",
     "MAP_BOUNDARY_CATALOG_EXTRACT_MAX_DIMENSION": "240",
     "MAP_BOUNDARY_CATALOG_MISS_REFINE_MAX_DIMENSION": "",
@@ -118,11 +118,19 @@ def inference_cpu_count() -> int:
 # Both inference graphs run at once. Keep parallelism inside each graph
 # bounded even on hosts with large thread pools.
 _CPU_COUNT = inference_cpu_count()
+PARALLEL_STAGES = _CPU_COUNT > 1
+READER_BACKEND = env_choice("MAP_BOUNDARY_READER_BACKEND", "auto", {"auto", "ort"})
 MODEL_THREADS = env_int("MAP_BOUNDARY_MODEL_THREADS", min(4, max(1, _CPU_COUNT * 2 // 3)), minimum=1)
+MASK_THREADS = min(8, env_int("MAP_BOUNDARY_MODEL_THREADS", max(1, _CPU_COUNT * 2 // 3), minimum=1))
 OCR_THREADS = env_int("MAP_BOUNDARY_OCR_THREADS", min(6, max(1, _CPU_COUNT - MODEL_THREADS)), minimum=1)
+REGISTRATION_THREADS = min(
+    16, env_int("MAP_BOUNDARY_REGISTRATION_THREADS", min(4, max(1, _CPU_COUNT // 2)), minimum=1)
+)
+PROPOSAL_THREADS = min(6, env_int("MAP_BOUNDARY_PROPOSAL_THREADS", min(3, max(1, _CPU_COUNT - 1)), minimum=1))
 
 
-LOOKUP_SECONDS = env_float("MAP_BOUNDARY_LOOKUP_SECONDS", 12.0)
+# A positive budget explicitly enables the last-resort public place lookup.
+LOOKUP_SECONDS = env_float("MAP_BOUNDARY_LOOKUP_SECONDS", 0.0)
 RAPIDOCR_MAX_DIMENSION = env_int("MAP_BOUNDARY_RAPIDOCR_MAX_DIMENSION", 1600)
 RAPIDOCR_PURPLE_FILL_MAX_DIMENSION = env_int("MAP_BOUNDARY_RAPIDOCR_PURPLE_FILL_MAX_DIMENSION", 800)
 RAPIDOCR_GRAY_FILL_MAX_DIMENSION = env_int("MAP_BOUNDARY_RAPIDOCR_GRAY_FILL_MAX_DIMENSION", 800)

@@ -17,8 +17,9 @@ class LocalWebHandlerTests(unittest.TestCase):
     def tearDown(self) -> None:
         web.RUNS.clear()
 
-    def create_run(self, fields: dict[str, str], filename: str = "Waymo Dallas.png"):
+    def create_run(self, fields: dict[str, str], filename: str = "Waymo Dallas.png", *, accept=""):
         request = web.BoundaryWebHandler.__new__(web.BoundaryWebHandler)
+        request.headers = {"Accept": accept}
         request.parse_upload_request = lambda: (fields, {"image": (filename, b"image-bytes")})
         captured_response: dict[str, object] = {}
         captured_threads: list[object] = []
@@ -38,6 +39,7 @@ class LocalWebHandlerTests(unittest.TestCase):
                 return None
 
         request.send_json = send_json
+        request.stream_events = lambda state, **kw: captured_response.update(state=state, **kw)
         with TemporaryDirectory() as temp_dir:
             with (
                 patch.dict(os.environ, {"MAP_BOUNDARY_WEB_OUT": temp_dir}),
@@ -47,6 +49,40 @@ class LocalWebHandlerTests(unittest.TestCase):
             ):
                 request.handle_create_run()
         return captured_response, captured_threads
+
+    def test_upload_stream_only_on_explicit_accept(self):
+        for accept in ("", "*/*", "application/json"):
+            response, threads = self.create_run({}, accept=accept)
+            self.assertEqual(response["status"], HTTPStatus.CREATED)
+            self.assertEqual(response["payload"]["id"], threads[0].args[0].run_id)
+        response, threads = self.create_run({}, accept="text/event-stream")
+        self.assertTrue(response["created"])
+        self.assertIs(response["state"], threads[0].args[0])
+
+    def test_post_stream_can_replay_on_get_without_creating_another_run(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            state = web.RunState("one", None, "map.png", root, root / "in.png", root / "out.json", root)
+            web.record_event(state, {"status": "running", "message": "Reading labels"})
+            web.record_event(state, {"status": "needs_selection", "details": {"proposals": [{"id": 1}]}})
+            streams = []
+            for created in (True, False):
+                request = web.BoundaryWebHandler.__new__(web.BoundaryWebHandler)
+                request.wfile = BytesIO()
+                headers = {}
+                code = HTTPStatus.CREATED if created else HTTPStatus.OK
+                request.send_response = lambda status, code=code: self.assertEqual(status, code)
+                request.send_header = headers.__setitem__
+                request.end_headers = lambda: None
+                request.stream_events(state, created=created)
+                self.assertEqual(headers["Content-Type"], "text/event-stream")
+                if created:
+                    self.assertEqual(headers["Location"], "/api/runs/one")
+                    self.assertEqual(headers["X-Run-Id"], "one")
+                streams.append(request.wfile.getvalue())
+            self.assertEqual(*streams)
+            self.assertEqual(streams[0].count(b"event: update"), 2)
+            self.assertIn(b"needs_selection", streams[0])
 
     def test_vector_preview_is_opt_in(self):
         _, default = self.create_run({})

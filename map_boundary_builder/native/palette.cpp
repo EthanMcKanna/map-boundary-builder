@@ -1,0 +1,362 @@
+// Discover pigments once, then classify pixels independently per layer.
+#include "paint.hpp"
+
+namespace boundary {
+namespace {
+struct Bin {
+    int r = 0, g = 0, b = 0, total = 0, edge = 0;
+    void add(Ink c, bool border) {
+        r += c.r;
+        g += c.g;
+        b += c.b;
+        ++total;
+        edge += border;
+    }
+    Ink average() const {
+        return {(r + total / 2) / total, (g + total / 2) / total, (b + total / 2) / total};
+    }
+};
+
+int index(Ink c) {
+    if (c.chroma() <= 5)
+        return 32768 + (c.value() >> 1) * 2 + (c.chroma() >= 2);
+    return (c.r >> 3) * 1024 + (c.g >> 3) * 32 + (c.b >> 3);
+}
+
+// Streets seen through the same translucent ink change luminance far more
+// than chromaticity. Adjacent tints can pass the same angular colour test
+// while having separate, very populated peaks in opponent coordinates.
+int color_distance(Ink a, Ink b) {
+    int u = a.u() - b.u(), v = a.v() - b.v(), t = a.value() - b.value();
+    return 4 * (u * u + v * v) + t * t;
+}
+
+// Multiply blending can darken one overlay across an entire body of
+// water without changing its RGB ratios. A separate zone needs evidence
+// beyond that single change in brightness.
+bool same_pigment(Ink a, Ink b) {
+    int scale = b.r * b.r + b.g * b.g + b.b * b.b;
+    int dot = a.r * b.r + a.g * b.g + a.b * b.b;
+    if (!scale || dot < .66 * scale || dot > 1.5 * scale)
+        return false;
+    return (a.r * a.r + a.g * a.g + a.b * a.b) - double(dot) * dot / scale < 18;
+}
+
+// The same ink transmits a fraction of the contrast between two
+// underlying surfaces. If both surfaces are visible elsewhere on the
+// map, that colour shift is not evidence for an additional zone.
+bool underlying(Ink a, Ink b, Ink paper, const std::vector<Ink>& surfaces, bool directional = false) {
+    int r = a.r - b.r, g = a.g - b.g, z = a.b - b.b;
+    for (Ink c : surfaces) {
+        int x = c.r - paper.r, y = c.g - paper.g, v = c.b - paper.b;
+        int scale = x * x + y * y + v * v;
+        int d = r * x + g * y + z * v;
+        if (!scale || (directional && d <= 0) || std::abs(d) < .10 * scale || std::abs(d) > .85 * scale)
+            continue;
+        float residual = r * r + g * g + z * z - float(d) * d / scale;
+        if (residual < 25)
+            return true;
+    }
+    return false;
+}
+
+// Opponent distance is squared. Neighbouring JPEG bins below the first
+// limit represent a single observed mode. Beyond the second limit only
+// a direct colour match can make two tints compete.
+constexpr int same_mode = 590;
+constexpr int near_mode = 42000;
+
+std::vector<Ink> competing_colors(const Scene& s, const Paint& paint) {
+    std::vector<Ink> result;
+    if (s.palette.size() < 2 || paint.ink.chroma() < 28)
+        return result;
+    int own = std::numeric_limits<int>::max();
+    for (const auto& m : s.palette) {
+        int d = color_distance(paint.ink, m.color);
+        own = std::min(own, d);
+        if (d > same_mode && (d < near_mode || paint(m.color)))
+            result.push_back(m.color);
+    }
+    for (Ink c : s.surfaces) {
+        int d = color_distance(paint.ink, c);
+        own = std::min(own, d);
+        if (d > same_mode && paint(c))
+            result.push_back(c);
+    }
+    if (own > same_mode && result.size() < 2)
+        result.clear();
+    return result;
+}
+
+// A road or a shadow can be a strong peak in the colour histogram. To
+// separate two very similar inks, require the second colour to cover a
+// neighbourhood, not just many isolated pixels along a network of lines.
+bool wide_patches(const Scene& s, Ink color, Ink other) {
+    int r = std::max(5, s.shorter / 44);
+    int samples = 0, interior = 0;
+    for (int y = r; y < s.h - r; y += 3)
+        for (int x = r; x < s.w - r; x += 3) {
+            if (color.delta(Ink(s.rgb.at(x, y))) >= 8)
+                continue;
+            ++samples;
+            int neighbours = 0;
+            for (int dy : {-r, 0, r})
+                for (int dx : {-r, 0, r}) {
+                    if (!dx && !dy)
+                        continue;
+                    Ink c(s.rgb.at(x + dx, y + dy));
+                    int d = c.delta(color);
+                    neighbours += d < 13 && d < c.delta(other);
+                }
+            interior += neighbours >= 6;
+        }
+    return 2 * interior > samples;
+}
+
+void read_palette(Scene& scene, const std::vector<Bin>& peaks) {
+    // Only broad, stable pigments confined to the map interior may
+    // compete. Preserve the normal tolerance for noisy and shaded maps.
+    Ink background = scene.background;
+    if (background.chroma() >= 16 || scene.shorter <= 144)
+        return;
+    const int n = scene.n;
+    auto& palette = scene.palette;
+    auto& variations = scene.variations;
+    std::vector<Ink> surfaces;
+    // Small visible pieces of water and parkland can explain the
+    // larger area of those same surfaces seen beneath a translucent fill.
+    constexpr int min_contrast = 45;
+    for (const Bin& b : peaks) {
+        if (b.total < .0015 * n)
+            continue;
+        Ink c = b.average();
+        if (c.delta(background) < min_contrast && c.chroma() > 12)
+            surfaces.push_back(c);
+    }
+    for (const Bin& b : peaks) {
+        if (b.total < .012 * n || b.edge > .015 * b.total)
+            continue;
+        Ink c = b.average();
+        if (c.chroma() < 28 || c.delta(background) < min_contrast)
+            continue;
+        auto alike = [&](const Mode& m) {
+            Ink z = m.color;
+            int chroma = std::max(std::abs(c.u() - z.u()), std::abs(c.v() - z.v()));
+            return c.delta(z) < 13 || color_distance(c, z) < 610 || chroma < 5 || same_pigment(c, z) ||
+                   (c.delta(z) < 38 &&
+                    (b.total < .19 * m.count || underlying(c, z, background, surfaces))) ||
+                   (chroma <= 8 && !wide_patches(scene, c, z));
+        };
+        if (std::none_of(palette.begin(), palette.end(), alike))
+            palette.push_back({c, b.total, b.edge});
+        if (palette.size() == 5)
+            break;
+    }
+    bool compete = false;
+    for (auto& m : palette)
+        for (auto& t : palette)
+            if (&m != &t && Paint(m.color, background)(t.color))
+                compete = true;
+    // Preserve distinct interior zones in the trial list even when
+    // the coarser colour grouping would have merged their shades.
+    if (compete)
+        scene.modes = palette;
+    if (palette.size() < 2)
+        return;
+    // Associate a secondary peak only with an observed pigment
+    // whose colour shift is explained by a visible background.
+    {
+        for (const Bin& b : peaks) {
+            if (b.total < .002 * n || b.edge > .20 * b.total)
+                continue;
+            Ink c = b.average();
+            if (c.chroma() < 24 || std::any_of(palette.begin(), palette.end(),
+                                               [&](auto& m) { return c.delta(m.color) < 7; }))
+                continue;
+            for (const auto& m : palette) {
+                if (c.delta(m.color) > 38 || !underlying(c, m.color, background, surfaces, true))
+                    continue;
+                if (std::none_of(variations.begin(), variations.end(),
+                                 [&](auto& v) { return c.delta(v.second) < 6; }))
+                    variations.emplace_back(m.color, c);
+                break;
+            }
+            if (variations.size() >= 10)
+                break;
+        }
+    }
+    // A similarly coloured background feature can abut an actual
+    // zone. It can veto membership, without becoming a new trial.
+    for (auto c : surfaces) {
+        if (c.chroma() < 24 || std::abs(c.value() - background.value()) > 28)
+            continue;
+        if (std::any_of(palette.begin(), palette.end(), [&](const auto& m) {
+                return Paint(m.color, background)(c) && c.delta(m.color) > 12;
+            })) {
+            scene.surfaces.push_back(c);
+        }
+        if (scene.surfaces.size() + palette.size() >= 9)
+            break;
+    }
+}
+
+} // namespace
+
+bool similar_ink(Ink a, Ink b) {
+    if (a.delta(b) < 23 && a.value() >= 238 && b.value() >= 238 && a.chroma() + b.chroma() >= 2 &&
+        std::abs(a.chroma() - b.chroma()) >= 2)
+        return false;
+    int delta = std::max(std::abs(a.u() - b.u()), std::abs(a.v() - b.v()));
+    return (delta < 9 && std::abs(a.value() - b.value()) < 17) ||
+           (delta < .28 * a.chroma() && a.delta(b) < 48);
+}
+
+Scene::Scene(RGB src) : rgb(src), w(src.w), h(src.h), shorter(std::min(w, h)), n(w * h) {
+    std::vector<Bin> hist(32768 + 256);
+    int edge_width = std::max(2, shorter / 20);
+    int light = 0, dark = 0;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            Ink c(src.at(x, y));
+            bool edge = std::min({x, y, w - 1 - x, h - 1 - y}) < edge_width;
+            hist[index(c)].add(c, edge);
+            light += c.value() >= 249;
+            dark += c.value() <= 30;
+        }
+    }
+    std::vector<Bin> peaks;
+    for (auto& b : hist)
+        if (b.total >= std::max(4, int(n * .001)))
+            peaks.push_back(b);
+    if (peaks.empty()) {
+        photo = true;
+        background = Ink(src.data);
+        return;
+    }
+    std::sort(peaks.begin(), peaks.end(),
+              [](const Bin& a, const Bin& b) { return a.edge * 8 + a.total > b.edge * 8 + b.total; });
+    background = peaks[0].average();
+    if (background.value() < 6) {
+        for (const auto& bin : peaks)
+            if (bin.average().value() > 18 && bin.total > .06 * n && bin.edge > .013 * n) {
+                background = bin.average();
+                break;
+            }
+    }
+    paper = light > n * .17 && dark < n * .24;
+    if (paper && background.value() > 216 && background.chroma() < 6)
+        background = Ink(255, 255, 255);
+    std::sort(peaks.begin(), peaks.end(),
+              [](const Bin& a, const Bin& b) { return a.total - 3 * a.edge > b.total - 3 * b.edge; });
+    read_palette(*this, peaks);
+    int largest = 0;
+    for (const auto& bin : peaks)
+        largest = std::max(largest, bin.total);
+    for (const auto& bin : peaks) {
+        Ink c = bin.average();
+        bool printed = paper && c.chroma() >= 2 && c.value() > 228 && c.value() < 254;
+        if (bin.total < .002 * n || (!printed && bin.edge > .30 * bin.total) ||
+            (similar_ink(c, background) && !printed))
+            continue;
+        if (std::any_of(modes.begin(), modes.end(),
+                        [&](const Mode& m) { return similar_ink(c, m.color); }))
+            continue;
+        modes.push_back({c, bin.total, bin.edge});
+        if (modes.size() >= 9)
+            break;
+    }
+    // Compression bleeds the shading into high-contrast pavement, creating
+    // many near-white peaks at the expense of the separated paint cores.
+    // Reserve distinct chromatic modes even when none is a dominant bin.
+    auto clear = [&](Ink c) { return c.chroma() >= 34 && c.delta(background) >= 32; };
+    int count = 0;
+    for (size_t i = 0; i < std::min(size_t(6), modes.size()); ++i)
+        count += clear(modes[i].color);
+    if (count < 3) {
+        auto weight = [&](const Bin& b) {
+            return (b.total - 3 * b.edge) * std::min(96, b.average().chroma());
+        };
+        std::stable_sort(peaks.begin(), peaks.end(),
+                         [&](auto& a, auto& b) { return weight(a) > weight(b); });
+        for (const auto& b : peaks) {
+            auto c = b.average();
+            if (!clear(c) || b.total < .0014 * n || b.edge > .14 * b.total)
+                continue;
+            auto close = [&](const Mode& m) {
+                auto z = m.color;
+                if (!clear(z))
+                    return false;
+                int dot = z.u() * c.u() + z.v() * c.v();
+                int cross = z.u() * c.v() - z.v() * c.u();
+                return dot > 0 && std::abs(cross) < .52 * dot;
+            };
+            if (std::any_of(accents.begin(), accents.end(), close))
+                continue;
+            accents.push_back({c, b.total, b.edge});
+            if (accents.size() >= 3)
+                break;
+        }
+    }
+    photo = largest < .045 * n && peaks.size() >= 75;
+    if (paper && background.value() == 255) {
+        int faint = 0;
+        Bin representative{};
+        for (const auto& b : peaks) {
+            auto c = b.average();
+            if (c.u() > 0 && c.r - c.b >= 2 && c.chroma() < 14 && c.value() > 236) {
+                faint += b.total;
+                if (b.total > representative.total)
+                    representative = b;
+            }
+        }
+        if (faint > .02 * n) {
+            auto is_same = [](const Mode& mode) {
+                Ink c = mode.color;
+                return c.u() > 0 && c.r - c.b >= 2 && c.chroma() < 14;
+            };
+            std::erase_if(modes, is_same);
+            modes.insert(modes.begin(), {representative.average(), faint, 0});
+        }
+    }
+}
+
+ColorMask classify(const Scene& s, const Paint& paint) {
+    Mask raw(s.n);
+    int total = 0;
+    auto rivals = competing_colors(s, paint);
+    std::vector<Ink> shifts;
+    if (!rivals.empty())
+        for (auto& [base, shade] : s.variations) {
+            int d = color_distance(base, paint.ink);
+            if (d <= same_mode)
+                shifts.push_back(shade);
+            else if (d < near_mode)
+                rivals.push_back(shade);
+        }
+    // Pay no per-pixel cost for colour competition in the common case.
+    if (rivals.empty()) {
+        for (int i = 0; i < s.n; ++i) {
+            raw[i] = paint(Ink(s.rgb.data + 3 * i));
+            total += raw[i];
+        }
+        return {std::move(raw), total, false};
+    }
+    for (int i = 0; i < s.n; ++i) {
+        Ink c(s.rgb.data + 3 * i);
+        bool matched = paint(c);
+        if (!matched && (shifts.empty() || c.delta(paint.ink) >= 42))
+            continue;
+        int best = color_distance(c, paint.ink);
+        for (Ink shift : shifts)
+            best = std::min(best, color_distance(c, shift) + 24);
+        if (!matched && best >= 210)
+            continue;
+        if (std::any_of(rivals.begin(), rivals.end(),
+                        [&](Ink rival) { return color_distance(c, rival) < best; }))
+            continue;
+        raw[i] = 1;
+        ++total;
+    }
+    return {std::move(raw), total, true};
+}
+} // namespace boundary

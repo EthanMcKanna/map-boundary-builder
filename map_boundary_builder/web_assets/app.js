@@ -67,8 +67,21 @@ const themeModeButtons = [...document.querySelectorAll("[data-theme-mode]")];
 const themeColorMeta = document.querySelector('meta[name="theme-color"]');
 
 let selectedFile = null;
+let cityForSelectedImage = "";
 let latestGeojson = null;
 let eventSource = null;
+let currentUpload = null;
+
+function stopUpload() {
+  currentUpload?.abort();
+  currentUpload = null;
+  eventSource?.close();
+  eventSource = null;
+}
+
+function releasePreview() {
+  if (inputPreview.src.startsWith("blob:")) URL.revokeObjectURL(inputPreview.src);
+}
 let boundaryMap = null;
 let latestBoundaryBounds = null;
 let currentBoundaryMapStyle = null;
@@ -114,6 +127,7 @@ const RUN_CACHE_SETTING_FIELDS = [
   "seed_x",
   "seed_y",
   "target_color",
+  "proposal",
   "include_overlay",
   "min_confidence",
   "min_control_points",
@@ -335,6 +349,260 @@ imageInput.addEventListener("change", () => {
   setSelectedFile(file);
 });
 
+const proposalBar = document.querySelector("#proposalBar");
+const proposalTitle = document.querySelector("#proposalTitle");
+const proposalButtons = document.querySelector("#proposalButtons");
+const proposalLayer = document.querySelector("#proposalLayer");
+const proposalMap = document.querySelector("#proposalMap");
+const switchProposal = document.querySelector("#switchProposal");
+let proposalRun = null;
+
+function clearProposals() {
+  proposalRun = null;
+  inputPane.classList.remove("with-choices", "picking-by-hand");
+  proposalBar.hidden = proposalLayer.hidden = switchProposal.hidden = true;
+  proposalMap.replaceChildren();
+  proposalButtons.replaceChildren();
+  for (const pin of proposalLayer.querySelectorAll(".proposal-pin")) pin.remove();
+  for (const tab of tabs) tab.disabled = false;
+}
+
+function positionProposals(proposalLayer) {
+  if (proposalLayer.hidden) return;
+  const {width, height} = proposalLayer.querySelector("svg").viewBox.baseVal;
+  if (!width || !height) return;
+  const {clientWidth: w, clientHeight: h} = proposalLayer;
+  const scale = Math.min(w / width, h / height);
+  for (const pin of proposalLayer.querySelectorAll(".proposal-pin")) {
+    const {x, y} = pin.dataset;
+    pin.style.left = (w / 2 + (x - width / 2) * scale) + "px";
+    pin.style.top = (h / 2 + (y - height / 2) * scale) + "px";
+  }
+}
+
+function markCurrentArea(layer, buttons, id) {
+  for (const container of [layer, buttons]) {
+    for (const target of container.querySelectorAll("[data-proposal]")) {
+      const picked = target.dataset.proposal === String(id);
+      target.classList.toggle("chosen", picked);
+      if (target.tagName === "BUTTON") target.setAttribute("aria-pressed", String(picked));
+    }
+  }
+}
+
+// Shared by generation and comparison. All listeners stay inside the
+// current picker, even when a different map has choices in the background.
+function drawChoices(summary, proposalLayer, proposalButtons, chooseProposal, current) {
+  const {image_width: width, image_height: height, proposals} = summary;
+  const proposalMap = proposalLayer.querySelector("svg");
+  proposalMap.replaceChildren();
+  proposalButtons.replaceChildren();
+  for (const pin of proposalLayer.querySelectorAll(".proposal-pin")) pin.remove();
+  const targets = [];
+  function highlightProposal(id) {
+    for (const element of targets) {
+      element.classList.toggle("highlight", element.dataset.proposal === String(id));
+    }
+  }
+
+  function proposalTarget(node, item) {
+    targets.push(node);
+    node.dataset.proposal = item.id;
+    node.addEventListener("pointerenter", () => highlightProposal(item.id));
+    node.addEventListener("pointerleave", () => highlightProposal(null));
+    node.addEventListener("focus", () => highlightProposal(item.id));
+    node.addEventListener("blur", () => highlightProposal(null));
+    node.addEventListener("click", () => chooseProposal(item));
+  }
+
+  proposalMap.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  const svg = tag => document.createElementNS("http://www.w3.org/2000/svg", tag);
+  const position = ([x, y]) => [
+    y < height / 3 ? "Upper" : y > height * 2 / 3 ? "Lower" : "",
+    x < width * .4 ? "left" : x > width * .6 ? "right" : "center",
+  ].filter(Boolean).join(" ");
+  const parts = proposals.map(item => position(item.anchor));
+  for (const item of proposals) {
+    const button = document.createElement("button");
+    button.type = "button";
+    const percent = Math.round(item.coverage_ratio * 100) + "%";
+    const number = document.createElement("span");
+    number.className = "proposal-number";
+    number.textContent = item.id;
+    button.append(number);
+    if (item.color) {
+      const color = document.createElement("span");
+      color.className = "proposal-color";
+      color.style.backgroundColor = `rgb(${item.color.join(",")})`;
+      button.append(color);
+    }
+    const part = position(item.anchor);
+    // A bare percentage reads like confidence. Prefer a location, and
+    // qualify the size if two numbered pins land in the same region.
+    const label = document.createElement("span");
+    label.className = "proposal-position";
+    label.textContent = parts.indexOf(part) === parts.lastIndexOf(part)
+      ? part[0].toUpperCase() + part.slice(1)
+      : `${percent} of image`;
+    button.append(label);
+    button.title = `Boundary ${item.id}, ${part.toLowerCase()}, ${percent} of the image`;
+    button.setAttribute("aria-label", button.title);
+    button.setAttribute("aria-keyshortcuts", String(item.id));
+    button.addEventListener("keydown", event => {
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      const buttons = [...proposalButtons.querySelectorAll("[data-proposal]")];
+      const i = buttons.indexOf(button);
+      const next = {ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: buttons.length - 1}[event.key];
+      if (Number.isInteger(next)) {
+        event.preventDefault();
+        buttons[(next + buttons.length) % buttons.length].focus();
+      }
+    });
+    proposalTarget(button, item);
+    proposalButtons.append(button);
+
+    const group = svg("g");
+    const outline = svg("path");
+    outline.setAttribute("d", tracePath(item.pixel_geometry));
+    const hit = outline.cloneNode();
+    hit.classList.add("hit");
+    group.append(outline, hit);
+    proposalTarget(group, item);
+    proposalMap.append(group);
+    const pin = document.createElement("span");
+    pin.className = "proposal-pin";
+    pin.textContent = item.id;
+    [pin.dataset.x, pin.dataset.y] = item.anchor;
+    proposalTarget(pin, item);
+    proposalLayer.append(pin);
+  }
+  markCurrentArea(proposalLayer, proposalButtons, current);
+  positionProposals(proposalLayer);
+}
+
+function showProposals(status) {
+  stopEstimatedProgress();
+  hideNeedsCityPanel();
+  hideFailureReport();
+  clearGeneratedArtifacts();
+  resetSeed();
+  proposalRun = status;
+  latestRunId = status.id;
+  latestRunStatus = "needs_selection";
+  proposalTitle.textContent = "Choose a boundary";
+  latestRunSummary = status.summary;
+  latestRunError = null;
+  // A choice for this upload must not become the default on a fresh upload.
+  pendingRunCacheKey = null;
+  pendingRunCacheKeys = [];
+  pendingRunCacheKeysPromise = null;
+  const {image_width: width, image_height: height, preview_url} = status.summary;
+  inputPane.style.setProperty("--source-aspect", width + " / " + height);
+  inputPane.classList.add("with-choices");
+  if (preview_url && !inputPreview.naturalWidth) {
+    releasePreview();
+    inputPreview.src = preview_url;
+    inputPreview.classList.add("ready");
+  }
+  setImageMode("original");
+  activateTab("input");
+  for (const tab of tabs) tab.disabled = tab.dataset.tab !== "input";
+  proposalBar.hidden = proposalLayer.hidden = false;
+  drawChoices(status.summary, proposalLayer, proposalButtons, chooseProposal, status.selected);
+  const manual = document.createElement("button");
+  manual.type = "button";
+  manual.className = "manual-pick";
+  manual.title = "Mark another area on the image";
+  manual.textContent = "Mark manually";
+  manual.addEventListener("click", () => {
+    proposalRun.selected = null;
+    proposalBar.hidden = proposalLayer.hidden = true;
+    switchProposal.hidden = false;
+    for (const tab of tabs) tab.disabled = false;
+    latestRunStatus = "idle";
+    updateRunButton();
+    inputPane.classList.add("picking-by-hand");
+    switchProposal.focus({preventScroll: true});
+  });
+  proposalButtons.append(manual);
+  positionProposals(proposalLayer);
+  setStatus("Choose a boundary", status.pending ? 56 : 100, "needs_selection");
+  updateRunButton();
+  proposalTitle.focus({preventScroll: true});
+  proposalBar.scrollIntoView({block: "nearest"});
+}
+
+function chooseProposal({id}) {
+  if (!proposalRun || proposalBar.hidden) return;
+  // The picker can arrive before the shared camera. Resolve by ID again
+  // on every click so its original handlers see the final outcomes.
+  const item = proposalRun.summary.proposals.find(p => p.id === id);
+  if (!item) return;
+  proposalRun.selected = id;
+  if (proposalRun.pending) {
+    markCurrentArea(proposalLayer, proposalButtons, id);
+    // Keep the map under the user's finger while the camera finishes.
+    proposalTitle.textContent = `Placing boundary ${id}…`;
+    return;
+  }
+  proposalLayer.hidden = proposalBar.hidden = true;
+  switchProposal.hidden = false;
+  for (const tab of tabs) tab.disabled = false;
+  const status = {...item.outcome, id: proposalRun.id + "-" + item.id,
+                  filename: selectedFile?.name, profile: proposalRun.profile};
+  if (status.status === "complete") {
+    applyInlineRun(status);
+    switchProposal.focus({preventScroll: true});
+  } else if (status.status === "needs_city") {
+    status.id = proposalRun.id;
+    applyNeedsCityStatus(status);
+  } else {
+    finishWithError(status.summary.message || "Could not place this boundary.");
+  }
+  updateRunButton();
+}
+
+function finishProposals(runId, summary) {
+  const result = {id: runId, summary};
+  if (!proposalRun?.pending || proposalRun.id !== runId) {
+    showProposals(result);
+    return;
+  }
+  // Preserve focus, scroll position and any in-progress manual pick.
+  const selected = proposalRun.selected;
+  proposalRun = result;
+  if (proposalBar.hidden) return;
+  latestRunStatus = "needs_selection";
+  latestRunSummary = summary;
+  if (selected) {
+    chooseProposal({id: selected});
+  } else {
+    setStatus("Choose a boundary", 100, "needs_selection");
+    updateRunButton();
+  }
+}
+
+switchProposal.addEventListener("click", () => {
+  if (proposalRun) showProposals(proposalRun);
+});
+new ResizeObserver(() => positionProposals(proposalLayer)).observe(proposalLayer);
+document.addEventListener("keydown", event => {
+  if (!proposalRun || event.altKey || event.metaKey || event.ctrlKey
+      || event.repeat || document.querySelector("dialog[open]") || isEditablePasteTarget(event.target)) return;
+  if (proposalBar.hidden) {
+    if (event.key === "Escape" && latestRunStatus === "idle" && !switchProposal.hidden) {
+      event.preventDefault();
+      showProposals(proposalRun);
+    }
+    return;
+  }
+  const item = proposalRun.summary.proposals.find(p => String(p.id) === event.key);
+  if (item) {
+    event.preventDefault();
+    chooseProposal(item);
+  }
+});
+
 function imageFrame() {
   const {left, top, width, height} = inputPreview.getBoundingClientRect();
   const scale = Math.min(width / inputPreview.naturalWidth, height / inputPreview.naturalHeight);
@@ -367,6 +635,7 @@ inputPreview.addEventListener("click", event => {
   const x = Math.floor((event.clientX - left - dx) / scale);
   const y = Math.floor((event.clientY - top - dy) / scale);
   if (x < 0 || y < 0 || x >= inputPreview.naturalWidth || y >= inputPreview.naturalHeight) return;
+  inputPane.classList.remove("picking-by-hand");
   seedXInput.value = String(x);
   seedYInput.value = String(y);
   updateSeed();
@@ -395,7 +664,7 @@ dropTargets.forEach((target) => {
     target.classList.remove("dragging");
     const [file] = event.dataTransfer.files;
     if (!file) return;
-    selectImageFile(file);
+    setSelectedFile(file);
   });
 });
 
@@ -406,7 +675,11 @@ form.addEventListener("submit", async (event) => {
     return;
   }
 
+  const proposal = latestRunStatus === "needs_city" ? latestRunSummary?.selected_proposal : null;
   const resumeId = latestRunStatus === "needs_city" && latestRunSummary?.can_resume !== false ? latestRunId : null;
+  stopUpload();
+  currentUpload = new AbortController();
+  const {signal} = currentUpload;
   resetRun();
   setRunButtonState("running");
   scheduleGenerationRuntimePrewarm({ eager: true, allowDuringRun: true });
@@ -414,16 +687,20 @@ form.addEventListener("submit", async (event) => {
 
   try {
     const preparedFile = await prepareRunImage(selectedFile);
+    if (signal.aborted) return;
     const uploadFile = await fitUploadSizeLimit(preparedFile);
+    if (signal.aborted) return;
     const formData = new FormData(form);
     formData.set("image", uploadFile, uploadFile.name);
+    if (proposal && !seedXInput.value && !formData.get("target_color")) formData.set("proposal", String(proposal));
     if (uploadFile !== selectedFile && seedXInput.value && seedYInput.value && inputPreview.naturalWidth) {
       const encoded = await createImageBitmap(uploadFile);
+      if (signal.aborted) { encoded.close(); return; }
       formData.set("seed_x", String(Math.floor(+seedXInput.value * encoded.width / inputPreview.naturalWidth)));
       formData.set("seed_y", String(Math.floor(+seedYInput.value * encoded.height / inputPreview.naturalHeight)));
       encoded.close();
     }
-    const cityValue = cityInput?.value.trim() || "";
+    const cityValue = cityForSelectedImage || cityInput.value.trim();
     if (cityValue) {
       formData.set("city", cityValue);
     } else {
@@ -436,8 +713,7 @@ form.addEventListener("submit", async (event) => {
     formData.set("manual_placement", "1");
     // A vector trace needs a decodable background image. Keep the
     // rendered preview for server conversions and unsupported formats.
-    if (inputPreview.naturalWidth && !isSvgFile(selectedFile) && !isCompressedSvgFile(selectedFile)
-        && !isTiffFile(selectedFile)) {
+    if (inputPreview.naturalWidth && !isCompressedSvgFile(uploadFile) && !isTiffFile(uploadFile)) {
       formData.set("preview", "vector");
     }
     formData.delete("allow_catalog");
@@ -458,6 +734,7 @@ form.addEventListener("submit", async (event) => {
     });
     const cacheLookupPromise = buildRunCacheKeys(uploadFile, formData);
     const cacheLookup = await cacheLookupPromise;
+    if (signal.aborted) return;
     pendingRunCacheKeys = cacheLookup.lookupKeys;
     pendingRunCacheKey = pendingRunCacheKeys[0] || null;
     pendingRunCacheKeysPromise = cacheLookup.cacheKeysPromise;
@@ -465,6 +742,7 @@ form.addEventListener("submit", async (event) => {
       includeDeferred: true,
       deferredWaitMs: RUN_CACHE_DEFERRED_HISTORY_WAIT_MS,
     });
+    if (signal.aborted) return;
     if (cachedEntry) {
       restoreCachedHistoryEntry(cachedEntry);
       pendingRunCacheKey = null;
@@ -477,8 +755,9 @@ form.addEventListener("submit", async (event) => {
       step: "prepare",
       note: "Sending screenshot to the builder.",
     });
-    const resumed = resumeId && cityValue && await tryCityRetry(resumeId, formData, uploadFile);
-    const { response, payload } = resumed || await postRunUpload(formData, uploadFile);
+    const resumed = resumeId && cityValue && await tryCityRetry(resumeId, formData, uploadFile, signal, showRunProgress);
+    const {response, payload, terminal} = resumed || await postRunUpload(formData, uploadFile, {signal}, showRunProgress);
+    if (signal.aborted) return;
     if (!response.ok) {
       if (isFailedRunPayload(payload)) {
         finishWithFailedRunPayload(payload);
@@ -486,12 +765,16 @@ form.addEventListener("submit", async (event) => {
       }
       throw new Error(payload?.error || uploadErrorMessage(response, "Run failed to start."));
     }
-    if (payload.status === "complete" && payload.artifacts) {
+    if (terminal) {
+      await finishRunStream(payload.id, terminal);
+    } else if (payload.status === "complete" && payload.artifacts) {
       applyInlineRun(payload, {
         cacheKey: pendingRunCacheKey,
         cacheKeys: pendingRunCacheKeys,
         cacheKeysPromise: pendingRunCacheKeysPromise,
       });
+    } else if (payload.status === "needs_selection") {
+      showProposals(payload);
     } else if (payload.status === "needs_city") {
       stopEstimatedProgress();
       applyNeedsCityStatus(payload);
@@ -500,6 +783,7 @@ form.addEventListener("submit", async (event) => {
       connectEvents(payload.id);
     }
   } catch (error) {
+    if (signal.aborted) return;
     pendingRunCacheKey = null;
     pendingRunCacheKeys = [];
     pendingRunCacheKeysPromise = null;
@@ -533,6 +817,7 @@ reportButton.addEventListener("click", () => openReportDialog("failed"));
 reportTrigger.addEventListener("click", () => {
   openReportDialog("completed");
 });
+cityInput.addEventListener("input", () => { cityForSelectedImage = ""; });
 needsCityButton.addEventListener("click", () => {
   if (!selectedFile || isRunButtonRunning()) return;
   const city = needsCityInput.value.trim();
@@ -540,7 +825,9 @@ needsCityButton.addEventListener("click", () => {
     needsCityInput.focus();
     return;
   }
-  cityInput.value = city;
+  // An answer to this image's question must not become a setting for
+  // subsequent uploads. A deliberate hint in Settings remains reusable.
+  cityForSelectedImage = city;
   hideNeedsCityPanel();
   form.requestSubmit();
 });
@@ -716,7 +1003,7 @@ function handleClipboardPaste(event) {
     });
     return;
   }
-  selectImageFile(file);
+  setSelectedFile(file);
 }
 
 function clipboardImageFile(clipboardData) {
@@ -749,26 +1036,15 @@ function isEditablePasteTarget(target) {
   return Boolean(target.closest("input, textarea, select, [contenteditable=''], [contenteditable='true']"));
 }
 
-function selectImageFile(file) {
-  updateFileInput(file);
-  setSelectedFile(file);
-}
-
-function updateFileInput(file) {
-  if (!file || typeof DataTransfer === "undefined") return;
-  try {
-    const transfer = new DataTransfer();
-    transfer.items.add(file);
-    imageInput.files = transfer.files;
-  } catch (error) {
-    console.warn("Could not mirror selected image into file input", error);
-  }
-}
-
 function setSelectedFile(file) {
-  if (selectedFile && selectedFile !== file) resetSeed();
-  selectedFile = file;
   if (!file) return;
+  stopUpload();
+  releasePreview();
+  // The upload uses selectedFile. Let the same file trigger a new change event.
+  imageInput.value = "";
+  resetSeed();
+  selectedFile = file;
+  cityForSelectedImage = "";
   activeHistoryId = null;
   renamingHistoryId = null;
   latestRunId = null;
@@ -794,6 +1070,7 @@ function setSelectedFile(file) {
   dropTitle.textContent = file.name;
   dropMeta.textContent = `${formatBytes(file.size)} · ${file.type || "image"}`;
   inputPreview.src = URL.createObjectURL(file);
+  vectorPreparation = isSvgFile(file) ? prepareVector(file, inputPreview) : null;
   inputPreview.classList.add("ready");
   setImageMode("original");
   updateImagePane();
@@ -899,22 +1176,47 @@ function cancelPendingGenerationRuntimePrewarm() {
   generationRuntimePrewarm = null;
 }
 
-async function prepareRunImage(file) {
-  if (isCompressedSvgFile(file)) {
-    markProgressStep("prepare", "running", "Uploading compressed vector map.");
-    setStatus("Uploading SVGZ map", 4, "running", {
-      step: "prepare",
-      note: "Sending compressed vector upload for server rasterization.",
-    });
-    return file;
+let vectorPreparation = null;
+
+async function prepareVector(file, preview) {
+  if (isCompressedSvgFile(file) || file.size < 256000) return file;
+  // Outlined type no longer carries letters. For these path-heavy
+  // exports the visible image is already parsed by the browser and
+  // typically costs much less to transfer than the XML.
+  if (file.size <= MAX_UPLOAD_BODY_BYTES && preview) {
+    try {
+      const text = await file.text();
+      if (!/<(?:[\w.-]+:)?text\b/i.test(text) && !/<!DOCTYPE|<!ENTITY/.test(text)) {
+        await preview.decode();
+        if (file !== selectedFile) return file;
+        return await canvasToPngFile(await svgFileToCanvas(file, preview, text), file, "Could not render SVG.");
+      }
+    } catch { /* Fall through to the vector reader. */ }
   }
+  return packVector(file);
+}
+
+async function packVector(file) {
+  // Keep editable type and vector paths intact over the wire. Compress
+  // large exports without blocking the main thread on a full XML parse.
+  if (file.size < 256000 || !window.CompressionStream || !file.stream) return file;
+  try {
+    const stream = file.stream().pipeThrough(new CompressionStream("gzip"));
+    const blob = await new Response(stream).blob();
+    if (blob.size < file.size) return new File([blob], fileBaseName(file.name) + ".svgz",
+      {type: "image/svg+xml-compressed", lastModified: file.lastModified});
+  } catch { /* The server also reads the original SVG. */ }
+  return file;
+}
+
+async function prepareRunImage(file) {
+  if (isCompressedSvgFile(file)) return file;
   if (isSvgFile(file)) {
-    markProgressStep("prepare", "running", "Converting vector map.");
-    setStatus("Rasterizing SVG map", 4, "running", {
-      step: "prepare",
-      note: "Converting vector upload before extraction.",
-    });
-    const canvas = await svgFileToCanvas(file);
+    const prepared = await (vectorPreparation || prepareVector(file, inputPreview));
+    if (!isSvgFile(prepared) || (!seedXInput.value && prepared.size <= MAX_UPLOAD_BODY_BYTES)) return prepared;
+    // A browser tap is in the preview's coordinate system. Preserve
+    // that correspondence even when SVG CSS overrides the viewBox.
+    const canvas = await svgFileToCanvas(file, inputPreview);
     return canvasToPngFile(canvas, file, "Could not rasterize SVG upload.");
   }
   if (isBmpFile(file)) {
@@ -1021,7 +1323,7 @@ async function buildRunCacheKeys(file, formData) {
       rawImageHash,
       successSettingsHash,
     );
-    if (requiresJsonUpload(file)) {
+    if (requiresJsonUpload(file) || isSvgFile(file)) {
       return {
         lookupKeys: [rawKey],
         compatibleLookupKeys: [compatibleRawKey],
@@ -1174,7 +1476,7 @@ async function runCacheKeysFromImage(file, settingsSignatures) {
     rawImageHash,
     successSettingsHash,
   );
-  if (requiresJsonUpload(file)) return normalizedCacheKeys([rawKey, compatibleRawKey]);
+  if (requiresJsonUpload(file) || isSvgFile(file)) return normalizedCacheKeys([rawKey, compatibleRawKey]);
   try {
     const pixelImageHash = await pixelImageContentHash(file);
     return normalizedCacheKeys([
@@ -1439,9 +1741,15 @@ function fileBaseName(filename) {
   return (filename || "map-upload").replace(/\.[^.]+$/, "") || "map-upload";
 }
 
-async function svgFileToCanvas(file) {
-  const targetSize = svgRasterSize(await file.text());
-  return imageFileToCanvas(file, targetSize);
+async function svgFileToCanvas(file, preview, text) {
+  // Discover the root viewport without constructing a DOM for the road network.
+  const head = (text || await file.slice(0, 64000).text()).slice(0, 64000);
+  const root = head.replace(/<!--[\s\S]*?-->/g, "").match(/<svg\b[^>]+>/);
+  const size = svgRasterSize(root ? root[0] + "</svg>" : head);
+  if (!preview?.naturalWidth || file !== selectedFile) return imageFileToCanvas(file, size);
+  const canvas = Object.assign(document.createElement("canvas"), size);
+  canvas.getContext("2d").drawImage(preview, 0, 0, size.width, size.height);
+  return canvas;
 }
 
 function svgRasterSize(svgText) {
@@ -1486,7 +1794,7 @@ function imageFileToCanvas(file, targetSize = null) {
       URL.revokeObjectURL(image.src);
       resolve(canvas);
     };
-    image.onerror = reject;
+    image.onerror = err => { URL.revokeObjectURL(image.src); reject(err); };
     image.src = URL.createObjectURL(file);
   });
 }
@@ -1550,7 +1858,78 @@ function fileToBase64(file) {
   });
 }
 
-async function tryCityRetry(runId, formData, file) {
+// This server emits one JSON data line per SSE event. A fetch chunk can
+// split anywhere, including between the bytes of a non-ASCII place name.
+const finalRunStatuses = new Set(["complete", "needs_city", "needs_selection", "failed", "error"]);
+
+async function readRunEvents(body, signal, onProgress) {
+  if (!body) return null;
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let tail = "", kind = "", data = "";
+  try {
+    while (true) {
+      let chunk;
+      try {
+        chunk = await reader.read();
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        return null;
+      }
+      if (signal?.aborted) throw new DOMException("Run cancelled", "AbortError");
+      if (chunk.done) return null;
+      const {value} = chunk;
+      const lines = decoder.decode(value, {stream: true}).split("\n");
+      lines[0] = tail + lines[0];
+      tail = lines.pop();
+      for (const raw of lines) {
+        const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+        if (line.startsWith("event:")) kind = line.slice(6).trim();
+        if (line.startsWith("data:")) data = line.slice(5);
+        if (line !== "") continue;
+        if (kind && data) {
+          let event;
+          try {
+            event = JSON.parse(data);
+          } catch {
+            return null;
+          }
+          if (kind === "update" && finalRunStatuses.has(event.status)) return event;
+          onProgress?.(kind, event);
+        }
+        kind = data = "";
+      }
+    }
+  } finally {
+    // Release a truncated response or a cancelled run even if the caller
+    // stopped listening between chunks. The server keeps the run by ID.
+    reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+async function requestRun(options, onProgress) {
+  const headers = new Headers(options.headers);
+  if (typeof ReadableStream === "function" && typeof TextDecoder === "function") {
+    headers.set("Accept", "text/event-stream");
+  }
+  const response = await fetch("/api/runs", {...options, headers});
+  if (!response.ok || !response.headers.get("Content-Type")?.startsWith("text/event-stream")) {
+    // Older servers return a status URL. Serverless runs can return inline JSON.
+    return {response, payload: await responseJsonOrNull(response)};
+  }
+  const id = response.headers.get("X-Run-Id");
+  if (!id) throw new Error("The builder did not return a run ID.");
+  const terminal = await readRunEvents(
+    response.body, options.signal, (kind, event) => onProgress?.(id, kind, event),
+  );
+  // Reconnect by ID after truncation, never upload the same image again.
+  if (!terminal) return {response, payload: {id}};
+  const payload = terminal.result || {id, status: terminal.status, summary: terminal.details};
+  return {response, payload, terminal};
+}
+
+async function tryCityRetry(runId, formData, file, signal, onProgress) {
   if (!window.crypto?.subtle || !file.arrayBuffer) return null;
   const retry = new FormData();
   for (const [key, value] of formData) {
@@ -1558,28 +1937,23 @@ async function tryCityRetry(runId, formData, file) {
   }
   retry.set("resume_id", runId);
   retry.set("image_sha256", await sha256Hex(await file.arrayBuffer()));
-  const response = await fetch("/api/runs", { method: "POST", body: retry });
+  const run = await requestRun({method: "POST", body: retry, signal}, onProgress);
   // An expired container, changed settings, or an older server needs the image.
-  if ([400, 404, 409].includes(response.status)) return null;
-  return { response, payload: await responseJsonOrNull(response) };
+  if ([400, 404, 409].includes(run.response.status)) return null;
+  return run;
 }
 
-async function postRunUpload(formData, file, options = {}) {
-  let response = await fetch("/api/runs", await uploadFetchOptions(formData, file, options));
-  let payload = await responseJsonOrNull(response);
-  if (shouldRetryWithJsonUpload(response, payload, file, options)) {
+async function postRunUpload(formData, file, options = {}, onProgress) {
+  let run = await requestRun(await uploadFetchOptions(formData, file, options), onProgress);
+  if (shouldRetryWithJsonUpload(run.response, run.payload, file, options)) {
     markProgressStep("prepare", "running", "Retrying upload.");
     setStatus("Retrying upload", 8, "running", {
       step: "prepare",
       note: "Switching to a raw image transport.",
     });
-    response = await fetch(
-      "/api/runs",
-      await uploadFetchOptions(formData, file, { ...options, forceJson: true }),
-    );
-    payload = await responseJsonOrNull(response);
+    run = await requestRun(await uploadFetchOptions(formData, file, {...options, forceJson: true}), onProgress);
   }
-  return { response, payload };
+  return run;
 }
 
 async function postReportUpload(formData, file, options = {}) {
@@ -1615,54 +1989,76 @@ function uploadErrorMessage(response, fallback) {
   return fallback;
 }
 
-function connectEvents(runId) {
-  if (eventSource) eventSource.close();
+function showRunProgress(runId, kind, event) {
   latestRunId = runId;
-  eventSource = new EventSource(`/api/runs/${runId}/events`);
-  const stream = eventSource;
-  stream.addEventListener("trace", (message) => {
-    if (eventSource !== stream || latestRunId !== runId || latestRunStatus !== "running") return;
-    const {geometry, width, height} = JSON.parse(message.data);
+  if (kind === "update") {
+    if (!proposalRun?.pending || proposalRun.id !== runId) applyEvent(event);
+    return;
+  }
+  if (latestRunStatus !== "running") return;
+  if (kind === "proposals") {
+    if (proposalRun?.id === runId || !inputPreview.naturalWidth) return;
+    showProposals({id: runId, summary: event, pending: true});
+  } else if (kind === "trace") {
     const first = !tracePreview.hasAttribute("viewBox");
-    showTrace(geometry, width, height);
+    showTrace(event.geometry, event.width, event.height);
     imageToggle.querySelector('[data-image-mode="overlay"]').textContent = "Draft";
     setImageMode(first ? "overlay" : activeImageMode);
-  });
-  stream.addEventListener("update", async (message) => {
-    if (eventSource !== stream || latestRunId !== runId) return;
-    const event = JSON.parse(message.data);
-    applyEvent(event);
-    if (event.status === "complete") {
-      eventSource.close();
-      stopEstimatedProgress();
-      await loadArtifacts(runId, event.result);
-      markAllProgressStepsDone();
-      updateRunButton();
+  }
+}
+
+async function finishRunStream(runId, event) {
+  latestRunId = runId;
+  stopEstimatedProgress();
+  if (event.status === "needs_selection") {
+    finishProposals(runId, event.details);
+    return;
+  }
+  if (proposalRun?.pending && proposalRun.id === runId) clearProposals();
+  applyEvent(event);
+  if (event.status === "complete") {
+    await loadArtifacts(runId, event.result);
+    if (latestRunId !== runId) return;
+    markAllProgressStepsDone();
+  } else if (event.status === "needs_city") {
+    if (event.vector_preview && event.details?.pixel_geometry) {
+      applyNeedsCityStatus({id: runId, summary: event.details}, runId);
+    } else {
+      await loadNeedsCitySnapshot(runId);
     }
-    if (event.status === "needs_city") {
-      eventSource.close();
-      stopEstimatedProgress();
-      if (event.vector_preview && event.details?.pixel_geometry) {
-        applyNeedsCityStatus({id: runId, summary: event.details}, runId);
+  } else if (event.status === "error") {
+    finishWithError(event.message);
+  } else {
+    await loadFailureSnapshot(runId);
+  }
+  if (latestRunId === runId) updateRunButton();
+}
+
+function connectEvents(runId) {
+  eventSource?.close();
+  latestRunId = runId;
+  const stream = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events`);
+  eventSource = stream;
+  for (const kind of ["proposals", "trace", "update"]) {
+    stream.addEventListener(kind, async message => {
+      if (eventSource !== stream || latestRunId !== runId) return;
+      const event = JSON.parse(message.data);
+      if (kind === "update" && finalRunStatuses.has(event.status)) {
+        stream.close();
+        try {
+          await finishRunStream(runId, event);
+        } catch (error) {
+          if (eventSource === stream && latestRunId === runId) finishWithError(error.message);
+        }
       } else {
-        await loadNeedsCitySnapshot(runId);
+        showRunProgress(runId, kind, event);
       }
-      updateRunButton();
+    });
+  }
+  stream.onerror = () => {
+    if (eventSource === stream && latestRunId === runId && stream.readyState === EventSource.CLOSED) {
+      finishWithError("Could not reconnect to this run.");
     }
-    if (event.status === "error") {
-      eventSource.close();
-      stopEstimatedProgress();
-      finishWithError(event.message);
-    }
-    if (event.status === "failed") {
-      eventSource.close();
-      stopEstimatedProgress();
-      await loadFailureSnapshot(runId);
-      updateRunButton();
-    }
-  });
-  eventSource.onerror = () => {
-    if (eventSource.readyState === EventSource.CLOSED) return;
   };
 }
 
@@ -1685,6 +2081,7 @@ function applyInlineRun(status, options = {}) {
   }
   if (artifacts.geojson_inline) {
     latestGeojson = artifacts.geojson_inline;
+    if (!artifacts.overlay_data_url) showFinalTrace(latestGeojson.metadata, false);
     updateGeojsonPane(latestGeojson);
     downloadLink.href = URL.createObjectURL(
       new Blob([JSON.stringify(latestGeojson, null, 2)], {
@@ -1701,7 +2098,7 @@ function applyInlineRun(status, options = {}) {
   if (status.summary) workspaceTitle.textContent = `${status.summary.city || status.city} boundary`;
   setStatus("Boundary export ready", 100, "complete");
   markAllProgressStepsDone();
-  activateTab(artifacts.overlay_data_url ? "input" : "boundary");
+  activateTab(artifacts.overlay_data_url || tracePreview.hasAttribute("viewBox") ? "input" : "boundary");
   queueHistorySave({
     id: status.id,
     filename: status.filename,
@@ -1966,6 +2363,7 @@ function defaultProgressNote(status, stepKey) {
 
 async function loadArtifacts(runId, result) {
   const status = result ?? await fetchJson(`/api/runs/${runId}`);
+  if (latestRunId !== runId) return;
   latestRunId = status.id || runId;
   latestRunStatus = status.status === "complete" ? "completed" : status.status || latestRunStatus;
   latestRunSummary = status.summary || null;
@@ -1973,10 +2371,11 @@ async function loadArtifacts(runId, result) {
   const artifacts = status.artifacts || {};
   // Keep the decoded local screenshot when it matches the processed raster.
   // Server-side conversions and resized inputs can have different dimensions.
+  const {image_width: width, image_height: height} = status.summary || {};
   const localInput = inputPreview.src.startsWith("blob:") && inputPreview.naturalWidth > 0
-    && inputPreview.naturalWidth === status.summary?.image_width
-    && inputPreview.naturalHeight === status.summary?.image_height;
+    && Math.abs(inputPreview.naturalWidth * height / inputPreview.naturalHeight - width) < Math.max(1, .005 * width);
   if (artifacts.input && !localInput) {
+    releasePreview();
     inputPreview.src = artifacts.input;
     inputPreview.classList.add("ready");
     updateImagePane();
@@ -1990,10 +2389,16 @@ async function loadArtifacts(runId, result) {
     updateImagePane();
   }
   if (artifacts.geojson) {
-    latestGeojson = status.geojson ?? await fetchJson(artifacts.geojson);
+    const geojson = status.geojson ?? await fetchJson(artifacts.geojson);
+    if (latestRunId !== runId) return;
+    latestGeojson = geojson;
     if (!artifacts.overlay) showFinalTrace(latestGeojson.metadata, keepOriginal);
     updateGeojsonPane(latestGeojson);
-    downloadLink.href = artifacts.geojson;
+    // The container can go to sleep before the user downloads the file.
+    // Retain the already decoded result for the lifetime of this preview.
+    downloadLink.href = URL.createObjectURL(
+      new Blob([JSON.stringify(geojson, null, 2)], {type: "application/geo+json"}),
+    );
     setGeojsonDownloadName(downloadLink, historyTitle(status));
     downloadLink.classList.remove("disabled");
     downloadLink.removeAttribute("aria-disabled");
@@ -2024,6 +2429,7 @@ async function loadArtifacts(runId, result) {
 async function loadFailureSnapshot(runId) {
   try {
     const status = await fetchJson(`/api/runs/${runId}`);
+    if (latestRunId !== runId) return;
     latestRunId = status.id || runId;
     latestRunStatus = "failed";
     latestRunError = status.error || latestRunError;
@@ -2039,10 +2445,11 @@ async function loadFailureSnapshot(runId) {
 async function loadNeedsCitySnapshot(runId) {
   try {
     const status = await fetchJson(`/api/runs/${runId}`);
+    if (latestRunId !== runId) return;
     applyNeedsCityStatus(status, runId);
   } catch (error) {
     console.warn("Could not load run details for the city prompt", error);
-    applyNeedsCityStatus({}, runId);
+    if (latestRunId === runId) applyNeedsCityStatus({}, runId);
   }
 }
 
@@ -2059,6 +2466,7 @@ function applyNeedsCityStatus(status, runId = null) {
   pendingRunCacheKeysPromise = null;
   const artifacts = status.artifacts || {};
   if (artifacts.input && !inputPreview.classList.contains("ready")) {
+    releasePreview();
     inputPreview.src = artifacts.input;
     inputPreview.classList.add("ready");
   }
@@ -2079,28 +2487,30 @@ function applyNeedsCityStatus(status, runId = null) {
   const manualButton = document.querySelector("#manualButton");
   const proposal = latestRunSummary?.suggested_placement;
   manualButton.hidden = !latestRunSummary?.pixel_geometry;
-  manualButton.textContent = proposal ? "Review placement" : "Place manually";
-  if (proposal) {
-    setStatus("Check the suggested placement", 100, "needs_city", {
-      note: "Review landmarks before saving a copy.",
-    });
-    updateRunButton();
-    updateReportTrigger();
-    return;
-  }
+  const options = latestRunSummary?.location_options;
+  const nearby = options?.length === 1 && !options[0].suggestion && options[0].label;
+  manualButton.textContent = proposal ? "Review placement" : nearby ? `Place near ${nearby}` : "Place manually";
+  const area = latestRunSummary?.selected_proposal;
+  const subject = area ? `area ${area}` : "the boundary";
+  const attempted = latestRunSummary?.city_input;
   if (latestRunSummary?.not_to_scale) {
-    setStatus("Boundary traced, map not to scale", 100, "needs_city", {
-      note: "Manual placement will be approximate.",
+    setStatus("This map is marked as not to scale", 100, "needs_city", {
+      note: `Placement will be approximate. Use landmarks to align ${subject} before saving.`,
     });
-    updateRunButton();
-    updateReportTrigger();
-    return;
+  } else if (proposal) {
+    setStatus(`Check the placement near ${proposal.city}`, 100, "needs_city", {
+      note: latestRunSummary?.placement_review_reason === "uneven_scale"
+        ? `The streets line up unevenly. Check ${subject} against landmarks before saving.`
+        : latestRunSummary?.placement_review_reason === "limited_coverage"
+          ? `The matches cover only part of the map. Check the far edges of ${subject} before saving.`
+          : `We found ${proposal.matches} matches. Review ${subject} on the map or try another city.`,
+    });
+  } else {
+    setStatus(attempted ? `No reliable match near ${attempted}` : "Where is this map?", 100, "needs_city", {
+      note: attempted ? `Try another city or place ${subject} manually.`
+        : `We traced ${subject}. Enter a city and state or country to help locate it.`,
+    });
   }
-  const attempted = Boolean(latestRunSummary?.city_input);
-  setStatus(attempted ? "Boundary traced, placement uncertain" : "Boundary extracted, city needed", 100, "needs_city", {
-    note: attempted ? "Try a different city or place the outline manually."
-      : "Enter the city shown in the screenshot to place the boundary.",
-  });
   activateTab("input");
   updateRunButton();
   updateReportTrigger();
@@ -2110,19 +2520,14 @@ function showNeedsCityPanel(needsCity) {
   const labels = Array.isArray(needsCity?.sample_labels)
     ? needsCity.sample_labels.filter((label) => typeof label === "string" && label.trim()).slice(0, 8)
     : [];
-  needsCityLabels.hidden = labels.length === 0;
-  needsCityLabels.textContent = labels.length ? `Labels read from the map: ${labels.join(", ")}` : "";
+  const details = document.querySelector("#mapLabels");
+  details.hidden = labels.length === 0;
+  details.open = false;
+  needsCityLabels.textContent = labels.join(", ");
   const unscaled = Boolean(latestRunSummary?.not_to_scale);
   needsCityPanel.querySelector("label").hidden = needsCityButton.hidden = unscaled;
   const hint = latestRunSummary?.suggested_placement;
-  needsCityPanel.querySelector("p").textContent = hint
-    ? `${hint.city} area · ${hint.matches} matches. ${unscaled ? "Map marked as not to scale." : "Approximate placement."} Check the fit before saving.`
-    : unscaled
-    ? "This diagram is marked as not to scale. Use landmarks to position it and check the result."
-    : latestRunSummary?.city_input
-    ? "The map labels didn't give a reliable match for this city. Your outline is still available."
-    : "Boundary extracted, but the city couldn't be determined.";
-  needsCityInput.value = cityInput.value.trim();
+  needsCityInput.value = cityForSelectedImage || cityInput.value.trim();
   needsCityButton.disabled = !selectedFile;
   needsCityPanel.hidden = false;
   if (!unscaled && !hint) window.setTimeout(() => needsCityInput.focus(), 0);
@@ -2173,18 +2578,20 @@ async function saveHistoryEntry(payload) {
     cacheKey: payloadCacheKeys[0] || existing?.cacheKey || null,
     cacheKeys: normalizedCacheKeys([...payloadCacheKeys, ...entryCacheKeys(existing)]),
   };
-  upsertHistoryEntry(entry);
+  upsertHistoryEntry(entry, latestRunId === payload.id);
 }
 
 function historyTitle(payload) {
   const city = payload.summary?.city || payload.city;
+  const area = payload.summary?.selected_proposal;
+  if (area) return `${city || "Map"} · Area ${area}`;
   if (city && city !== "Auto") return `${city} boundary`;
   if (payload.filename) return payload.filename;
   return selectedFile?.name || "Generated boundary";
 }
 
-function upsertHistoryEntry(entry) {
-  activeHistoryId = entry.id;
+function upsertHistoryEntry(entry, activate = true) {
+  if (activate) activeHistoryId = entry.id;
   historyEntries = [
     entry,
     ...historyEntries.filter((item) => (
@@ -2385,7 +2792,7 @@ function historyEntrySatisfiesSuccessThresholds(entry, successThresholds) {
   }
   const summary = entry?.summary || {};
   const confidence = Number(summary.combined_confidence);
-  const controlPoints = Number.parseInt(summary.control_points, 10);
+  const controlPoints = Number.parseInt(summary.georeference?.control_points ?? summary.control_points, 10);
   return Number.isFinite(confidence) &&
     Number.isFinite(controlPoints) &&
     confidence >= minConfidence &&
@@ -2486,7 +2893,10 @@ function historyDetail(entry) {
   const summary = entry.summary || {};
   const pieces = [];
   if (summary.combined_confidence != null) pieces.push(`${formatNumber(summary.combined_confidence, 2)} confidence`);
-  if (summary.control_points != null) pieces.push(`${summary.control_points} points`);
+  const points = summary.georeference?.control_points ?? summary.control_points;
+  const roads = summary.georeference?.road_tie_points;
+  if (roads) pieces.push(`${roads} road matches`);
+  else if (points) pieces.push(`${points} points`);
   if (summary.geometry_type) pieces.push(summary.geometry_type);
   return pieces.join(" · ") || entry.filename || "GeoJSON saved";
 }
@@ -2593,10 +3003,13 @@ function restoreCachedHistoryEntry(entry) {
 }
 
 function restoreHistoryEntry(entry) {
+  stopUpload();
+  releasePreview();
   closeHistoryMenus();
   renamingHistoryId = null;
   activeHistoryId = entry.id;
   selectedFile = null;
+  vectorPreparation = null;
   resetSeed();
   selectedImageHashTask = null;
   pendingRunCacheKey = null;
@@ -3056,12 +3469,11 @@ function updateImagePane() {
 function startNewRun() {
   if (isRunButtonRunning()) return;
   resetSeed();
-  if (eventSource) {
-    eventSource.close();
-    eventSource = null;
-  }
+  stopUpload();
+  releasePreview();
   stopEstimatedProgress();
   selectedFile = null;
+  vectorPreparation = null;
   activeHistoryId = null;
   latestRunId = null;
   latestRunError = null;
@@ -3126,10 +3538,14 @@ function showFinalTrace(meta, keepOriginal) {
   setImageMode(keepOriginal ? "original" : "overlay");
 }
 
-function showTrace(geometry, width, height) {
+function tracePath(geometry) {
   const rings = geometry.type === "Polygon" ? geometry.coordinates : geometry.coordinates.flat();
+  return rings.map(r => "M" + r.join("L") + "Z").join("");
+}
+
+function showTrace(geometry, width, height) {
   tracePreview.setAttribute("viewBox", `0 0 ${width} ${height}`);
-  tracePreview.firstElementChild.setAttribute("d", rings.map(r => "M" + r.join("L") + "Z").join(""));
+  tracePreview.firstElementChild.setAttribute("d", tracePath(geometry));
 }
 
 function clearDraft() {
@@ -3141,6 +3557,7 @@ function clearDraft() {
 }
 
 function clearGeneratedArtifacts() {
+  clearProposals();
   clearDraft();
   latestGeojson = null;
   overlayPreview.removeAttribute("src");
@@ -3166,11 +3583,16 @@ function updateGeojsonPane(geojson) {
     tools.hidden = !geojson;
     document.querySelector("#alignButton").disabled = !geojson?.metadata?.pixel_geometry;
     const fit = latestRunSummary?.georeference;
-    const evidence = ["ocr-georeference:civic-markers", "osm-landmark-markers"].includes(fit?.source)
+    const streets = latestRunSummary?.street_evidence?.count;
+    const evidence = streets >= 3 ? `${streets} named streets`
+      : fit?.source === "landmark-symbol-consensus" ? fit.control_points + " landmark markers"
+      : ["ocr-georeference:civic-markers", "osm-landmark-markers", "symbol-consensus",
+        "landmark-consensus", "public-landmark-consensus"].includes(fit?.source)
       ? fit.control_points + " landmarks · Approximate"
       : fit?.road_tie_points ? fit.road_tie_points + " road matches"
       : fit?.control_points ? fit.control_points + " labels" : "";
-    const city = geojson?.features?.[0]?.properties?.city;
+    const props = geojson?.features?.[0]?.properties;
+    const city = props?.city_basis === "near_center" ? "Near " + props.city : props?.city;
     document.querySelector("#resultEvidence").textContent = [city, evidence].filter(Boolean).join(" · ");
   }
   geojsonPane.textContent = geojson ? JSON.stringify(geojson, null, 2) : "";
@@ -3342,6 +3764,7 @@ function showOutputActions() {
 
 function hideOutputActions() {
   outputActions.hidden = true;
+  if (downloadLink.href.startsWith("blob:")) URL.revokeObjectURL(downloadLink.href);
   downloadLink.href = "#";
   downloadLink.classList.add("disabled");
   downloadLink.setAttribute("aria-disabled", "true");
@@ -3457,6 +3880,7 @@ function setRunButtonState(state) {
   runButton.dataset.state = nextState;
   updateSeed();
   runButton.disabled = nextState === "running";
+  runButton.hidden = latestRunStatus === "needs_selection";
   replaceButton.disabled = runButton.disabled;
   runButtonLabel.textContent = RUN_BUTTON_LABELS[nextState];
   if (nextState === "empty") {

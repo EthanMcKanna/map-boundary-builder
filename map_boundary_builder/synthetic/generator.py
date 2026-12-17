@@ -987,7 +987,7 @@ def _render_basemap(
             cx = water_rng.uniform(0.1, 0.9) * config.width
             cy = water_rng.uniform(0.1, 0.9) * config.height
             radius = water_rng.uniform(0.04, 0.12) * min(config.width, config.height)
-            blob = Point(cx, cy).buffer(radius, resolution=10)
+            blob = Point(cx, cy).buffer(radius, quad_segs=10)
             ring = [
                 (
                     x + water_rng.uniform(-radius * 0.25, radius * 0.25),
@@ -1003,7 +1003,7 @@ def _render_basemap(
         cx = park_rng.uniform(0.05, 0.95) * config.width
         cy = park_rng.uniform(0.05, 0.95) * config.height
         radius = park_rng.uniform(0.03, 0.1) * min(config.width, config.height)
-        blob = Point(cx, cy).buffer(radius, resolution=8)
+        blob = Point(cx, cy).buffer(radius, quad_segs=8)
         ring = [
             (
                 x + park_rng.uniform(-radius * 0.3, radius * 0.3),

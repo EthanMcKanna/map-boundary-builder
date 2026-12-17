@@ -35,6 +35,8 @@ from map_boundary_builder.image_io import svg_rasterizer_diagnostics
 from map_boundary_builder.pipeline_version import get_pipeline_version, pipeline_version_dependency_versions
 from map_boundary_builder.request_options import (
     city_hint_for_request,
+    proposal_field,
+    selection_payload,
     extraction_hints_for_request,
     float_field,
     int_field,
@@ -74,6 +76,7 @@ SUPPORTED_IMAGE_EXTENSIONS = {
     ".tiff",
     ".bmp",
     ".svg",
+    ".svgz",
 }
 
 _RUN_RESULT_MEMORY_CACHE: OrderedDict[str, str] = OrderedDict()
@@ -111,6 +114,12 @@ class handler(BaseHTTPRequestHandler):
                     authorization_header=self.headers.get("Authorization")
                 )
                 self.send_json(payload, status=status)
+                return
+            if parsed.path == "/api/places":
+                from map_boundary_builder.locations import search
+
+                query = first_query_value(parse_qs(parsed.query), "q")
+                self.send_json({"places": search(query)})
                 return
             if parsed.path == "/api/health":
                 query = parse_qs(parsed.query)
@@ -169,7 +178,14 @@ class handler(BaseHTTPRequestHandler):
         from map_boundary_builder.pipeline import PipelineOptions, run_pipeline
 
         hints = extraction_hints_for_request(fields) or {}
+        try:
+            proposal = proposal_field(fields)
+        except ValueError as exc:
+            raise RequestError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
         options = PipelineOptions(
+            proposal=proposal,
+            allow_manual_placement=fields.get("manual_placement") == "1",
+            compact_preview=fields.get("preview") == "compact",
             simplify_px=float_field(fields, "simplify_px", DEFAULT_SIMPLIFY_PX, 0.0, 10.0),
             min_confidence=float_field(fields, "min_confidence", 0.55, 0.0, 1.0),
             min_control_points=int_field(fields, "min_control_points", 3, 0, 12),
@@ -177,18 +193,30 @@ class handler(BaseHTTPRequestHandler):
             target_rgb=hints.get("target_rgb"),  # type: ignore[arg-type]
         )
         run_id = f"{int(time.time())}-{os.urandom(4).hex()}"
-        identity = cache_identity(city, options)
+        identity = dict(cache_identity(city, options), preview=fields.get("preview"))
 
         raw_cache_key = run_result_cache_key("image_raw_sha256", hashlib.sha256(image_bytes).hexdigest(), identity)
         cached = read_run_result_cache(raw_cache_key)
         cache_hit = "raw" if cached is not None else None
         visual_cache_key: str | None = None
-        if cached is None:
-            visual_cache_key = run_result_cache_key(
-                "image_pixel_sha256", normalized_image_sha256(image_bytes), identity
-            )
-            cached = read_run_result_cache(visual_cache_key)
-            cache_hit = "visual" if cached is not None else None
+        prepared_rgb = None
+        if cached is None and safe_extension(original_filename) not in {".svg", ".svgz"}:
+            decoded_at = time.perf_counter()
+            try:
+                from map_boundary_builder.decode import decode_raster
+
+                prepared_rgb = decode_raster(image_bytes)
+            except Exception:  # noqa: BLE001 - cache lookup is optional
+                # Retry through the regular pipeline to report malformed
+                # uploads consistently across all entry points.
+                prepared_rgb = None
+            if prepared_rgb is not None:
+                visual_cache_key = run_result_cache_key(
+                    "image_pixel_sha256", normalized_image_sha256(prepared_rgb), identity
+                )
+                cached = read_run_result_cache(visual_cache_key)
+                cache_hit = "visual" if cached is not None else None
+            profile["visual_lookup_s"] = elapsed_seconds(decoded_at)
         if cached is not None:
             profile["cache_hit"] = cache_hit
             profile["total_before_send_s"] = elapsed_seconds(request_started)
@@ -230,8 +258,9 @@ class handler(BaseHTTPRequestHandler):
                 image_path,
                 city=city,
                 output_path=output_path,
-                debug_dir=debug_dir,
+                debug_dir=None if fields.get("preview") == "vector" else debug_dir,
                 options=options,
+                prepared_rgb=prepared_rgb,
                 progress=progress,
             )
         except Exception as exc:
@@ -254,12 +283,9 @@ class handler(BaseHTTPRequestHandler):
 
         payload = run_result_payload(result, run_id, original_filename, events)
         if result.cacheable:
-            if visual_cache_key is None:
-                visual_cache_key = run_result_cache_key(
-                    "image_pixel_sha256", normalized_image_sha256(image_bytes), identity
-                )
             write_run_result_cache(raw_cache_key, payload)
-            write_run_result_cache(visual_cache_key, payload)
+            if visual_cache_key is not None:
+                write_run_result_cache(visual_cache_key, payload)
         profile["cache_hit"] = "miss"
         profile["total_before_send_s"] = elapsed_seconds(request_started)
         payload["profile"] = profile
@@ -431,6 +457,15 @@ def run_result_payload(result: Any, run_id: str, original_filename: str, events:
                 "overlay_data_url": inline_overlay(result.overlay_path),
             },
         }
+    if result.status == "needs_selection":
+        return {
+            "id": run_id,
+            "filename": filename,
+            "status": "needs_selection",
+            "percent": 100,
+            "summary": selection_payload(result),
+            "events": events[-20:],
+        }
     if result.status == "needs_city":
         events.append(
             {
@@ -479,7 +514,7 @@ def run_result_payload(result: Any, run_id: str, original_filename: str, events:
 def response_status(status: str | None, *, cached: bool) -> HTTPStatus:
     if status == "complete":
         return HTTPStatus.OK if cached else HTTPStatus.CREATED
-    if status == "needs_city":
+    if status in {"needs_city", "needs_selection"}:
         return HTTPStatus.OK
     return HTTPStatus.UNPROCESSABLE_ENTITY
 
@@ -496,6 +531,8 @@ def cache_identity(city: str | None, options: Any) -> dict[str, Any]:
         "min_control_points": options.min_control_points,
         "seed_point": list(options.seed_point) if options.seed_point else None,
         "target_rgb": list(options.target_rgb) if options.target_rgb else None,
+        "proposal": getattr(options, "proposal", None),
+        "manual_placement": getattr(options, "allow_manual_placement", False),
     }
 
 
@@ -505,19 +542,11 @@ def run_result_cache_key(hash_name: str, image_hash: str, identity: dict[str, An
     return digest.hexdigest()
 
 
-def normalized_image_sha256(image_bytes: bytes) -> str:
-    try:
-        from PIL import Image, ImageOps
-
-        with Image.open(BytesIO(image_bytes)) as image:
-            normalized = ImageOps.exif_transpose(image).convert("RGBA")
-            digest = hashlib.sha256()
-            digest.update(str(normalized.size).encode("ascii"))
-            digest.update(normalized.mode.encode("ascii"))
-            digest.update(normalized.tobytes())
-            return digest.hexdigest()
-    except Exception:
-        return hashlib.sha256(image_bytes).hexdigest()
+def normalized_image_sha256(rgb) -> str:
+    """Hash exactly the frame consumed by segmentation, including its dimensions."""
+    digest = hashlib.sha256(str(rgb.shape).encode("ascii"))
+    digest.update(memoryview(rgb).cast("B"))
+    return digest.hexdigest()
 
 
 def read_run_result_cache(cache_key: str) -> dict[str, Any] | None:

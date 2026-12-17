@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 
 from map_boundary_builder.georef_transform import lonlat_to_mercator
-from map_boundary_builder.landmarks import locate
+from map_boundary_builder.sites import locate
 from map_boundary_builder.ocr import OcrLabel
 
 
@@ -61,22 +61,29 @@ def evaluate(folder, count, seed):
                 labels.append(OcrLabel(name, x + dx, y, width, 14, 95.0))
             stats["layouts"] += 1
             result = locate(image, labels, None, 3)
-            if result and result.transform.source == "osm-landmark-markers":
-                t = result.transform
+            if result and result.automatic:
+                t = result.result.transform
                 offset = complex(*lonlat_to_mercator(t.lon, t.lat))
                 gain = t.meters_per_pixel * np.exp(1j * t.rotation_radians)
                 error = max(abs(offset - origin + (gain - k) * z) / abs(k) for z in (0, 920, -920j, 920 - 920j))
                 errors.append(error)
                 stats["good" if error < 24 else "wrong"] += 1
+                if error >= 24:
+                    print(
+                        "wrong",
+                        region,
+                        stats["layouts"],
+                        round(error, 1),
+                        t.city,
+                        len(result.result.control_points),
+                    )
             else:
                 stats["review" if result else "abstain"] += 1
             # Remove all genuine spatial correspondence by reflecting in x.
             flipped = [replace(l, x=919 - l.x) for l in labels]
             other = locate(image[:, ::-1].copy(), flipped, None, 3)
             if other:
-                stats[
-                    "mirrored_auto" if other.transform.source == "osm-landmark-markers" else "mirrored_review"
-                ] += 1
+                stats["mirrored_auto" if other.automatic else "mirrored_review"] += 1
     print(dict(stats))
     if errors:
         print("Corner error median/p95 in pixels", np.percentile(errors, [50, 95]).round(2))

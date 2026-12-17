@@ -1,6 +1,18 @@
-This directory vendors the English PP-OCRv5 recognizer assets used by the
-RapidOCR bright-blue OCR profile when the installed RapidOCR package does not
-ship them.
+The reader detects lines with PP-OCRv4, reads crops with the multilingual
+PP-OCRv6 tiny recognizer and retries uncertain Latin text with English
+PP-OCRv5. The native detector on Apple Silicon and supported Linux builds
+and the native tiny recognizer on Apple Silicon use the original model
+bytes. A compiled weight index is used only after a whole-file SHA-256
+match. ONNX Runtime handles replacements, missing extensions and English
+recognition. Set `MAP_BOUNDARY_READER_BACKEND=ort` for the reference path.
+
+The unmodified detector `ch_PP-OCRv4_det_infer.onnx` is from
+[`rapidocr-onnxruntime` 1.4.4](https://pypi.org/project/rapidocr-onnxruntime/1.4.4/),
+in `rapidocr_onnxruntime/models` inside the wheel. Its SHA-256 is
+`d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9`.
+The package metadata credits RapidAI/RapidOCR and declares Apache-2.0.
+
+The English PP-OCRv5 assets are also used by the legacy reader.
 
 Source URLs:
 

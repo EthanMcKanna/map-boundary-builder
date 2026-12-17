@@ -137,5 +137,10 @@
         "sha256": "1886d70d4ca69976d0c5f325c07cdc6559c0a193c95d21ebbfd46c15f6d6ea4d"
       }
     ]
+  },
+  {
+    "city": "Grand Rapids",
+    "bbox": [-85.7518691, 42.883648, -85.568646, 43.0290471],
+    "sha256": "a6b58d9e083bfbe42db2539e7f7591a5ff72e4a8ba720a6be96d209bb5539a8b"
   }
 ]

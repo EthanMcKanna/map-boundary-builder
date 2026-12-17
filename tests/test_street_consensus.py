@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 import pytest
 
-from map_boundary_builder import pipeline, road_match, segment, street_consensus
+from map_boundary_builder import atlas, pipeline, road_match, segment, street_consensus
 from map_boundary_builder.geocoder import GeocodeResult
 from map_boundary_builder.georef_transform import pixel_to_lonlat
 from map_boundary_builder.georeference import ControlPoint, GeoreferenceResult
@@ -143,7 +143,7 @@ def test_dark_outline_card_keeps_city_and_rejects_reflection(tmp_path, city, see
     result = evaluate(tmp_path / "panel.jpg", city, scene)
     assert result["passed"], result
     rgb = cv2.cvtColor(cv2.imdecode(scene[0], cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
-    assert pipeline._fit_card(cv2.flip(rgb, 1), pipeline.PipelineOptions(), None) is None
+    assert atlas.register(cv2.flip(rgb, 1)) is None
 
 
 @pytest.mark.parametrize(("city", "seed", "style", "card"), [
@@ -164,8 +164,10 @@ def test_card_coordinates_and_explicit_city_limit():
     x, y, w, h = street_consensus.card_window(screen)
     assert 0 < x < x + w < screen.shape[1]
     assert 0 < y < y + h < screen.shape[0]
-    assert pipeline._fit_card(screen, pipeline.PipelineOptions(), "Unknown Place") is None
-    extraction, fit = pipeline._fit_card(screen, pipeline.PipelineOptions(), "Dallas")
+    assert atlas.register(screen, city="Unknown Place") is None
+    extraction = segment.segment_image(screen)
+    fit = atlas.register(screen, city="Dallas")
+    assert fit is not None
     assert extraction.mask.shape == screen.shape[:2]
     assert extraction.coverage_ratio == pytest.approx(extraction.mask.mean())
     assert not extraction.mask[:y].any()

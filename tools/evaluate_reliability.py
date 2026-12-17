@@ -18,7 +18,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from map_boundary_builder import pipeline, road_match
+from map_boundary_builder import atlas
 from map_boundary_builder.extract import load_rgb
 from map_boundary_builder.georef_transform import lonlat_to_mercator, pixel_to_lonlat
 from map_boundary_builder.segment import segment_image
@@ -47,10 +47,11 @@ def _window_scene(gray: np.ndarray, phone: bool, rng):
 
 
 def road_cases(seed: int, per_city: int, *, windowed: bool = False):
-    resolution, entries = road_match._metadata()
+    entries = atlas.entries()
     rng = np.random.default_rng(seed)
     for city, entry in entries.items():
-        tile = road_match._tile(city)
+        tile = atlas.tile(city)
+        resolution = entry["resolution"]
         center = np.array(lonlat_to_mercator(*entry["center"]))
         for index in range(per_city):
             w, h = rng.integers(430, 1010, size=2) // 2 * 2
@@ -84,11 +85,7 @@ def road_cases(seed: int, per_city: int, *, windowed: bool = False):
             for mirrored in (False, True) if index % 5 == 0 else (False,):
                 query = cv2.flip(image, 1) if mirrored else image
                 start = time.perf_counter()
-                if windowed:
-                    window = pipeline._road_window(query, pipeline.PipelineOptions())
-                    fit = road_match.fit_window(query, (), None, window) if window else None
-                else:
-                    fit = road_match.fit_roads(query, (), None)
+                fit = atlas.register(query)
                 elapsed = time.perf_counter() - start
                 row = dict(city=city, index=index, mirrored=mirrored, angle=angle, scale=scale,
                            jpeg=quality, ms=elapsed * 1000, predicted=fit.transform.city if fit else None)

@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from map_boundary_builder import pipeline, road_match
+from map_boundary_builder import atlas, pipeline, road_match
 from map_boundary_builder.georef_transform import lonlat_to_mercator
 from map_boundary_builder.ocr import OcrLabel
 
@@ -135,11 +135,10 @@ def test_preview_retries_at_full_resolution_without_road_support(tmp_path, monke
 
     monkeypatch.setattr(pipeline, "extract_ocr_labels_from_rgb", read)
     monkeypatch.setattr(pipeline, "LOOKUP_SECONDS", 0)
-    monkeypatch.setattr(pipeline, "_road_search_fallback", lambda *args: None)
     result = pipeline.run_pipeline(path, options=pipeline.PipelineOptions(allow_tesseract_fallback=False))
     assert result.status == "needs_city"
     assert calls[:2] == [352, None]
-    assert not pipeline._use_road_preview(rgb, pipeline.PipelineOptions(min_control_points=5))
+    assert pipeline._read_mode(rgb, pipeline.PipelineOptions(min_control_points=5)) == "normal"
 
 
 @pytest.mark.parametrize("h,w", [(18, 22), (53, 39), (86, 103), (144, 143)])
@@ -200,9 +199,9 @@ def test_bottom_sheet_registration_preserves_full_image_origin(city):
     screen = np.zeros((1105, w, 3), np.uint8)
     screen[:h] = image
     cv2.putText(screen, "Back", (24, h + 75), 0, 0.9, (255, 255, 255), 2)
-    window = pipeline._road_window(screen, pipeline.PipelineOptions())
+    window = atlas.viewport(screen)
     assert window is not None and abs(window[3] - h) < 8
-    fit = road_match.fit_window(screen, (), None, window)
+    fit = atlas.register(screen, window=window)
     assert fit is not None and fit.transform.city == city
     assert fit.road_match.transform == fit.transform
     resolution, entries = road_match._metadata()
@@ -211,8 +210,8 @@ def test_bottom_sheet_registration_preserves_full_image_origin(city):
     np.testing.assert_allclose(
         np.subtract(lonlat_to_mercator(*actual), center), np.array([-120, -39.5]) * resolution, atol=65,
     )
-    assert pipeline._road_window(screen, pipeline.PipelineOptions(min_control_points=5)) is None
-    assert pipeline._road_window(screen, pipeline.PipelineOptions(seed_point=(90, 170))) is None
+    assert pipeline._read_mode(screen, pipeline.PipelineOptions(min_control_points=5)) == "normal"
+    assert pipeline._read_mode(screen, pipeline.PipelineOptions(seed_point=(90, 170))) == "normal"
 
 
 def test_overview_merges_converged_zooms_and_preserves_explicit_city():
@@ -222,12 +221,12 @@ def test_overview_merges_converged_zooms_and_preserves_explicit_city():
     bright = np.where(image > 35, 225, 250).astype(np.uint8)
     bright[65:530, 95:600] = np.where(image[65:530, 95:600] > 35, (51, 175, 255), (0, 101, 243))
     overview = np.pad(bright, ((235, 235), (293, 293), (0, 0)), constant_values=245)
-    window = pipeline._road_window(overview, pipeline.PipelineOptions())
+    window = atlas.viewport(overview)
     assert window is not None
-    result = road_match.fit_window(overview, (), None, window)
+    result = atlas.register(overview, window=window)
     assert result is not None and result.transform.city == "Phoenix"
     assert result.transform.meters_per_pixel == pytest.approx(655 * 32 / w, rel=0.01)
-    assert road_match.fit_window(overview, (), "Dallas", window) is None
+    assert atlas.register(overview, city="Dallas", window=window) is None
 
 
 def test_third_competitor_still_blocks_a_duplicate_peak(monkeypatch):
@@ -446,8 +445,20 @@ def test_unguided_overview_uses_fine_verification_before_full_ocr(tmp_path, monk
     assert calls == [352]
 
 
-@pytest.mark.parametrize("anchors,refined", [(3, False), (5, True), (8, False), (8, True)])
-def test_large_overlay_keeps_strong_label_fit_and_checks_sparse_one(tmp_path, monkeypatch, anchors, refined):
+@pytest.mark.parametrize(
+    "anchors,refined,type_height,error_px,check_streets",
+    [
+        (3, False, 12, 2, True),
+        (5, True, 12, 2, True),
+        (8, False, 12, 2, False),
+        (8, True, 12, 2, False),
+        (8, False, 5, 3, True),  # A few pixels are large relative to tiny type.
+        (8, False, 60, 10, True),  # A large label still cannot excuse broad scatter.
+    ],
+)
+def test_large_overlay_checks_sparse_or_imprecise_label_fits(
+    tmp_path, monkeypatch, anchors, refined, type_height, error_px, check_streets
+):
     from dataclasses import replace
 
     from map_boundary_builder.geocoder import GeocodeResult
@@ -457,26 +468,32 @@ def test_large_overlay_keeps_strong_label_fit_and_checks_sparse_one(tmp_path, mo
     image, *_ = render("Denver", np.random.default_rng(553), angle=0, size=1150)
     path = tmp_path / "large.png"
     Image.fromarray(image).save(path)
-    # Isolate ordering from the older road preview and downstream refinement.
-    monkeypatch.setattr(pipeline, "_road_window", lambda *a: None)
-    monkeypatch.setattr(road_match, "refine_label_fit", lambda rgb, fit: fit)
+    from map_boundary_builder.alignment import Placement
+
     monkeypatch.setattr(pipeline, "extract_ocr_labels_from_rgb", lambda *a, **kw: [])
     fit = road_match.fit_overview(image, (), "Denver", road_match.overview_window(image))
     assert fit is not None
     transform = replace(fit.transform, source="label-fit", confidence=0.95, rotation_radians=0.0)
-    points = [ControlPoint(OcrLabel(str(x), x, 200, 25, 12, 99),
-                           GeocodeResult(str(x), transform.lon, transform.lat, str(x), None, 1))
-              for x in range(100, 100 + 100 * anchors, 100)]
-    labels = GeoreferenceResult(transform, points, 50, 120, road_match=fit.road_match if refined else None)
-    monkeypatch.setattr(pipeline, "georeference_from_labels", lambda *a, **kw: labels)
+    points = [
+        ControlPoint(
+            OcrLabel(str(x), x, 200, 25, type_height, 99),
+            GeocodeResult(str(x), transform.lon, transform.lat, str(x), None, 1),
+        )
+        for x in range(100, 100 + 100 * anchors, 100)
+    ]
+    residual = error_px * transform.meters_per_pixel
+    labels = GeoreferenceResult(
+        transform, points, residual / 2, residual, road_match=fit.road_match if refined else None
+    )
+    monkeypatch.setattr(pipeline, "match_places", lambda *a, **kw: Placement(labels, True, 1.0, 2.0))
     calls = []
 
-    def verify(*args):
+    def verify(*args, **kwargs):
         calls.append(True)
         return fit
 
-    monkeypatch.setattr(road_match, "fit_overview", verify)
+    monkeypatch.setattr(atlas, "register", verify)
     result = pipeline.run_pipeline(path)
     assert result.status == "complete"
-    assert bool(calls) == (anchors < 6)
-    assert result.georeference is (fit if anchors < 6 else labels)
+    assert bool(calls) == check_streets
+    assert result.georeference is (fit if check_streets else labels)

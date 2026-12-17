@@ -15,17 +15,15 @@ def prewarm_generation_runtime() -> dict[str, Any]:
     profile: dict[str, Any] = {}
     try:
         seed_started = time.perf_counter()
-        from .geocoder import load_geocoder_seed
-        from .osm_places import load_osm_places_seed
-        from .osm_roads import load_road_points_seed, seeded_road_points_source_digest
+        from . import atlas
+        from .alignment import table
 
-        profile["geocoder_seed_entries"] = len(load_geocoder_seed())
-        profile["osm_place_seed_entries"] = len(load_osm_places_seed())
-        road_seed = load_road_points_seed()
-        profile["road_seed_entries"] = len(road_seed)
-        profile["road_seed_digest_entries"] = sum(
-            1 for key in road_seed if seeded_road_points_source_digest(key) is not None
-        )
+        profile["place_name_entries"] = len(table("places"))
+        profile["local_name_entries"] = len(table("local"))
+        profile["neighborhood_entries"] = len(table("neighborhoods"))
+        profile["atlas_entries"] = len(atlas.entries())
+        atlas.index()
+        atlas.fine_index()
         profile["seed_s"] = elapsed_seconds(seed_started)
 
         segment_started = time.perf_counter()
@@ -36,10 +34,10 @@ def prewarm_generation_runtime() -> dict[str, Any]:
         profile["segmentation_s"] = elapsed_seconds(segment_started)
 
         ocr_started = time.perf_counter()
-        from .ocr import warm_rapidocr_runtime
+        from .reader import warm_reader
 
-        profile["rapidocr_inference_warmed"] = warm_rapidocr_runtime()
-        profile["rapidocr_s"] = elapsed_seconds(ocr_started)
+        profile["reader_warmed"] = warm_reader()
+        profile["reader_s"] = elapsed_seconds(ocr_started)
         profile["status"] = "ok"
     except Exception as exc:
         profile["status"] = "error"
@@ -64,6 +62,8 @@ def warm_segmentation_runtime() -> dict[str, Any]:
     blended = rgb.astype(np.float32)
     blended[fill] = blended[fill] * 0.45 + np.array([40, 150, 230], dtype=np.float32) * 0.55
     rgb = np.clip(blended, 0, 255).astype(np.uint8)
+    # Exercise the ordinary fast path and the conditional model path.
+    segment_image(rgb)
     result = segment_image(rgb, model_path=default_model_path())
     diagnostics = result.diagnostics or {}
     return {

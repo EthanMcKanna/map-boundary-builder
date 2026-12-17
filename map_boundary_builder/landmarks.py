@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import replace
-from functools import lru_cache
+from .resources import cached_resource
 from hashlib import blake2b
 from importlib import resources
 import re
@@ -13,9 +13,8 @@ import unicodedata
 import cv2
 import numpy as np
 
-from . import civic
 from .geocoder import GeocodeResult
-from .georeference import ControlPoint, GeoreferenceResult
+from .records import ControlPoint, GeoreferenceResult
 from .georef_transform import GeoreferenceTransform, lonlat_to_mercator, mercator_to_lonlat
 
 # Store a sorted, fixed-size digest per name. Never load the entire place
@@ -40,7 +39,7 @@ def digest(key):
     return int.from_bytes(blake2b(key.encode(), digest_size=8).digest(), "little")
 
 
-@lru_cache(maxsize=2)
+@cached_resource(maxsize=3)
 def _index(path):
     with resources.files(__package__).joinpath(path).open("rb") as stream:
         with np.load(stream, allow_pickle=False) as data:
@@ -77,17 +76,30 @@ def lookup(labels, streets=False, *, implicit=False):
             and not key.isdigit()
         ):
             keys.setdefault(key, []).append(i)
+    return grouped(keys, streets)
+
+
+def grouped(keys, streets=False, *, only=None):
+    """Bound namesakes after, rather than before, applying a known region."""
     if not keys:
         return {}
     records, regions = _index("streets.npz" if streets else "landmarks.npz")
+    if only is not None and only not in regions:
+        return {}
+    region = None if only is None else regions.index(only)
     hashes = np.fromiter((digest(key) for key in keys), dtype=np.uint64)
     starts = records["hash"].searchsorted(hashes)
     stops = records["hash"].searchsorted(hashes, side="right")
     hits = defaultdict(dict)
     for key, start, stop in zip(keys, starts, stops):
-        if stop == start or stop - start > 1200:
+        if stop == start or (region is None and stop - start > 1200):
             continue
         rows = records[start:stop]
+        if region is not None:
+            sub = rows[rows["region"] == region]
+            if 0 < len(sub) <= 256:
+                hits[only][key] = (keys[key], sub)
+            continue
         for code in np.unique(rows["region"]):
             sub = rows[rows["region"] == code]
             if len(sub) <= 80:
@@ -97,6 +109,8 @@ def lookup(labels, streets=False, *, implicit=False):
 
 def _candidates(matches, labels, markers):
     """One place may have multiple spellings or branches. Keep each pairing once."""
+    from . import civic
+
     pairs = {}
     for key, (ids, rows) in matches.items():
         if key.startswith("@") and markers:
@@ -270,6 +284,8 @@ def _fit(points, short, shape=None):
 
 
 def proposals(rgb, labels, city=None, markers=None, *, implicit=False):
+    from . import civic
+
     hits = lookup(labels)
     roads = lookup(labels, streets=True, implicit=implicit)
     if implicit:
@@ -305,14 +321,32 @@ _ROAD_SUFFIX = re.compile(
 )
 
 
+_QUADRANT = {
+    "northeast": "ne",
+    "northwest": "nw",
+    "southeast": "se",
+    "southwest": "sw",
+    "ne": "ne",
+    "nw": "nw",
+    "se": "se",
+    "sw": "sw",
+}
+
+
 def street_key(text, *, implicit=False):
     text = re.sub(r"^(?:north|south|east|west|[nsew]) +", "", text.lower().replace(".", "").strip())
+    # Some cities print a quadrant after the street type. Preserve it
+    # so two roads with the same name across town remain distinct.
+    stem, _, tail = text.rpartition(" ")
+    quadrant = _QUADRANT.get(tail, "") if _ROAD_SUFFIX.search(stem) else ""
+    if quadrant:
+        text = stem
     suffix = _ROAD_SUFFIX.search(text)
     if not suffix and not implicit:
         return None
     key = normalize(text[: suffix.start()] if suffix else text)
     if len(key) >= (5 if implicit else 4) and key not in _GENERIC and not key[0].isdigit():
-        return key
+        return key + quadrant
 
 
 def _station_controls(rgb, labels, region, subset, k, origin):
@@ -321,6 +355,8 @@ def _station_controls(rgb, labels, region, subset, k, origin):
     Look only beside a named station on an already verified map. A symbol
     can refine the fit, never establish the region or make a draft pass.
     """
+    from . import civic
+
     stations = []
     for label in labels[:400]:
         if label.confidence < 85 or not 10 <= label.height <= 80:

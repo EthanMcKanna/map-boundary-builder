@@ -17,7 +17,8 @@ import numpy as np
 from .geocoder import GeocodeResult, geocode, geocode_cached_only
 from .georef_transform import GeoreferenceTransform, lonlat_to_mercator, mercator_to_lonlat
 from .network_policy import network_blocked
-from .ocr import OcrLabel, extract_ocr_labels
+from .ocr import extract_ocr_labels
+from .records import ControlPoint, GeoreferenceResult, OcrLabel
 from .osm_places import PlacePoint, load_place_points
 from .osm_roads import (
     RoadMatchResult,
@@ -320,30 +321,6 @@ NON_CONTEXT_COMPONENTS = {
     "wisconsin",
     "wyoming",
 }
-
-
-@dataclass(frozen=True)
-class ControlPoint:
-    label: OcrLabel
-    geocode: GeocodeResult
-
-    @property
-    def pixel(self) -> tuple[float, float]:
-        return self.label.x, -self.label.y
-
-    @property
-    def mercator(self) -> tuple[float, float]:
-        return self.geocode.mercator
-
-
-@dataclass(frozen=True)
-class GeoreferenceResult:
-    transform: GeoreferenceTransform
-    control_points: list[ControlPoint]
-    residual_median_m: float
-    residual_p90_m: float
-    road_match: RoadMatchResult | None = None
-    road_match_elapsed_s: float | None = None
 
 
 @dataclass(frozen=True)

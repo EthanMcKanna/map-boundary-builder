@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from concurrent.futures import Future
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from functools import lru_cache
 import hashlib
 import io
@@ -19,7 +19,7 @@ import numpy as np
 from .geocoder import GeocodeResult
 from .georef_transform import GeoreferenceTransform, lonlat_to_mercator, mercator_to_lonlat
 from .network_policy import lookup_cache, lookup_timeout, network_blocked, record_lookup_failure
-from .ocr import OcrLabel
+from .records import OcrLabel, RoadMatchResult
 
 _CACHE_ROOT = Path(os.environ.get("MAP_BOUNDARY_CACHE_DIR", ".cache/map-boundary-builder"))
 CACHE_DIR = _CACHE_ROOT / "overpass"
@@ -41,16 +41,6 @@ ROAD_REFINE_MEMORY_CACHE_MAX = 64
 OSM_ROAD_POINTS_SEED_FILE = "osm_road_points_seed.npz"
 _ROAD_REFINE_MEMORY_CACHE: OrderedDict[str, RoadMatchResult] = OrderedDict()
 _ROAD_POINTS_SEED: dict[str, np.ndarray] | None = None
-
-
-@dataclass(frozen=True)
-class RoadMatchResult:
-    transform: GeoreferenceTransform
-    score: float
-    sampled_points: int
-    anchor_label: OcrLabel | None = None
-    base_score: float | None = None
-    tie_points: int = 0
 
 
 def refine_transform_with_osm_roads(

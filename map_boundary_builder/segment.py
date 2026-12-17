@@ -1,13 +1,10 @@
-"""Trace clear overlays directly and use the packaged model for ambiguous maps.
-
-Explicit model settings always use the model path. LAB clustering
-provides a final fallback for degenerate predictions.
-"""
+"""Native boundary proposals and the explicit ONNX inference adapter."""
 
 from __future__ import annotations
 
 import json
 import math
+from collections.abc import Callable
 from importlib import resources
 from pathlib import Path
 
@@ -18,15 +15,9 @@ from .extract import (
     DEFAULT_SIMPLIFY_PX,
     ExtractionHints,
     ExtractionResult,
-    auto_fill_extraction_result,
-    extraction_confidence,
     fill_binary_holes,
-    keep_main_components,
-    mask_to_geometry,
     resolve_extraction_hints,
 )
-from .overlay import bordered_fill, contrast_overlay, overlay_mask
-from .zone_fill import printed_zone
 from .model_extract import (
     ModelExtractionConfig,
     load_onnx_session,
@@ -82,84 +73,6 @@ def load_model_config(
     )
 
 
-def _overlay_result(mask: np.ndarray | None, simplify_px: float, engine: str) -> ExtractionResult | None:
-    if mask is None:
-        return None
-    try:
-        geometry, count = mask_to_geometry(mask, simplify_px)
-    except ValueError:
-        return None
-    return ExtractionResult(
-        mask=mask,
-        style="overlay",
-        pixel_geometry=geometry,
-        coverage_ratio=float(mask.mean()),
-        contour_count=count,
-        confidence=extraction_confidence(mask, "overlay", count),
-        diagnostics={"segmentation_engine": engine},
-    )
-
-
-def bordered_extraction(rgb: np.ndarray, simplify_px: float) -> ExtractionResult | None:
-    """Propose a compact bordered zone for independent regional road verification."""
-    border = bordered_fill(rgb)
-    if border is None:
-        return None
-    shortest = min(cv2.boundingRect(border.view(np.uint8))[2:])
-    tolerance = min(simplify_px, max(1.5, shortest / 200))
-    return _overlay_result(border, tolerance, "bordered")
-
-
-def _tapped_zone(rgb, point, simplify_px):
-    """Isolate a colored patch at a user-selected pixel, including interior gaps."""
-    h, w = rgb.shape[:2]
-    x, y = (round(value) for value in point)
-    if not 0 <= x < w or not 0 <= y < h:
-        return None
-    short = min(h, w)
-    radius = max(2, min(10, round(short / 160)))
-    sample = rgb[max(0, y-radius):y+radius+1, max(0, x-radius):x+radius+1]
-    # Chroma is stable beneath gray basemap roads. In LAB space adjacent
-    # zones of similar brightness can still be separated by hue.
-    color = np.median(sample.reshape(-1, 3), axis=0).astype(np.uint8)
-    if np.ptp(color) < 24:
-        return None
-    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
-    target = cv2.cvtColor(color.reshape(1, 1, 3), cv2.COLOR_RGB2LAB)[0, 0].astype(int)
-    l, a, b = cv2.split(lab)
-    spread = int(np.clip(.42 * np.hypot(target[1]-128, target[2]-128), 6, 19))
-    delta_a = cv2.absdiff(a, int(target[1]))
-    delta_b = cv2.absdiff(b, int(target[2]))
-    chroma = cv2.magnitude(delta_a.astype(np.float32), delta_b.astype(np.float32))
-    raw = ((chroma < spread) & (cv2.absdiff(l, int(target[0])) < 59)).astype(np.uint8)
-    # Remove color fringes, bridge text and streets, then follow only the
-    # connected area under the tap. Never jump to a distant same-color zone.
-    core = cv2.morphologyEx(raw, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*radius+1,)*2)
-    joined = cv2.morphologyEx(core, cv2.MORPH_CLOSE, kernel)
-    if not joined[y, x]:
-        return None
-    count = cv2.floodFill(joined, None, (x, y), 2, flags=4)[0]
-    if count < max(180, .001*h*w) or count > .89*h*w:
-        return None
-    mask = (joined == 2).astype(np.uint8)
-    if cv2.countNonZero(mask & raw) < .48*count:
-        return None
-    # Very small holes are commonly speckles from a label or route shield.
-    contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
-    for i, contour in enumerate(contours):
-        if hierarchy[0, i, 3] >= 0 and cv2.contourArea(contour) < max(48, .001*count):
-            cv2.drawContours(mask, contours, i, 1, -1)
-    # For a complete printed zone, keep the cartographic trace if the
-    # tap selected that same area. It reconstructs occluded edges better.
-    printed = printed_zone(rgb)
-    if printed is not None and printed[y, x]:
-        overlap = np.count_nonzero(printed & mask)
-        if overlap > .85 * np.count_nonzero(printed | mask):
-            mask = printed
-    return _overlay_result(mask.astype(bool), min(1.5, simplify_px), "tap-fill")
-
-
 def segment_image(
     rgb: np.ndarray,
     *,
@@ -167,146 +80,65 @@ def segment_image(
     simplify_px: float = DEFAULT_SIMPLIFY_PX,
     threshold: float | None = None,
     hints: ExtractionHints | dict[str, object] | None = None,
+    allow_model: Callable[[], bool] | None = None,
 ) -> ExtractionResult:
-    """Extract the service-area mask with an optional model or user hint.
+    """Trace objects once. Comparable independent regions accompany the winner."""
+    from .proposals import Grid, propose, select
 
-    Raises ValueError when neither producer yields a usable boundary.
-    """
-    extraction_hints = resolve_extraction_hints(hints)
-    automatic = (
-        model_path is None and threshold is None
-        and extraction_hints.seed_point is None and extraction_hints.target_rgb is None
-    )
-    if (model_path is None and threshold is None and extraction_hints.seed_point is not None
-            and extraction_hints.target_rgb is None):
-        guided = _tapped_zone(rgb, extraction_hints.seed_point, simplify_px)
-        if guided is not None:
-            return guided
-    if automatic:
-        mask = printed_zone(rgb)
-        if mask is not None:
-            tolerance = min(simplify_px, max(1.0, min(rgb.shape[:2]) / 500))
-            result = _overlay_result(mask, tolerance, "zone-fill")
-            if result is not None:
-                return result
-        mask = overlay_mask(rgb)
-        if mask is None:
-            mask = contrast_overlay(rgb)
-        if mask is None:
-            # Preserve small corners on compact outlined maps.
-            tolerance = min(simplify_px, max(1.5, min(rgb.shape[:2]) / 250))
-            result = _overlay_result(_isolated_outline(rgb), tolerance, "stroke")
-        else:
-            tolerance = min(simplify_px, max(1.5, min(rgb.shape[:2]) / 200))
-            result = _overlay_result(mask, tolerance, "overlay")
-        if result is not None:
-            return result
-    model_result = _model_segmentation(
-        rgb,
-        model_path=model_path,
-        simplify_px=simplify_px,
-        threshold=threshold,
-        hints=extraction_hints,
-    )
-    if model_result is not None:
-        return model_result
-    if automatic:
-        result = _overlay_result(_trace_outline(rgb, None), simplify_px, "outline")
-        if result is not None:
-            return result
-    fallback = auto_fill_extraction_result(rgb, simplify_px=simplify_px, hints=extraction_hints)
-    if fallback is not None:
-        diagnostics = dict(fallback.diagnostics or {})
-        diagnostics["segmentation_engine"] = "auto-fill-fallback"
-        return ExtractionResult(
-            mask=fallback.mask,
-            style=fallback.style,
-            pixel_geometry=fallback.pixel_geometry,
-            coverage_ratio=fallback.coverage_ratio,
-            contour_count=fallback.contour_count,
-            confidence=fallback.confidence,
-            extraction_profile=fallback.extraction_profile,
-            diagnostics=diagnostics,
+    hints = resolve_extraction_hints(hints)
+    grid = Grid.prepare(rgb, hints.seed_point)
+    explicit = model_path is not None or threshold is not None
+
+    def predict():
+        if (
+            not explicit
+            and not hints.seed_point
+            and not hints.target_rgb
+            and allow_model
+            and not allow_model()
+        ):
+            return None
+        return _model_segmentation(grid, model_path, threshold, hints, simplify_px)
+
+    if explicit:
+        result = select(
+            grid,
+            predict() or [],
+            simplify_px,
+            guided=hints.seed_point is not None or hints.target_rgb is not None,
         )
+        if result is None:
+            result = propose(grid, hints, simplify_px, engine="auto-fill-fallback")
+    else:
+        result = propose(grid, hints, simplify_px, predict=predict)
+        if result is None and (hints.seed_point is not None or hints.target_rgb is not None):
+            result = select(grid, predict() or [], simplify_px, guided=True)
+    if result is not None:
+        return result
     raise ValueError("No service-area polygon could be extracted")
 
 
-def _model_segmentation(
-    rgb: np.ndarray,
-    *,
-    model_path: str | Path | None,
-    simplify_px: float,
-    threshold: float | None,
-    hints: ExtractionHints,
-) -> ExtractionResult | None:
+def _model_segmentation(grid, model_path, threshold, hints, simplify_px):
+    from .proposals import from_probability
+
     path = Path(model_path) if model_path is not None else default_model_path()
     if not path.is_file():
         return None
-    config = load_model_config(path, simplify_px=simplify_px, threshold=threshold)
-    try:
-        session = load_onnx_session(str(path))
-        probabilities = predict_mask_probabilities(rgb, session, config=config)
-    except Exception:
-        return None
-    raw_mask = probabilities >= config.threshold
-    uncertainty_fraction = float(((probabilities >= 0.40) & (probabilities <= 0.60)).mean())
-    diagnostics = {
-        "segmentation_engine": "model",
-        "model_path": path.name,
-        "model_threshold": config.threshold,
-        "model_input_size": config.input_width,
-        "uncertainty_fraction": uncertainty_fraction,
-        "probability_mean": float(probabilities.mean()),
-    }
-    # Degeneracy is judged on the raw model output: zone selection could trim
-    # an everything-is-boundary prediction into something plausible-looking,
-    # but such an output is untrustworthy and belongs to the fallback.
-    degenerate = _degenerate_reason(raw_mask, uncertainty_fraction)
-    if degenerate is not None:
-        diagnostics["degenerate_reason"] = degenerate
-        return None
-    diagnostics["high_probability_fraction"] = float(
-        np.count_nonzero(probabilities >= 0.95) / np.count_nonzero(raw_mask)
-    )
-    mask = select_primary_zone(raw_mask, rgb, probabilities, hints)
-    mask = select_hinted_components(mask, rgb, hints)
-    # Zone selection already enforces color consistency, so allow more
-    # disconnected same-color islands than the legacy cap of three — real
-    # service areas (Tesla Orlando, Miami) ship with four or more.
-    if hints.seed_point is None and hints.target_rgb is None:
-        mask = _trim_background(mask, rgb)
-    mask = keep_main_components(mask, max_components=6)
-    mask = fill_binary_holes(mask)
-    if hints.seed_point is None and hints.target_rgb is None and diagnostics["high_probability_fraction"] < 0.5:
-        mask = _recover_outline(mask, rgb)
-    if (
-        hints.seed_point is None and hints.target_rgb is None
-        and model_path is None and threshold is None and diagnostics["high_probability_fraction"] < 0.80
-    ):
-        traced = _trace_outline(rgb, mask)
-        if traced is not None:
-            mask = traced
-            diagnostics["outline_refined"] = True
-    mask = refine_fill_components(mask, rgb)
-    try:
-        pixel_geometry, contour_count = mask_to_geometry(mask, simplify_px)
-    except ValueError:
-        return None
-    confidence = min(
-        extraction_confidence(mask, MODEL_STYLE, contour_count),
-        max(0.0, 1.0 - uncertainty_fraction),
-    )
-    return ExtractionResult(
-        mask=mask,
-        style=MODEL_STYLE,
-        pixel_geometry=pixel_geometry,
-        coverage_ratio=float(mask.mean()),
-        contour_count=contour_count,
-        confidence=round(confidence, 3),
-        diagnostics=diagnostics,
-    )
+    config = load_model_config(path, threshold=threshold, simplify_px=simplify_px)
+    session = load_onnx_session(path)
+    # Sample the original window once. Cascading two area filters can
+    # erase a pale stroke before the model sees it.
+    if grid.source.shape == grid.image.shape:
+        probabilities = predict_mask_probabilities(grid.image, session, config=config)
+    else:
+        probabilities = predict_mask_probabilities(
+            grid.source, session, config=config, output_size=grid.image.shape[1::-1]
+        )
+    return from_probability(grid, probabilities, config.threshold, hints)
 
 
+# Earlier mask heuristics remain importable by the historical evaluation tools.
+# The production selector above operates on native proposals.
 def _bridge_stroke(stroke: np.ndarray, contour: np.ndarray) -> bool:
     """Close one short interruption between the two tips of a single stroke."""
     # A contour around an open line doubles back at its ends. Simplify

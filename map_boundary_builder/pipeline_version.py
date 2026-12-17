@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import os
-from importlib.metadata import PackageNotFoundError, version
+import platform
+import sys
 from importlib import resources
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from . import __version__
@@ -21,6 +23,65 @@ PIPELINE_VERSION_PACKAGES = (
     "shapely",
 )
 PIPELINE_VERSION_FILES = (
+    "records.py",
+    "resources.py",
+    "label_store.py",
+    "alignment.py",
+    "atlas.py",
+    "decode.py",
+    "vector_text.py",
+    "diagrams.py",
+    "named_roads.npz",
+    "native/diagram.cpp",
+    "evidence.py",
+    "proposals.py",
+    "reader.py",
+    "sites.py",
+    "public_sites.tsv.gz",
+    "place_index.py",
+    "request_options.py",
+    "places.tsv.gz",
+    "aliases.tsv.gz",
+    "neighborhoods.tsv.gz",
+    "locations.py",
+    "qualifiers.tsv.gz",
+    "local.tsv.gz",
+    "native/bindings.cpp",
+    "native/blocks.cpp",
+    "native/centerlines.cpp",
+    "native/captions.cpp",
+    "native/fit.cpp",
+    "native/fit.hpp",
+    "native/paint.cpp",
+    "native/palette.cpp",
+    "native/paper.cpp",
+    "codecs/png.cpp",
+    "codecs/blas.hpp",
+    "codecs/simd.hpp",
+    "codecs/mask.cpp",
+    "codecs/mask_weights.hpp",
+    "codecs/detector.cpp",
+    "codecs/detector_weights.hpp",
+    "codecs/recognize.cpp",
+    "codecs/tiny_weights.hpp",
+    "codecs/svg.cpp",
+    "codecs/style.hpp",
+    "codecs/path.hpp",
+    "codecs/lines.hpp",
+    "native/paint.hpp",
+    "native/parallel.hpp",
+    "native/pixels.hpp",
+    "native/places.cpp",
+    "native/places.hpp",
+    "native/raster.cpp",
+    "native/regions.cpp",
+    "native/regions.hpp",
+    "native/registration.cpp",
+    "native/restore.cpp",
+    "native/streets.cpp",
+    "native/strokes.cpp",
+    "native/text.cpp",
+    "native/vectorize.cpp",
     "landmarks.py",
     "landmarks.npz",
     "streets.npz",
@@ -59,11 +120,11 @@ PIPELINE_VERSION_FILES = (
 PIPELINE_VERSION_OPTIONAL_FILES = (
     "models/boundary_v1.onnx",
     "models/boundary_v1.onnx.json",
+    "ocr_models/ch_PP-OCRv4_det_infer.onnx",
     "ocr_models/PP-OCRv6_rec_tiny.onnx",
+    "ocr_models/en_PP-OCRv5_rec_mobile.onnx",
 )
-PIPELINE_VERSION_REPO_FILES = (
-    "api/index.py",
-)
+PIPELINE_VERSION_REPO_FILES = ("api/index.py",)
 
 _PIPELINE_VERSION: str | None = None
 
@@ -100,17 +161,39 @@ def pipeline_version_sources():
     repo_root = Path(__file__).resolve().parents[1]
     for filename in PIPELINE_VERSION_REPO_FILES:
         source = repo_root / filename
-        if source.exists():
+        # A serverless handler can load the installed wheel instead of a
+        # neighbouring source tree. Track the actual handler in that case.
+        if filename == "api/index.py":
+            handler_path = getattr(sys.modules.get("api.index"), "__file__", None)
+            if handler_path:
+                source = Path(handler_path)
+        if source.is_file():
             yield filename, source
 
 
 def pipeline_version_dependency_versions():
-    yield from runtime_dependency_versions(PIPELINE_VERSION_PACKAGES)
+    yield from pipeline_version_hash_dependency_versions()
     yield "cv2", cv2_runtime_version()
 
 
 def pipeline_version_hash_dependency_versions():
+    from .model_extract import mask_backend_signature
+    from .reader import inference_backends
+
     yield from runtime_dependency_versions(PIPELINE_VERSION_PACKAGES)
+    # The default model runner depends on the platform. Quantization
+    # and kernel rounding can move pixels near the selection threshold.
+    yield "platform", f"{platform.system()}-{platform.machine()}"
+    yield "model-backend", mask_backend_signature()
+    yield "ocr-backends", inference_backends()
+    # Direct vector rendering is optional. Cache entries from fallback
+    # rendering must not survive a switch between rasterizers.
+    try:
+        import _boundary_svg
+    except ImportError:
+        yield "native-svg-cairo", "missing"
+    else:
+        yield "native-svg-cairo", str(_boundary_svg.cairo_version)
 
 
 def runtime_dependency_versions(packages: tuple[str, ...]):
@@ -123,7 +206,9 @@ def runtime_dependency_versions(packages: tuple[str, ...]):
 
 
 def runtime_dependency_signature(packages: tuple[str, ...]) -> str:
-    versions = [f"{package}={package_version}" for package, package_version in runtime_dependency_versions(packages)]
+    versions = [
+        f"{package}={package_version}" for package, package_version in runtime_dependency_versions(packages)
+    ]
     versions.append(f"cv2={cv2_runtime_version()}")
     return ",".join(versions)
 
@@ -131,6 +216,6 @@ def runtime_dependency_signature(packages: tuple[str, ...]) -> str:
 def cv2_runtime_version() -> str:
     try:
         import cv2
-    except Exception:
+    except (ImportError, OSError):
         return "missing"
     return str(getattr(cv2, "__version__", "unknown"))

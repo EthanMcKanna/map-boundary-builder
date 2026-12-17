@@ -6,12 +6,19 @@ import sys
 from pathlib import Path
 
 from .extract import DEFAULT_SIMPLIFY_PX
-from .pipeline import PipelineOptions, PipelineResult, complete_with_city, run_pipeline
+from .pipeline import (
+    PipelineOptions,
+    PipelineResult,
+    complete_with_city,
+    complete_with_proposal,
+    run_pipeline,
+)
 from .pipeline_version import get_pipeline_version
 
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_NEEDS_CITY = 3
+EXIT_NEEDS_SELECTION = 4
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -29,12 +36,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed-x", type=float, help="Optional target-region seed x coordinate in source pixels.")
     parser.add_argument("--seed-y", type=float, help="Optional target-region seed y coordinate in source pixels.")
     parser.add_argument("--target-color", help="Optional target overlay color as #RRGGBB.")
+    parser.add_argument(
+        "--proposal",
+        type=int,
+        choices=range(1, 6),
+        help="Choose a numbered boundary from the list of proposals.",
+    )
     parser.add_argument("--model-path", help="Override the packaged segmentation model.")
     parser.add_argument("--model-threshold", type=float, help="Override the calibrated model threshold.")
     parser.add_argument(
         "--no-input",
         action="store_true",
-        help="Never prompt interactively; exit with status 3 when a city is needed.",
+        help="Never prompt interactively; exit with status 3 for a city or 4 for a boundary choice.",
     )
     parser.add_argument("--print-summary", action="store_true", help="Print a compact JSON summary.")
     return parser
@@ -61,6 +74,8 @@ def main(argv: list[str] | None = None) -> int:
         options=options,
     )
 
+    if result.status == "needs_selection":
+        result = maybe_choose_boundary(args, result)
     if result.status == "needs_city":
         result = maybe_prompt_for_city(args, image_path, result, options)
 
@@ -71,6 +86,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if result.status == "complete":
         return EXIT_OK
+    if result.status == "needs_selection":
+        print("Run again with --proposal NUMBER to select a boundary.", file=sys.stderr)
+        return EXIT_NEEDS_SELECTION
     if result.status == "needs_city":
         print(
             "map-boundary-builder: the city could not be inferred from map labels. "
@@ -99,7 +117,10 @@ def build_options(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
             target_rgb = tuple(int(target_color[index : index + 2], 16) for index in (0, 2, 4))
         except ValueError:
             parser.error("--target-color must be a six-digit hexadecimal color")
+    if args.proposal is not None and (target_rgb is not None or seed_point is not None):
+        parser.error("--proposal cannot be combined with a seed or target color")
     return PipelineOptions(
+        proposal=args.proposal,
         simplify_px=args.simplify_px,
         min_confidence=args.min_confidence,
         min_control_points=args.min_control_points,
@@ -108,6 +129,33 @@ def build_options(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
         model_path=Path(args.model_path) if args.model_path else None,
         model_threshold=args.model_threshold,
     )
+
+
+def maybe_choose_boundary(args, result):
+    print("Several boundaries found", file=sys.stderr)
+    for item in result.summary["proposals"]:
+        color = item["color"]
+        swatch = "#" + bytes(color).hex() if color else ""
+        x, y, right, bottom = map(round, item["bounds"])
+        print(
+            f"  {item['id']}  {swatch}  {item['coverage_ratio']:.1%} of image  "
+            f"({x}, {y}) to ({right}, {bottom})",
+            file=sys.stderr,
+        )
+    if args.no_input or not sys.stdin.isatty():
+        return result
+    while True:
+        try:
+            print("Boundary number, or Enter to cancel", end=" ", file=sys.stderr, flush=True)
+            answer = input().strip()
+        except (EOFError, KeyboardInterrupt):
+            return result
+        if not answer:
+            return result
+        if answer in {str(i) for i in range(1, len(result.choices) + 1)}:
+            return complete_with_proposal(
+                result, int(answer), output_path=args.output, debug_dir=args.debug_dir
+            )
 
 
 def maybe_prompt_for_city(

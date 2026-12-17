@@ -117,9 +117,13 @@ dependencies = [
     { name = "onnxruntime" },
     { name = "opencv-python-headless" },
     { name = "pillow" },
-    { name = "rapidocr-onnxruntime" },
     { name = "resvg-py" },
     { name = "shapely" },
+]
+
+[package.optional-dependencies]
+legacy-ocr = [
+    { name = "rapidocr-onnxruntime" },
 ]
 
 [package.metadata]
@@ -129,10 +133,11 @@ requires-dist = [
     { name = "onnxruntime", specifier = "==1.26.0" },
     { name = "opencv-python-headless", specifier = "==4.10.0.84" },
     { name = "pillow", specifier = ">=10.0" },
-    { name = "rapidocr-onnxruntime", specifier = ">=1.4,<2.0" },
+    { name = "rapidocr-onnxruntime", marker = "extra == 'legacy-ocr'", specifier = ">=1.4,<2.0" },
     { name = "resvg-py", specifier = ">=0.3.2" },
-    { name = "shapely", specifier = ">=2.0" },
+    { name = "shapely", specifier = ">=2.1" },
 ]
+provides-extras = ["legacy-ocr"]
 
 [[package]]
 name = "numpy"

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=69", "wheel"]
+requires = ["setuptools>=77", "wheel", "pybind11>=2.13,<4"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Extract georeferenced service-area polygons from map screenshots."
 readme = "README.md"
 requires-python = "~=3.12.0"
-license = { text = "MIT" }
+license = "MIT"
 authors = [
   { name = "Ethan McKanna" },
 ]
@@ -16,7 +16,7 @@ keywords = ["geojson", "maplibre", "computer-vision", "openstreetmap", "ocr"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
+  "Programming Language :: C++",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.12",
   "Topic :: Scientific/Engineering :: GIS",
@@ -27,10 +27,13 @@ dependencies = [
   "onnxruntime==1.26.0",
   "opencv-python-headless==4.10.0.84",
   "pillow>=10.0",
-  "rapidocr-onnxruntime>=1.4,<2.0",
   "resvg-py>=0.3.2",
-  "shapely>=2.0",
+  "shapely>=2.1",
 ]
+
+# Only the historical Python reader in ocr.py needs the RapidOCR wrapper.
+[project.optional-dependencies]
+legacy-ocr = ["rapidocr-onnxruntime>=1.4,<2.0"]
 
 [project.scripts]
 map-boundary-builder = "map_boundary_builder.cli:main"
@@ -71,4 +74,4 @@ where = ["."]
 include = ["map_boundary_builder*"]
 
 [tool.setuptools.package-data]
-map_boundary_builder = ["web_assets/*", "ocr_models/*", "models/boundary_v1.onnx", "models/boundary_v1.onnx.json", "geocoder_seed.json", "osm_places_seed.json.gz", "osm_road_points_seed.npz", "road_atlas.npz", "civic.tsv.gz", "landmarks.npz", "streets.npz"]
+map_boundary_builder = ["DATA.md", "web_assets/*", "synthetic/real_shape_library.json", "ocr_models/*", "models/boundary_v1.onnx", "models/boundary_v1.onnx.json", "geocoder_seed.json", "osm_places_seed.json.gz", "osm_road_points_seed.npz", "road_atlas.npz", "civic.tsv.gz", "landmarks.npz", "public_sites.tsv.gz", "streets.npz", "named_roads.npz", "places.tsv.gz", "aliases.tsv.gz", "neighborhoods.tsv.gz", "qualifiers.tsv.gz", "local.tsv.gz", "native/*.cpp", "native/*.hpp", "codecs/*.cpp", "codecs/*.hpp"]

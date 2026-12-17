@@ -1,0 +1,158 @@
+panel,region,x,y,street,cross
+aus01,Austin,363,432,35,Howard
+aus01,Austin,532,524,McCallen,Howard
+aus01,Austin,488,789,Parmer,McCallen
+aus01,Austin,598,846,Parmer,Tech Ridge
+aus01,Austin,904,818,Howard,Dessau
+aus01,Austin,732,705,Harris Ridge,Howard
+aus01,Austin,742,1128,Dessau,Parmer
+aus02,Austin,500,492,35,Ben White
+aus02,Austin,475,557,35,Saint Elmo
+aus02,Austin,300,805,35,Stassney
+aus02,Austin,200,957,35,William Cannon
+aus02,Austin,724,518,Ben White,Burleson
+aus02,Austin,1026,678,Burleson,Stassney
+aus06,Austin,705,1092,Bagdad,Crystal Falls
+aus06,Austin,788,1259,Bagdad,Osage
+aus08,Austin,800,919,71,290
+aus08,Austin,827,914,Old Bee Caves,290
+aus08,Austin,930,913,William Cannon,290
+aus08,Austin,704,969,Convict Hill,290
+aus08,Austin,357,944,Scenic Brook,290
+aus08,Austin,918,550,William Cannon,Southwest Parkway
+aus08,Austin,1161,652,Foster Ranch,Southwest Parkway
+aus08,Austin,980,800,Vega,William Cannon
+aus08,Austin,905,634,Rialto,William Cannon
+aus10,Austin,898,630,Slaughter,Menchaca
+aus10,Austin,298,1208,Brodie,Frate Barker
+aus10,Austin,732,1184,Menchaca,Frate Barker
+aus10,Austin,736,1397,Menchaca,1626
+aus10,Austin,460,1383,Brodie,1626
+d32,Dallas,131,195,Hampton,Ledbetter
+d32,Dallas,131,326,Hampton,Red Bird
+d32,Dallas,221,326,Polk,Red Bird
+d32,Dallas,131,387,Hampton,Camp Wisdom
+d32,Dallas,221,387,Polk,Camp Wisdom
+d32,Dallas,131,486,Hampton,Wheatland
+d32,Dallas,221,486,Polk,Wheatland
+d32,Dallas,131,583,Hampton,Danieldale
+d32,Dallas,221,583,Polk,Danieldale
+d32,Dallas,412,583,Houston School,Danieldale
+d32,Dallas,321,51,Beckley,Saner
+d32,Dallas,367,51,Marsalis,Saner
+d32,Dallas,600,176,Sunnyvale,Ledbetter
+d32,Dallas,665,310,Bonnie View,Simpson Stuart
+d22,Dallas,361,408,Coit,Legacy
+d22,Dallas,498,408,Independence,Legacy
+d22,Dallas,586,408,Custer,Legacy
+d22,Dallas,374,522,Coit,Spring Creek
+d22,Dallas,498,522,Independence,Spring Creek
+d22,Dallas,374,635,Coit,Parker
+d22,Dallas,481,641,Independence,Parker
+d22,Dallas,606,641,Custer,Parker
+d17,Dallas,94,33,Webb Chapel,Walnut Hill
+d17,Dallas,482,33,Inwood,Walnut Hill
+d17,Dallas,640,33,Preston,Walnut Hill
+d17,Dallas,482,185,Inwood,Northwest
+d17,Dallas,640,185,Preston,Northwest
+d17,Dallas,303,331,Lemmon,Lovers
+d17,Dallas,482,332,Inwood,Lovers
+d17,Dallas,640,333,Preston,Lovers
+d17,Dallas,482,494,Inwood,Mockingbird
+d17,Dallas,640,494,Preston,Mockingbird
+d17,Dallas,368,494,Lemmon,Mockingbird
+d17,Dallas,398,604,Inwood,Cedar Springs
+d30,Dallas,87,402,Jupiter,Miller
+d30,Dallas,162,402,Shiloh,Miller
+d30,Dallas,234,402,Garland,Miller
+d30,Dallas,162,480,Shiloh,Kingsley
+d30,Dallas,234,480,Saturn,Kingsley
+d30,Dallas,311,480,1st,Kingsley
+d30,Dallas,162,665,Shiloh,Centerville
+d30,Dallas,381,264,Country Club,Castle
+d30,Dallas,566,337,Rowlett,Lakeview
+d30,Dallas,566,402,Rowlett,Miller
+d30,Dallas,727,417,Chiesa,Miller
+d37,Dallas,175,223,14th,Marshall
+d37,Dallas,175,306,14th,Pioneer
+d37,Dallas,73,306,Corn Valley,Pioneer
+d37,Dallas,73,374,Corn Valley,Warrior
+d37,Dallas,630,223,Duncanville,Illinois
+d37,Dallas,732,223,Cockrell Hill,Illinois
+d37,Dallas,943,223,Hampton,Illinois
+d37,Dallas,630,327,Duncanville,Kiest
+d37,Dallas,732,327,Cockrell Hill,Kiest
+d37,Dallas,943,327,Hampton,Kiest
+d37,Dallas,630,429,Duncanville,Ledbetter
+d37,Dallas,732,429,Cockrell Hill,Ledbetter
+d37,Dallas,808,429,Westmoreland,Ledbetter
+d37,Dallas,943,429,Hampton,Ledbetter
+d37,Dallas,732,534,Cockrell Hill,Red Bird
+d37,Dallas,808,534,Westmoreland,Red Bird
+d37,Dallas,530,633,Cedar Ridge,Camp Wisdom
+d37,Dallas,732,633,Cockrell Hill,Camp Wisdom
+d37,Dallas,808,633,Westmoreland,Camp Wisdom
+d37,Dallas,943,633,Hampton,Camp Wisdom
+d37,Dallas,530,739,Cedar Ridge,Wheatland
+d37,Dallas,732,739,Cockrell Hill,Wheatland
+d37,Dallas,943,739,Hampton,Wheatland
+d40,Dallas,299,205,Story,Pioneer
+d40,Dallas,448,229,MacArthur,Pioneer
+d40,Dallas,299,310,Story,Rock Island
+d40,Dallas,448,286,MacArthur,Rock Island
+d40,Dallas,299,321,Story,5th
+d40,Dallas,448,338,MacArthur,6th
+d40,Dallas,655,338,Nursery,6th
+d40,Dallas,153,372,Belt Line,Shady Grove
+d40,Dallas,299,418,Story,Shady Grove
+d40,Dallas,448,413,MacArthur,Shady Grove
+d40,Dallas,655,413,Nursery,Shady Grove
+d40,Dallas,153,645,Belt Line,Hunter Ferrell
+d40,Dallas,655,528,Nursery,Hunter Ferrell
+v1,San Antonio,329,141,Ray Bon,Walzem
+v1,San Antonio,325,231,Ray Bon,Eisenhauer
+v1,San Antonio,351,231,Midcrown,Eisenhauer
+v1,San Antonio,562,221,Gibbs Sprawl,Walzem
+v1,San Antonio,371,375,Ackerman,Old Seguin
+v1,San Antonio,371,476,Ackerman,Binz-Engleman
+v1,San Antonio,503,450,Foster,Binz-Engleman
+v2,San Antonio,403,225,Judson,Stahl
+v2,San Antonio,531,143,Green Mountain,Stahl
+v2,San Antonio,444,309,Judson,Nacogdoches
+v2,San Antonio,502,410,Judson,Lookout
+v2,San Antonio,346,399,O'Connor,Nacogdoches
+v2,San Antonio,369,584,Weidner,Leonhardt
+v2,San Antonio,151,553,Thousand Oaks,Bulverde
+v2,San Antonio,172,579,Thousand Oaks,Nacogdoches
+v3,San Antonio,338,88,Zarzamora,Military
+v3,San Antonio,452,88,Commercial,Military
+v3,San Antonio,244,84,Somerset,Military
+v3,San Antonio,351,279,Zarzamora,Gillette
+v3,San Antonio,454,279,Commercial,Gillette
+v3,San Antonio,351,315,Zarzamora,Villaret
+v3,San Antonio,225,315,Palo Alto,Villaret
+v3,San Antonio,257,513,Applewhite,Zarzamora
+p3,Chicago,792,354,Farnsworth,5th
+p3,Chicago,536,481,Union,Ashland
+p3,Chicago,270,470,Lincoln,Ashland
+p3,Chicago,256,582,Lincoln,Sherman
+p3,Chicago,176,582,Broadway,Sherman
+p3,Chicago,744,565,Montgomery,Hill
+gr,Grand Rapids,696,604,Seward,Bridge
+gr,Grand Rapids,802,608,Turner,Bridge
+gr,Grand Rapids,838,609,Scribner,Bridge
+gr,Grand Rapids,971,617,Monroe,Michigan
+gr,Grand Rapids,706,865,Seward,Fulton
+gr,Grand Rapids,950,870,Monroe,Fulton
+gr,Grand Rapids,1082,873,Division,Fulton
+gr,Grand Rapids,700,773,Seward,Lake Michigan
+gr,Grand Rapids,692,492,Seward,3rd
+sf,San Francisco,931,241,Divisadero,Marina
+sf,San Francisco,950,697,Divisadero,Geary
+sf,San Francisco,970,1126,Castro,Market
+sf,San Francisco,1254,896,Van Ness,Market
+sf,San Francisco,1260,1453,Van Ness,Cesar Chavez
+sf,San Francisco,1474,238,Embarcadero,Jefferson
+sf,San Francisco,1216,1447,Mission,Cesar Chavez
+sf,San Francisco,1225,360,Van Ness,Lombard
+sf,San Francisco,1242,684,Van Ness,Geary

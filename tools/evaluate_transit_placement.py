@@ -64,6 +64,17 @@ def evaluate(directory, output):
                 expected = (-98.5, 29.45)
             if lon is not None and (abs(lon - expected[0]) > 0.85 or abs(lat - expected[1]) > 0.75):
                 counts["wrong_region"] += 1
+            # A manual starting view is not an image registration. Retain
+            # needs_city in the totals and check the navigation hint separately.
+            options = summary.get("location_options", [])
+            if options:
+                assert not result.geojson and not suggestion
+                counts["editor_hint"] += 1
+                if any(
+                    abs(option["lon"] - expected[0]) > 0.85 or abs(option["lat"] - expected[1]) > 0.75
+                    for option in options
+                ):
+                    counts["wrong_hint_region"] += 1
             counts[route] += 1
             row = dict(
                 name=name,
@@ -72,6 +83,7 @@ def evaluate(directory, output):
                 lon=lon,
                 lat=lat,
                 fit=summary.get("georeference") or suggestion,
+                location_options=options,
                 unscaled=bool(summary.get("not_to_scale")),
                 seconds=round(duration, 3),
             )

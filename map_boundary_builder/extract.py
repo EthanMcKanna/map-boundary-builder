@@ -7,7 +7,7 @@ polygonization, and artifact writers.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -188,6 +188,7 @@ class ExtractionResult:
     scaled_cache_shape: tuple[int, int] | None = None
     extraction_profile: str = DEFAULT_EXTRACTION_PROFILE
     diagnostics: dict[str, object] | None = None
+    alternatives: tuple[ExtractionResult, ...] = field(default=(), repr=False, compare=False)
 
 
 def load_rgb(path: str | Path) -> np.ndarray:
@@ -241,7 +242,7 @@ def pil_image_to_rgb_array(image: Image.Image) -> np.ndarray:
 
 
 def pil_image_to_rgb(image: Image.Image) -> Image.Image:
-    if image.mode == "RGB":
+    if image.mode == "RGB" and "transparency" not in image.info:
         return image.copy()
     if "transparency" in image.info and "A" not in image.getbands():
         image = image.convert("RGBA")
