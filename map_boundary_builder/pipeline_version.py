@@ -62,6 +62,7 @@ PIPELINE_VERSION_FILES = (
     "native/fit.cpp",
     "native/fit.hpp",
     "native/occlusion.cpp",
+    "native/ownership.cpp",
     "native/paint.cpp",
     "native/palette.cpp",
     "native/paper.cpp",

@@ -443,13 +443,6 @@ std::vector<Candidate> propose_fill(const Scene& s, Paint paint, bool guided, bo
                 bool nested = box.contains(b.x0, b.y0) && box.contains(b.x1 - 1, b.y1 - 1);
                 int mid = (b.y0 + b.y1) / 2;
                 nested = nested && left[mid] < b.x0 && right[mid] >= b.x1;
-                // JPEG softens the corners of a small rectangular key.
-                // Away from the main object and close to two margins,
-                // it may look round enough to pass the usual shape test.
-                if (!nested && p.area < .0035 * s.n && p.area > .65 * b.area() &&
-                    std::min(b.x0, s.w - b.x1) < .05 * s.shorter &&
-                    std::min(b.y0, s.h - b.y1) < .05 * s.shorter)
-                    continue;
                 if (!nested && paint.wash && p.area > .039 * s.n && p.area > .15 * b.area())
                     nested = true;
                 if (gradient && p.area > .005 * largest && p.area > .16 * b.area())
@@ -477,15 +470,24 @@ std::vector<Candidate> propose_fill(const Scene& s, Paint paint, bool guided, bo
                     // A disconnected park may have the right hue but no
                     // pixels of the actual overlay. Keep islands with
                     // material in common, even through partial occlusion.
-                    int raw_count = 0, supported = 0;
+                    int raw_count = 0, supported = 0, core = 0;
                     for (int y = b.y0; y < b.y1; ++y)
                         for (int x = b.x0; x < b.x1; ++x) {
                             int i = y * s.w + x;
                             if (regions.label[i] != j)
                                 continue;
                             raw_count += raw[i];
-                            supported += Ink(s.rgb.data + 3 * i).delta(paint.ink) < 25;
+                            int error = Ink(s.rgb.data + 3 * i).delta(paint.ink);
+                            supported += error < 25;
+                            core += error < 10;
                         }
+                    // Compression softens the corners of a legend. Test
+                    // for the actual paint at the margins so a clipped
+                    // island that shares the pigment can still survive.
+                    bool margin = std::min({b.x0, b.y0, s.w - b.x1, s.h - b.y1}) < .05 * s.shorter;
+                    if (margin && p.area < .006 * s.n && core < .06 * p.area &&
+                        (p.edge || p.area > .65 * b.area()))
+                        continue;
                     // A panel or legend can enclose a patch of road grey.
                     // Require matching paint before promoting it to an island.
                     if (paint.ink.chroma() < 25 && supported < .20 * p.area)
@@ -573,42 +575,6 @@ std::vector<Candidate> propose_fill(const Scene& s, Paint paint, bool guided, bo
 namespace {
 using Color = std::array<int, 3>;
 using Seed = std::array<int, 2>;
-
-// A nearby outline drawn in the same ink may have contributed a few
-// detached arcs to a fill. Once both objects are known, give those arcs
-// to the line. Don't cut a connected fill or an island inside its bounds.
-void assign_arcs(const Scene& s, std::vector<Candidate>& selected) {
-    for (auto& fill : selected) {
-        if (!fill.grouped || fill.tiled || fill.outline)
-            continue;
-        for (const auto& peer : selected) {
-            if (!peer.outline || !peer.pale || peer.density < .94f)
-                continue;
-            Regions parts(fill.mask, s.w, s.h, true, true);
-            if (parts.parts.size() <= 2)
-                break;
-            auto outer = vote(peer.mask, s.w, s.h, 2, 1);
-            auto inner = vote(peer.mask, s.w, s.h, 2, 25);
-            std::vector<int> matches(parts.parts.size());
-            for (int i = 0; i < s.n; ++i)
-                if (fill.mask[i] && outer[i] && !inner[i] && !fill.main.box.contains(i % s.w, i / s.w))
-                    ++matches[parts.label[i]];
-            int kept = 0;
-            Mask arc(parts.parts.size());
-            for (size_t j = 1; j < parts.parts.size(); ++j) {
-                auto area = parts.parts[j].area;
-                arc[j] = area < .15 * peer.main.area && matches[j] > .85 * area;
-                kept += !arc[j];
-            }
-            if (kept && kept + 1 < int(parts.parts.size())) {
-                for (int i = 0; i < s.n; ++i)
-                    if (arc[parts.label[i]])
-                        fill.mask[i] = 0;
-                fill.grouped = kept > 1;
-            }
-        }
-    }
-}
 
 py::tuple proposal_item(const RGB& rgb, const Candidate& c) {
     Bytes mask({rgb.h, rgb.w});
@@ -782,7 +748,7 @@ py::list propose(const Bytes& image, std::optional<Seed> tap, std::optional<Colo
                 break;
         }
         if (selected.size() > 1)
-            assign_arcs(s, selected);
+            resolve_ownership(s, selected);
     }
     py::list result;
     for (auto& c : selected)

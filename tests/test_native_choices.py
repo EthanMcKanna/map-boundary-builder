@@ -722,6 +722,15 @@ def test_adjacent_areas_need_independent_paint_or_closed_rims(style):
         (1253296135, 5, "similar"),
         (1996460254, 5, "similar"),
         (2108175905, 4, "rim"),
+        (1223457105, 3, "similar"),
+        (136257494, 2, "similar"),
+        (65227767, 3, "rim"),
+        (616712401, 2, "similar"),
+        (2093356773, 2, "rim"),
+        (1676243189, 2, "pale"),
+        (1516205148, 2, "small"),
+        (2123446147, 2, "small"),
+        (82129556, 2, "small"),
     ],
 )
 def test_touching_zones_remain_separate_across_parks_and_water(seed, count, style):

@@ -52,6 +52,12 @@ def test_compressed_outlines_belong_to_only_one_choice(style, seed, index, side,
     assert row["passed"] and row["topology_ok"], row
 
 
+@pytest.mark.parametrize("seed,index,side", [(530439369, 28, 240), (1813863536, 20, 192)])
+def test_jpeg_seam_does_not_absorb_a_small_adjacent_zone(seed, index, side):
+    row = thumbnail("adjacent", "small", seed, index, side, 62, False)
+    assert row["passed"] and row["topology_ok"], row
+
+
 @pytest.mark.parametrize(
     "style,seed",
     [("subtle", 2723358340), ("subtle", 3813056253), ("flat", 2731304636), ("light", 3811103062)],

@@ -96,6 +96,7 @@ void restore_interrupted(Mask& mask, const Scene& scene, const Paint& paint, con
 std::vector<Candidate> pigment_loops(const Scene& scene, const std::vector<Candidate>& fills);
 std::optional<Candidate> isolated_ink(RGB grid, RGB src);
 std::vector<Candidate> strokes(const Scene& scene);
+void resolve_ownership(const Scene& s, std::vector<Candidate>& selected);
 void complete_outline(Candidate& candidate, const Scene& scene, std::vector<Candidate>& divisions);
 
 } // namespace boundary
