@@ -138,6 +138,8 @@ PIPELINE_VERSION_OPTIONAL_FILES = (
     "models/lettering_v1.onnx.json",
     "models/caption_v1.onnx",
     "models/caption_v1.onnx.json",
+    "models/overprint_v1.onnx",
+    "models/overprint_v1.onnx.json",
     "models/detail_v1.onnx",
     "models/detail_v1.onnx.json",
     "models/tonal_v1.onnx",

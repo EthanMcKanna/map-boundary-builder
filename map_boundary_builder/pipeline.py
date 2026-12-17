@@ -724,21 +724,20 @@ class _PlacementSearch:
         self.timings["supplement_s"] = _elapsed(start)
 
     def _recover_places(self, hint, known):
-        if self._read_captions():
-            return
+        fit = self._read_captions()
 
         def unresolved():
             # A few namesakes can suggest a distant city. A review-only
             # fit must not block a better supported local interpretation.
+            if self.roads or self.printed or self.unscaled or self.page:
+                return False
             return not self.prior or (
                 not self.prior.automatic
                 and self.prior.result.supported_radius_px is None
                 and self.prior.result.transform.source == "place-consensus"
             )
 
-        if not unresolved() or self.roads or self.printed or self.unscaled or self.page:
-            return
-        if not self.retry and "ocr_error" not in self.timings:
+        if not fit and unresolved() and not self.retry and "ocr_error" not in self.timings:
             start = time.perf_counter()
             try:
                 more = sideways_labels(self.path, self.rgb, self.labels, cache=self.opts.ocr_cache)
@@ -750,7 +749,7 @@ class _PlacementSearch:
             if more:
                 self.summary["sideways_label_count"] = len(more)
                 self._refine(merge_labels(self.labels, more), hint, known)
-        if not unresolved() or self.roads or self.printed or self.unscaled:
+        if self._fine_print() or fit or not unresolved():
             return
         if len({r.text.casefold() for r in self.labels if r.confidence >= 64}) < max(
             4, self.minimum
@@ -892,10 +891,8 @@ class _PlacementSearch:
         # Recheck an imprecise town fit against nearby named landmarks.
         return self._public_sites(fit)
 
-    def _read_captions(self):
-        """Try map-specific lettering once. Reuse the crops after a detail pass."""
-        needed = max(4, self.minimum)
-        if (
+    def _needs_captions(self):
+        return not (
             self.retry
             or self.printed
             or self.unscaled
@@ -907,21 +904,76 @@ class _PlacementSearch:
             or "ocr_error" in self.timings
             or (self.prior and self.prior.automatic)
             or self._covers_proposals()
-        ):
+        )
+
+    def _caption_failure(self, exc):
+        self.timings["caption_error"] = type(exc).__name__
+        self.cacheable = False
+
+    def _read_captions(self):
+        """Try map-specific lettering once. Reuse the crops after a detail pass."""
+        if not self._needs_captions():
             return None
+        needed = max(4, self.minimum)
         if self.captions is None:
             start = time.perf_counter()
             try:
                 self.captions = lettering.captions(self.rgb, self.labels, needed)
             except Exception as exc:  # noqa: BLE001 - an optional reader cannot invalidate earlier evidence
-                self.timings["caption_error"] = type(exc).__name__
-                self.cacheable = False
+                self._caption_failure(exc)
                 self.captions = lettering.Scan()
             finally:
                 self.timings["caption_s"] = _elapsed(start)
-        if not self.captions.words:
+        return self._verify_captions(self.captions, needed)
+
+    def _rescan_captions(self, needed):
+        # Isolate the optional OCR. Errors from geometric verification
+        # must still reach the caller.
+        try:
+            yield from lettering.fine_print(self.rgb, self.captions, needed)
+        except Exception as exc:  # noqa: BLE001
+            self._caption_failure(exc)
+
+    def _fine_print(self):
+        if (
+            self.captions is None
+            or not self.captions.boxes
+            or "fine_print_s" in self.timings
+            or not 3 <= len(self.labels) <= 48
+            or not self._needs_captions()
+        ):
             return None
-        labels = merge_labels(self.labels, self.contrast_labels, self.captions.words)
+        needed = max(4, self.minimum)
+        start = time.perf_counter()
+        try:
+            base = merge_labels(self.labels, self.contrast_labels, self.captions.words)
+            try:
+                words = lettering.symbol_words(self.rgb, base)
+            except Exception as exc:  # noqa: BLE001 - OCR is optional
+                self._caption_failure(exc)
+                words = ()
+            if words:
+                # The centres of these crops were inferred from disks.
+                # They cannot serve as independent text-only evidence.
+                labels = merge_labels(base, words)
+                fit = sites.joint_markers(self.rgb, labels, self.city, needed, recovering=True)
+                if fit:
+                    self._observe(labels)
+                    self.prior = fit
+                    self.summary["symbol_read_count"] = len(words)
+                    return fit
+            for scan in self._rescan_captions(needed):
+                fit = self._verify_captions(scan, needed, self.captions.words)
+                if fit and (fit.automatic or self._covers_proposals()):
+                    return fit
+            return None
+        finally:
+            self.timings["fine_print_s"] = _elapsed(start)
+
+    def _verify_captions(self, scan, needed, extra=()):
+        if not scan.words:
+            return None
+        labels = merge_labels(self.labels, self.contrast_labels, extra, scan.words)
         if len(labels) < needed or labels == self.labels:
             return None
         fit = self._recover_sites(labels)
@@ -931,11 +983,11 @@ class _PlacementSearch:
                 self._observe(labels)
                 self.prior = fit
         if not fit:
-            centered = self.captions.centered(labels)
+            centered = scan.centered(labels)
             if centered != labels:
                 fit = self._recover_sites(centered)
         if fit:
-            self.summary["caption_read_count"] = len(self.captions.words)
+            self.summary["caption_read_count"] = len(scan.words)
         return fit
 
     def initial(self):

@@ -1,0 +1,66 @@
+{
+  "architecture": "overprint-v1",
+  "artifact": {
+    "bytes": 874273,
+    "sha256": "cb55e9c9b95f617f72c87e107b008c8ed3cb72d090a68f109eee5a18a0ece94f"
+  },
+  "license": "MIT",
+  "onnx_input_name": "text",
+  "onnx_output_name": "characters",
+  "production": {
+    "height": 32,
+    "input_channels": 1,
+    "logits": [
+      "blank",
+      "a",
+      "b",
+      "c",
+      "d",
+      "e",
+      "f",
+      "g",
+      "h",
+      "i",
+      "j",
+      "k",
+      "l",
+      "m",
+      "n",
+      "o",
+      "p",
+      "q",
+      "r",
+      "s",
+      "t",
+      "u",
+      "v",
+      "w",
+      "x",
+      "y",
+      "z",
+      "0",
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+      "6",
+      "7",
+      "8",
+      "9"
+    ],
+    "spatial_multiple": 8
+  },
+  "training": {
+    "checkpoint": "021000.pt",
+    "script": "tools/train_caption.py",
+    "source": "Procedurally generated maps only",
+    "versions": {
+      "numpy": "2.4.6",
+      "onnx": "1.22.0",
+      "opencv-python-headless": "4.10.0.84",
+      "pillow": "12.2.0",
+      "torch": "2.12.1"
+    }
+  }
+}

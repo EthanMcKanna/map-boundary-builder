@@ -51,6 +51,28 @@ def test_ctc_repetitions_need_a_blank_and_short_strings_are_dropped():
     assert word.oriented_box == box[:5]
 
 
+def test_symbol_layout_uses_repeated_print_positions_even_if_one_box_is_off_center():
+    image = Image.new("RGB", (640, 384), "#dee7db")
+    draw = ImageDraw.Draw(image)
+    labels = []
+    names = ["Hampton", "Kingston", "Windsor", "Franklin"]
+    for i, name in enumerate(names):
+        x, y = 144 + (i % 2) * 318, 88 + (i // 2) * 174
+        draw.text((x, y), name, font=ImageFont.load_default(15), anchor="mm", fill="#172133")
+        draw.ellipse((x - 2, y - 16, x + 2, y - 12), fill="#172133")
+        shift = 18 if i == 3 else 0
+        labels.append(OcrLabel("unreadable", x + shift, y, 80 + 2 * shift, 24, 83))
+    rgb = np.array(image)
+    words = lettering.symbol_words(rgb, labels)
+    assert {alignment.key(n) for n in names} <= {w.text for w in words}
+    assert all(w.angle == 0 for w in words)
+    # Alternate crops of a single caption do not establish repetition.
+    assert not lettering.symbol_words(rgb, [labels[0]] * 8)
+    assert not lettering.symbol_words(np.zeros_like(rgb), labels)
+    with pytest.raises(ValueError):
+        lettering.native.symbol_captions(rgb, [labels[0].oriented_box] * 65)
+
+
 def search_for(names):
     return pipeline._PlacementSearch(
         None,
@@ -103,12 +125,67 @@ def test_failed_model_does_not_cache_a_missed_placement_or_erase_previous_eviden
     assert not search.cacheable
 
 
+def test_fine_print_reuses_boxes_and_stops_before_redetection(monkeypatch):
+    rgb = np.zeros((240, 320, 3), np.uint8)
+    boxes = ((90, 52, 80, 24, 0, 1),)
+    initial = lettering.Scan(boxes=boxes)
+    calls = []
+
+    def read(_, selected, *args, model=None):
+        calls.append((selected, model))
+        return (OcrLabel("Vernon", *boxes[0][:4], 85),)
+
+    monkeypatch.setattr(lettering, "_recognize", read)
+    monkeypatch.setattr(lettering, "_lines", lambda *_: pytest.fail("unexpected redetection"))
+    assert not list(lettering.fine_print(rgb, lettering.Scan(), 4))
+    scan = next(lettering.fine_print(rgb, initial, 4))
+    assert scan.boxes == boxes and scan.words[0].text == "Vernon"
+    assert calls and all(box == boxes and reader == lettering._FINE_READER for box, reader in calls)
+    assert not initial.words
+
+
+def test_failed_retry_keeps_observations_and_is_not_cached_or_repeated(monkeypatch):
+    labels = tuple(OcrLabel(f"Line {i}", i * 120, 71, 84, 22, 91) for i in range(1, 5))
+    search = search_for(labels)
+    search.captions = lettering.Scan(boxes=((120, 71, 84, 22, 0, 1),))
+    calls = []
+
+    def broken(*args, **kwargs):
+        calls.append(True)
+        raise RuntimeError("bad checkpoint")
+
+    monkeypatch.setattr(lettering, "_recognize", broken)
+    assert not search._fine_print()
+    assert search.timings["caption_error"] == "RuntimeError"
+    assert not search._fine_print()
+    assert len(calls) == 1
+    assert search.labels == labels and not search.cacheable
+
+
+def test_inferred_box_centres_are_only_usable_at_verified_symbols(monkeypatch):
+    labels = tuple(OcrLabel(f"Line {i}", i * 120, 71, 84, 22, 91) for i in range(1, 5))
+    search = search_for(labels)
+    search.captions = lettering.Scan(boxes=((120, 71, 84, 22, 0, 1),))
+    inferred = OcrLabel("Evergreen", 241, 89, 81, 20, 98)
+    calls = []
+    monkeypatch.setattr(lettering, "symbol_words", lambda *_: (inferred,))
+    monkeypatch.setattr(lettering, "fine_print", lambda *_: iter(()))
+    monkeypatch.setattr(sites, "joint_markers", lambda _, rows, *a, **kw: calls.append(rows))
+    monkeypatch.setattr(sites, "public_fit", lambda *a, **k: pytest.fail("unverified centres"))
+    assert not search._fine_print()
+    assert len(calls) == 1 and inferred in calls[0]
+    assert search.labels == labels and not search.prior
+
+
 @pytest.mark.parametrize("flag", ["retry", "printed", "page", "unscaled", "roads"])
 def test_caption_retry_skipped_when_evidence_is_already_fixed(monkeypatch, flag):
-    search = search_for([])
+    search = search_for([OcrLabel(f"Line {i}", i * 120, 71, 84, 22, 91) for i in range(1, 5)])
     setattr(search, flag, True)
     monkeypatch.setattr(lettering, "captions", lambda *_: pytest.fail("unnecessary inference"))
     assert not search._read_captions()
+    search.captions = lettering.Scan(boxes=((120, 71, 84, 22, 0, 1),))
+    assert not search._fine_print()
+    assert "fine_print_s" not in search.timings
 
 
 def test_strokes_can_correct_a_cropped_center_without_a_location_hint():

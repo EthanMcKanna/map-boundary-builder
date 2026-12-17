@@ -23,6 +23,7 @@ from .records import OcrLabel
 
 _DETECTOR = Path(__file__).with_name("models") / "lettering_v1.onnx"
 _READER = _DETECTOR.with_name("caption_v1.onnx")
+_FINE_READER = _READER.with_name("overprint_v1.onnx")
 _ALPHABET = "_" + string.ascii_lowercase + string.digits
 
 
@@ -31,6 +32,7 @@ class Scan:
     words: tuple[OcrLabel, ...] = ()
     ink: np.ndarray | None = None
     scale: float = 1
+    boxes: tuple = ()
 
     def centered(self, labels):
         """Remeasure the centre of a line without using its expected position."""
@@ -80,7 +82,7 @@ def _lines(rgb, scale):
 
 def _sample(gray, box, factor, stretch, width, pad):
     """Sample about a caption's centre with its baseline as the horizontal axis."""
-    x, y, _, h, angle, _ = box
+    x, y, _, h, angle = box[:5]
     if abs(angle) < 0.11:
         angle = 0.0
     c, s = cos(angle), sin(angle)
@@ -120,10 +122,10 @@ def _decode(logits, boxes):
             yield OcrLabel(text, *box[:4], score, box[4])
 
 
-def _recognize(gray, boxes, factor, stretch):
+def _recognize(gray, boxes, factor, stretch, *, model=None):
     # Pack similar aspect ratios together so a long road name cannot
     # multiply the cost of every short label. The recognizer has stride 8.
-    session = load_onnx_session(_READER)
+    session = load_onnx_session(model or _READER)
     buckets = {}
     for box in boxes:
         w, h = box[2:4]
@@ -160,4 +162,43 @@ def captions(rgb, known, needed):
         if all(abs(label.x - x) + abs(label.y - y) > 12 for label in trusted)
     ]
     words.extend(m for m in reader._read(rgb, uncertain[:10], "alternate") if m.confidence >= 60)
-    return Scan(tuple(words), ink, scale)
+    return Scan(tuple(words), ink, scale, tuple(boxes))
+
+
+def symbol_words(rgb, labels):
+    """Crop both short and long names on a repeated row of point symbols."""
+    if not 4 <= len(labels) <= 64 or not _FINE_READER.is_file():
+        return ()
+    boxes = native.symbol_captions(rgb, [l.oriented_box for l in labels])
+    if not boxes:
+        return ()
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    return tuple(_recognize(gray, boxes, 0.95, 1.13, model=_FINE_READER))
+
+
+def fine_print(rgb, initial, needed):
+    """Recover lettering crossed by street names or a contrasting road."""
+    if not initial.boxes or not _FINE_READER.is_file():
+        return
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    enhanced = cv2.addWeighted(gray, 1.8, cv2.blur(gray, (9, 9)), -0.8, 0)
+
+    def read(boxes, model):
+        observations = []
+        for image, factor, stretch in (
+            (gray, 0.76, 0.93),
+            (gray, 0.88, 1.11),
+            (enhanced, 0.66, 0.84),
+            (enhanced, 0.80, 1.05),
+        ):
+            observations.extend(_recognize(image, boxes, factor, stretch, model=model))
+        return tuple(observations)
+
+    # A new transcription is cheaper than detecting every line again.
+    yield replace(initial, words=read(initial.boxes, _FINE_READER))
+    # Reduce the effect of sampling phase on small glyphs. Bound the
+    # number of input pixels even when a phone image is very tall.
+    scale = min(1.0, 1216 / max(gray.shape))
+    boxes, ink = _lines(rgb, scale)
+    if len(boxes) >= needed:
+        yield Scan(read(boxes, _READER) + read(boxes, _FINE_READER), ink, scale)

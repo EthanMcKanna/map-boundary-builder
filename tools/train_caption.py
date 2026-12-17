@@ -49,7 +49,7 @@ def caption(rng):
     return " ".join(words)
 
 
-def wordpatch(seed, fonts):
+def wordpatch(seed, fonts, crowded=False):
     rng = random.Random(seed)
     rand, choice, dice, uniform = rng.random, rng.choice, rng.randint, rng.uniform
     text = caption(rng)
@@ -60,6 +60,9 @@ def wordpatch(seed, fonts):
         rendered = text.replace(" ", choice(("-", ".", "'", "/")))
     size = dice(9, 21) if rand() < 0.76 else dice(13, 31)
     path = choice(fonts) if fonts and rand() < 0.57 else ""
+    hard = crowded and rand() < 0.68
+    if hard:
+        size = dice(8, 17) if rand() < 0.86 else dice(11, 22)
     glyphs = font_at(path, size).getmask(rendered, mode="L")
     a = np.array(glyphs, np.uint8).reshape(glyphs.size[::-1])
     h, w = a.shape
@@ -74,6 +77,19 @@ def wordpatch(seed, fonts):
     ink = round((dice(193, 254) if dark else dice(2, 79)) * alpha + base * (1 - alpha))
     if abs(coverage - ink) < 35:
         ink = max(0, min(255, coverage + (1 if dark else -1) * dice(36, 80)))
+    if hard:
+        base = dice(13, 64) if dark else dice(218, 251)
+        mid = dice(40, 85) if dark else dice(156, 226)
+        coverage = choice([base, mid, base, mid])
+        ink = int(
+            np.clip(
+                base + (1 if dark else -1) * choice([dice(53, 116), dice(43, 101), dice(98, 198)]),
+                0,
+                255,
+            )
+        )
+        if abs(ink - coverage) < 25:
+            ink = int(np.clip(coverage + (1 if dark else -1) * dice(25, 85), 0, 255))
     image = np.full((n, m), coverage, np.uint8)
     if rand() < 0.22:
         side = dice(0, m)
@@ -112,7 +128,20 @@ def wordpatch(seed, fonts):
         x = choice((pad // 2, m - pad // 2, m // 2)) + dice(-4, 4)
         y = n // 2 if x < pad or x > m - pad else choice((pad // 2, n - pad // 2))
         cv2.circle(image, (x, y), max(2, h // 4), ink, -1, cv2.LINE_AA)
-    if rand() < 0.36:
+    if hard and rand() < 0.78:
+        # A grid of light roads crossing the letters.
+        road = base + (1 if dark else -1) * dice(13, 56)
+        for _ in range(dice(1, 8)):
+            x, y = dice(0, m), dice(0, n)
+            cv2.line(
+                image,
+                (x - dice(10, 120), y - dice(0, 35)),
+                (x + dice(30, 110), y + dice(-25, 23)),
+                road,
+                choice([1, 1, 1, 1, 2]),
+                choice([cv2.LINE_8, cv2.LINE_AA]),
+            )
+    if rand() < (0.13 if hard else 0.36):
         sw = max(1, round(size * uniform(0.037, 0.117)))
         extended = cv2.copyMakeBorder(a, sw, sw, sw, sw, cv2.BORDER_CONSTANT)
         ring = cv2.dilate(extended, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (sw * 2 + 1,) * 2))
@@ -124,13 +153,54 @@ def wordpatch(seed, fonts):
         # Cut a stroke with the occasional crossing road or callout.
         x = dice(0, m)
         cv2.line(image, (x, 0), (x + dice(-n, n), n), choice((base, ink, coverage)), 1, cv2.LINE_AA)
-    if rand() < 0.16:
+    if hard and rand() < 0.43:
+        # Label, symbol or road shield painted above the target line.
+        f = font_at(path if rand() < 0.42 else "", dice(8, 17))
+        other = f.getmask(caption(rng)[: dice(3, 7)], mode="L")
+        mask = np.array(other, np.uint8).reshape(other.size[::-1])
+        hh, ww = mask.shape
+        if rand() < 0.38:
+            side = choice([0, 1])
+            x = pad + round(w * (side + uniform(-0.20, 0.20))) - (ww if not side else 0)
+            y = round(n / 2 + uniform(-0.72, 0.72) * h - hh / 2)
+        else:
+            x = round(pad + w * uniform(0.1, 0.9) - ww / 2)
+            y = round(n / 2 + choice([-1, 1]) * uniform(0.55, 1.35) * h - hh / 2)
+        x0, y0, x1, y1 = max(x, 0), max(0, y), min(x + ww, m), min(y + hh, n)
+        if x1 > x0 and y1 > y0:
+            plane = image[y0:y1, x0:x1]
+            alpha = mask[y0 - y : y1 - y, x0 - x : x1 - x].astype(np.float32) / 255
+            plane[:] = plane + (float(dice(172, 248) if dark else dice(20, 88)) - plane) * alpha
+    if hard and rand() < 0.28:
+        # A resampled diagonal caption after deskewing.
+        center = (m * 0.5, n * 0.5)
+        turn = uniform(-38, 38)
+        rotated = cv2.warpAffine(
+            image,
+            cv2.getRotationMatrix2D(center, turn, 1),
+            (m, n),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        rotated = cv2.imdecode(cv2.imencode(".jpg", rotated, [1, dice(38, 87)])[1], 0)
+        shadow = cv2.warpAffine(
+            rotated,
+            cv2.getRotationMatrix2D(center, -turn, 1),
+            (m, n),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        image = cv2.addWeighted(image, 0.46, shadow, 0.54, 0)
+    if rand() < (0.08 if hard else 0.16):
         image = cv2.GaussianBlur(image, (3, 3), uniform(0.38, 0.85))
     if rand() < 0.86:
         image = cv2.imdecode(cv2.imencode(".jpg", image, [1, dice(32, 95)])[1], 0)
     # Approximate crop jitter, arbitrary horizontal placement, mild skew,
     # and text boxes whose corners are too close to the baseline.
-    height = uniform(1.32, 2.09)
+    if hard and rand() < 0.35:
+        amount = uniform(0.35, 1.2)
+        image = cv2.addWeighted(image, 1 + amount, cv2.blur(image, (9, 9)), -amount, 0)
+    height = uniform(1.32, 2.19) if hard else uniform(1.32, 2.09)
     sy = HEIGHT / (h * height)
     sx = min((WIDTH - uniform(9, 24)) / w, sy * uniform(0.82, 1.13))
     slope = uniform(-1.0, 1.0) * min(0.047, 5.0 / (sx * w))
@@ -156,12 +226,13 @@ class Fragments(torch.utils.data.Dataset):
         self.seed = args.seed
         self.count = args.batch * args.steps
         self.fonts = args.fonts
+        self.crowded = args.tune is not None
 
     def __len__(self):
         return self.count
 
     def __getitem__(self, index):
-        return wordpatch(self.seed + index, self.fonts)
+        return wordpatch(self.seed + index, self.fonts, self.crowded)
 
 
 def block(a, b, k=3, s=1, p=1):
@@ -194,8 +265,12 @@ def fit(args):
     torch.set_num_threads(2)
     cv2.setNumThreads(1)
     model = Read().to(args.device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=0.0032)
-    schedule = torch.optim.lr_scheduler.OneCycleLR(optimizer, 0.0032, args.steps, pct_start=0.061)
+    rate = 0.0032
+    if args.tune:
+        model.load_state_dict(torch.load(args.tune, map_location="cpu", weights_only=True))
+        rate = 0.00065
+    optimizer = torch.optim.AdamW(model.parameters(), lr=rate)
+    schedule = torch.optim.lr_scheduler.OneCycleLR(optimizer, rate, args.steps, pct_start=0.061)
     args.output.mkdir(parents=True, exist_ok=True)
     loader = torch.utils.data.DataLoader(
         Fragments(args), batch_size=args.batch, num_workers=args.workers
@@ -245,5 +320,8 @@ if __name__ == "__main__":
     parser.add_argument("--batch", type=int, default=48)
     parser.add_argument("--steps", type=int, default=30000)
     parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument(
+        "--tune", type=Path, help="Train the overprint reader from a caption checkpoint"
+    )
     parser.add_argument("--fonts", nargs="*", default=[])
     fit(parser.parse_args())

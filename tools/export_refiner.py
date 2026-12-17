@@ -29,7 +29,7 @@ def export(kind, checkpoint, path):
         input_name, output_name = "rgb", "words"
         inputs, padding = 3, 8
         outputs = ["line", "ink"]
-    elif kind == "caption":
+    elif kind in ("caption", "overprint"):
         from tools.train_caption import CHARS, Read
 
         model = Read()
@@ -53,7 +53,7 @@ def export(kind, checkpoint, path):
     sample = torch.ones(1, inputs, 160, 160)
     dimensions = {0: "n", 2: "h", 3: "w"}
     axes = {input_name: dimensions, output_name: dimensions}
-    if kind == "caption":
+    if kind in ("caption", "overprint"):
         sample = torch.ones(2, 1, 32, 224)
         axes = {input_name: {0: "n", 3: "width"}, output_name: {0: "n", 1: "length"}}
     elif kind == "inclusions":
@@ -81,7 +81,7 @@ def export(kind, checkpoint, path):
         "production": {"input_channels": inputs, "spatial_multiple": padding, "logits": outputs},
         "training": {
             "source": "Procedurally generated maps only",
-            "script": f"tools/train_{kind}.py",
+            "script": "tools/train_caption.py" if kind == "overprint" else f"tools/train_{kind}.py",
             "checkpoint": checkpoint.name,
             "versions": {
                 key: version(key)
@@ -89,7 +89,7 @@ def export(kind, checkpoint, path):
             },
         },
     }
-    if kind == "caption":
+    if kind in ("caption", "overprint"):
         meta["production"]["height"] = 32
     elif kind == "inclusions":
         meta["production"].update(height=96, width=96)
@@ -101,7 +101,8 @@ def export(kind, checkpoint, path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "kind", choices=("detail", "tonal", "inclusions", "districts", "lettering", "caption")
+        "kind",
+        choices=("detail", "tonal", "inclusions", "districts", "lettering", "caption", "overprint"),
     )
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)

@@ -278,11 +278,10 @@ Rect joined_disk(const Regions& cells, int id, int side, double height) {
 }
 
 using Dot = std::array<double, 5>;
-std::vector<Dot> dots(const Bytes& image, const std::vector<std::array<double, 5>>& boxes) {
-    RGB src(image);
+using Caption = std::array<double, 5>;
+std::vector<Dot> find_dots(const RGB& src, const std::vector<Caption>& boxes) {
     if (boxes.size() > 256)
         throw std::invalid_argument("Too many symbol searches");
-    py::gil_scoped_release release;
     std::vector<Dot> found;
     for (size_t n = 0; n < boxes.size(); ++n) {
         auto [cx, cy, width, height, angle] = boxes[n];
@@ -441,6 +440,101 @@ std::vector<Dot> dots(const Bytes& image, const std::vector<std::array<double, 5
     return found;
 }
 
+std::vector<Dot> dots(const Bytes& image, const std::vector<Caption>& boxes) {
+    RGB src(image);
+    py::gil_scoped_release release;
+    return find_dots(src, boxes);
+}
+
+// An overlapping word changes the detector's centre, height and angle
+// all at once. Estimate those from repeated, centred symbol/label pairs
+// instead. This step never sees the text or the proposed location.
+std::vector<Caption> symbol_captions(const Bytes& image, const std::vector<Caption>& boxes) {
+    RGB src(image);
+    if (boxes.size() > 64)
+        throw std::invalid_argument("Too many captions");
+    py::gil_scoped_release release;
+    struct Anchor {
+        double x, y, size, tone, angle, along, across;
+    };
+    std::vector<Anchor> anchors, group;
+    for (auto [i, x, y, size, tone] : find_dots(src, boxes)) {
+        auto [u, v, w, h, a] = boxes[size_t(i)];
+        double c = std::cos(a), s = std::sin(a);
+        double dx = (u - x) * c + (v - y) * s, dy = (v - y) * c - (u - x) * s;
+        if (w >= 1.5 * h && std::abs(dx) < .32 * h && std::abs(dy) > std::max(.2 * h, .8 * size) &&
+            std::abs(dy) < std::min(1.2 * h, 5 * size))
+            anchors.push_back({x, y, size, tone, a, dx, dy});
+    }
+    for (auto& p : anchors) {
+        std::vector<Anchor> peers;
+        for (auto& q : anchors) {
+            if (std::abs(p.size - q.size) > .34 * p.size || std::abs(p.tone - q.tone) > 66 ||
+                std::abs(p.angle - q.angle) > .09 ||
+                std::abs(std::abs(p.across) - std::abs(q.across)) > .52 * std::abs(p.across))
+                continue;
+            auto near = std::find_if(peers.begin(), peers.end(), [&](auto& r) {
+                return std::hypot(q.x - r.x, q.y - r.y) < p.size * 1.5;
+            });
+            if (near == peers.end())
+                peers.push_back(q);
+            else if (std::abs(q.along) < std::abs(near->along))
+                *near = q;
+        }
+        if (peers.size() > group.size())
+            group = std::move(peers);
+    }
+    if (group.size() < 2 || group.size() > 10)
+        return {};
+    auto median = [&](auto field) {
+        std::vector<double> values;
+        for (auto& p : group)
+            values.push_back(field(p));
+        std::sort(values.begin(), values.end());
+        return .5 * (values[values.size() / 2] + values[(values.size() - 1) / 2]);
+    };
+    double a = median([](auto& p) { return p.angle; });
+    double gap = median([](auto& p) { return std::abs(p.across); });
+    double size = median([](auto& p) { return p.size; });
+    double tone = median([](auto& p) { return p.tone; });
+    double c = std::cos(a), s = std::sin(a), height = gap * 1.8;
+    if (height < 7 || height > 72)
+        return {};
+    // Displace the search window along the line. A disk next to the
+    // readable half of a merged word may lie inside the original box.
+    std::vector<Caption> windows;
+    for (auto [x, y, w, h, angle] : boxes) {
+        if (h < 7 || w < height * .95 || w > 1000)
+            continue;
+        for (double f : {0., -.17, .17})
+            windows.push_back({x + c * f * w, y + s * f * w, w * (1 - std::abs(f)), height, a});
+    }
+    for (auto [i, x, y, d, t] : find_dots(src, windows)) {
+        if (group.size() >= 10)
+            break;
+        auto [u, v, w, h, angle] = windows[size_t(i)];
+        double dx = (u - x) * c + (v - y) * s, dy = (v - y) * c - (u - x) * s;
+        if (std::abs(d - size) > .35 * size || std::abs(t - tone) > 65 || std::abs(dx) > 1.5 * height ||
+            std::abs(dy) < .2 * gap || std::abs(dy) > 2.1 * gap)
+            continue;
+        if (std::none_of(group.begin(), group.end(),
+                         [&](auto& p) { return std::hypot(p.x - x, p.y - y) < 1.5 * size; }))
+            group.push_back({x, y, d, t, a, dx, dy});
+    }
+    if (group.size() < 4)
+        return {};
+    std::vector<Caption> result;
+    for (auto& p : group) {
+        double dy = std::copysign(gap, p.across);
+        double u = p.x - s * dy, v = p.y + c * dy;
+        if (u < 0 || v < 0 || u >= src.w || v >= src.h)
+            continue;
+        for (double width : {4.5 * gap, 8.5 * gap})
+            result.push_back({u, v, width, height, a});
+    }
+    return result;
+}
+
 std::vector<std::array<double, 3>> markers(const Bytes& image) {
     RGB src(image);
     py::gil_scoped_release release;
@@ -494,6 +588,7 @@ std::vector<std::array<double, 3>> markers(const Bytes& image) {
 
 void bind_regions(py::module_& m) {
     m.def("dots", &dots);
+    m.def("symbol_captions", &symbol_captions);
     m.def("markers", &markers);
 }
 
