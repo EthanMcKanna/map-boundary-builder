@@ -80,3 +80,18 @@ def test_replaced_field_uses_portable_backend(native, tmp_path, monkeypatch):
     monkeypatch.setattr(model, "_BACKEND", "auto")
     monkeypatch.setattr(model, "_ort_session", lambda p: ("portable", p))
     assert model.load_onnx_session(path) == ("portable", path.resolve())
+
+
+def test_auto_backend_respects_platform_and_explicit_override(monkeypatch):
+    short = ROOT / "caption_v1.onnx"
+    full = ROOT / "lettering_v1.onnx"
+    monkeypatch.setattr(model, "_BACKEND", "auto")
+    monkeypatch.setattr(model, "_X86", True)
+    assert model._prefer_fields(full) and not model._prefer_fields(short)
+    monkeypatch.setattr(model, "_BACKEND", "native")
+    assert model._prefer_fields(short)
+    monkeypatch.setattr(model, "_X86", False)
+    monkeypatch.setattr(model, "_BACKEND", "auto")
+    assert model._prefer_fields(short)
+    monkeypatch.setattr(model, "_BACKEND", "ort")
+    assert not model._prefer_fields(full)

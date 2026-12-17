@@ -35,11 +35,22 @@ try:
 except ImportError:
     _boundary_mask = None
 
-
 try:
     import _boundary_fields
 except ImportError:
     _boundary_fields = None
+
+
+# On one x86 core the portable runtime is faster on short text strips.
+# On Apple Silicon the native reader's larger matrix batches win. Both
+# targets benefit from bounded activation storage for the line detector.
+_X86 = platform.machine().lower() in ("amd64", "x86_64")
+
+
+def _prefer_fields(path: Path) -> bool:
+    if _BACKEND != "auto":
+        return _BACKEND == "native"
+    return not _X86 or path.stem in ("lettering_v1", "detail_v1")
 
 
 def mask_backend_signature() -> str:
@@ -48,7 +59,7 @@ def mask_backend_signature() -> str:
         if _boundary_mask is not None:
             signature += f":native-{_boundary_mask.MODEL_SHA}:{MASK_THREADS}"
         if _boundary_fields is not None:
-            signature += ":fields"
+            signature += ":fields-x86" if _X86 else ":fields"
     return signature
 
 
@@ -172,7 +183,7 @@ def _load_session(path: Path) -> InferenceSessionLike:
             pass
     if (
         not packaged
-        and _BACKEND in {"auto", "native"}
+        and _prefer_fields(path)
         and _boundary_fields is not None
         and path.parent == models
     ):

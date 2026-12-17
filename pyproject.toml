@@ -24,7 +24,7 @@ classifiers = [
 dependencies = [
   "cairosvg>=2.9",
   "numpy>=2.0",
-  "onnxruntime==1.26.0",
+  "onnxruntime==1.27.0",
   "opencv-python-headless==4.10.0.84",
   "pillow>=10.1",
   "resvg-py>=0.3.2",
@@ -66,7 +66,7 @@ requires-dist = [
   "flatbuffers",
   "numpy>=1.21.6",
   "packaging",
-  "protobuf",
+  "protobuf>=4.25.8",
 ]
 
 [tool.setuptools.packages.find]

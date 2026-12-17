@@ -22,8 +22,10 @@ def compare():
     for path in sorted(MODELS.glob("*_v1.onnx")):
         if path.stem == "boundary_v1":
             continue
-        native = model_extract.load_onnx_session(path)
-        assert isinstance(native, model_extract._FieldSession), path
+        current = model_extract.load_onnx_session(path)
+        use_native = isinstance(current, model_extract._FieldSession)
+        assert use_native == model_extract._prefer_fields(path), path
+        native = current if use_native else model_extract._FieldSession(path)
         reference = model_extract._ort_session(path)
         spec = reference.get_inputs()[0]
         if spec.name == "text":
@@ -49,7 +51,13 @@ def compare():
                 elapsed.append(1000 * (perf_counter() - start))
             times.append(round(float(np.median(elapsed)), 2))
         np.testing.assert_allclose(*observations, atol=3e-4, rtol=1e-4)
-        print(path.stem, "native and portable median ms", *times)
+        print(
+            path.stem,
+            "native and portable median ms",
+            *times,
+            "selected",
+            "native" if use_native else "portable",
+        )
 
 
 def _peak_mib():
