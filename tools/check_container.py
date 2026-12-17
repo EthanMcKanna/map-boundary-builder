@@ -14,7 +14,7 @@ from tools.check_picker import fixtures
 
 
 def main():
-    for module in ("native", "png", "svg", "mask", "detector"):
+    for module in ("native", "png", "svg", "mask", "detector", "fields"):
         import_module(f"_boundary_{module}")
     for name in place_index.TABLES:
         assert (place_index.directory() / f"{name}.idx").is_file(), name

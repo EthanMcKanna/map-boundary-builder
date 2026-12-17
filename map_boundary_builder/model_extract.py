@@ -36,10 +36,20 @@ except ImportError:
     _boundary_mask = None
 
 
+try:
+    import _boundary_fields
+except ImportError:
+    _boundary_fields = None
+
+
 def mask_backend_signature() -> str:
-    if _BACKEND in {"auto", "native"} and _boundary_mask is not None:
-        return f"{_BACKEND}:native-{_boundary_mask.MODEL_SHA}:{MASK_THREADS}"
-    return f"{_BACKEND}:{MODEL_THREADS}"
+    signature = f"{_BACKEND}:{MODEL_THREADS}"
+    if _BACKEND in {"auto", "native"}:
+        if _boundary_mask is not None:
+            signature += f":native-{_boundary_mask.MODEL_SHA}:{MASK_THREADS}"
+        if _boundary_fields is not None:
+            signature += ":fields"
+    return signature
 
 
 # OpenCV has one process-wide thread pool, shared by registration and
@@ -100,6 +110,24 @@ class _NativeSession:
         return [self.net.run(input_feed[self.name], MASK_THREADS)]
 
 
+class _FieldSession:
+    """Bound scratch space during repeated detection and recognition."""
+
+    def __init__(self, path: Path):
+        self.net = _boundary_fields.Net(path.read_bytes())
+        self.name = self.net.name
+
+    def get_inputs(self):
+        return [self]
+
+    def run(self, output_names, input_feed):
+        value = input_feed[self.name]
+        # Tiny text lines spend longer dispatching parallel jobs than
+        # computing them. Reserve strip workers for full images.
+        threads = min(8, MODEL_THREADS) if value.size >= 256 * 256 else 1
+        return [self.net.run(value, threads)]
+
+
 class _OpenCVSession:
     """The packaged graph has one input. OpenCV mutates its net on each run."""
 
@@ -132,14 +160,26 @@ def load_onnx_session(model_path: str | Path) -> InferenceSessionLike:
     return _load_session(Path(model_path).resolve())
 
 
-@cached_resource(maxsize=6)
+@cached_resource(maxsize=12)
 def _load_session(path: Path) -> InferenceSessionLike:
-    packaged = path == Path(__file__).resolve().with_name("models") / "boundary_v1.onnx"
+    models = Path(__file__).resolve().with_name("models").resolve()
+    packaged = path == models / "boundary_v1.onnx"
     if packaged and _BACKEND in {"auto", "native"} and _boundary_mask is not None:
         try:
             return _NativeSession(path)
         except ValueError:
             # A replaced ONNX file must run through a general graph engine.
+            pass
+    if (
+        not packaged
+        and _BACKEND in {"auto", "native"}
+        and _boundary_fields is not None
+        and path.parent == models
+    ):
+        try:
+            return _FieldSession(path)
+        except ValueError:
+            # A new graph with the same filename uses the portable runtime.
             pass
     if packaged and _BACKEND == "coreml" and platform.system() == "Darwin":
         # The compiler keys models by path by default. A new version of

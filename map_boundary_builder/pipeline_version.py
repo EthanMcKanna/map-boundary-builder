@@ -72,6 +72,8 @@ PIPELINE_VERSION_FILES = (
     "codecs/simd.hpp",
     "codecs/mask.cpp",
     "codecs/mask_weights.hpp",
+    "codecs/fields.cpp",
+    "codecs/field_weights.hpp",
     "codecs/detector.cpp",
     "codecs/detector_weights.hpp",
     "codecs/recognize.cpp",

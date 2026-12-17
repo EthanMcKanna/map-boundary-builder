@@ -10,6 +10,7 @@ on:
       - "pyproject.toml"
       - "setup.py"
       - "tools/check_container.py"
+      - "tools/check_fields.py"
       - "tools/check_picker.py"
   workflow_dispatch:
 
@@ -33,6 +34,12 @@ jobs:
             -e MAP_BOUNDARY_BLOCK_NETWORK=1 -e PYTHONDONTWRITEBYTECODE=1 \
             -v "$PWD/tools:/qa/tools:ro" -w /qa boundary:check \
             python -u -m tools.check_container | tee check.log
+      - name: Check field parity and repeated OCR in the same resource limits
+        run: |
+          docker run --rm --network none --cpuset-cpus=0 --memory=1500m \
+            -e MAP_BOUNDARY_BLOCK_NETWORK=1 -e PYTHONDONTWRITEBYTECODE=1 \
+            -v "$PWD/tools:/qa/tools:ro" -w /qa boundary:check \
+            python -u -m tools.check_fields --rounds 56
       - name: Export the tested layers without registry credentials
         if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
         run: |

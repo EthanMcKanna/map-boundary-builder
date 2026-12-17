@@ -52,14 +52,16 @@ def add_codec(name, *packages, headers=(), source=None, compile_args=(), link_ar
 # ONNX Runtime handles other architectures, missing system libraries, and
 # replacement graphs. The accelerators verify the entire model at load.
 detector_headers = ("detector_weights.hpp", "blas.hpp", "simd.hpp", "../native/pixels.hpp")
+field_headers = ("field_weights.hpp", "blas.hpp", "../native/pixels.hpp")
 mask_headers = ("mask_weights.hpp", "blas.hpp", "simd.hpp", "../native/pixels.hpp")
 if sys.platform == "darwin" and platform.machine() == "arm64":
     accelerate = ("-framework", "Accelerate")
     add_codec("reader", source="recognize", headers=("tiny_weights.hpp",), link_args=accelerate)
     add_codec("detector", headers=detector_headers, link_args=accelerate)
     add_codec("mask", headers=mask_headers, link_args=accelerate)
+    add_codec("fields", headers=field_headers, link_args=accelerate)
 elif sys.platform.startswith("linux") and platform.machine() in {"aarch64", "x86_64"}:
-    for name, headers in (("detector", detector_headers), ("mask", mask_headers)):
+    for name, headers in (("detector", detector_headers), ("mask", mask_headers), ("fields", field_headers)):
         add_codec(name, "openblas", headers=headers, compile_args=("-fopenmp",), link_args=("-fopenmp",))
 
 # Pillow and resvg cover machines without the optional codec headers.
