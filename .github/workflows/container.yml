@@ -1,0 +1,55 @@
+name: Linux container
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/container.yml"
+      - ".dockerignore"
+      - "Dockerfile"
+      - "map_boundary_builder/**"
+      - "pyproject.toml"
+      - "setup.py"
+      - "tools/check_container.py"
+      - "tools/check_picker.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Build the production image
+        run: docker build --platform linux/amd64 --provenance=false -t boundary:check .
+      - name: Test the installed wheel offline on one CPU
+        run: |
+          docker run --rm --network none --cpuset-cpus=0 --memory=1500m \
+            -e MAP_BOUNDARY_BLOCK_NETWORK=1 -e PYTHONDONTWRITEBYTECODE=1 \
+            -v "$PWD/tools:/qa/tools:ro" -w /qa boundary:check \
+            python -u -m tools.check_container | tee check.log
+      - name: Export the tested layers without registry credentials
+        if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          skopeo copy --dest-compress --format v2s2 docker-daemon:boundary:check dir:layers
+          git rev-parse HEAD > layers/commit
+          grep -Ex 'pipeline-[0-9a-f]{16}' check.log > layers/pipeline
+          test "$(wc -l < layers/pipeline)" -eq 1
+          sha256sum layers/manifest.json
+          cd layers
+          jq -r '(.config, .layers[]) | .digest | sub("^sha256:"; "")' manifest.json > ../blobs
+          awk '{print $1 "  " $1}' ../blobs | sha256sum --check
+          tar -cf ../image.tar commit pipeline manifest.json -T ../blobs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+        with:
+          name: linux-amd64
+          path: image.tar
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1

@@ -23,8 +23,10 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY --from=build /wheels /wheels
-RUN pip install --no-cache-dir /wheels/*.whl && rm -rf /wheels
+# Models and atlases occupy most of the wheel. Mount it just for installation
+# so the compressed copy does not also become a permanent image layer.
+RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \
+    pip install --no-cache-dir /wheels/*.whl
 
 ENV MAP_BOUNDARY_CACHE_DIR=/tmp/map-boundary-builder-cache \
     MAP_BOUNDARY_INDEX_DIR=/opt/map-boundary-builder/indexes \
