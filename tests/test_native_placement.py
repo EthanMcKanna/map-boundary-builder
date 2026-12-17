@@ -869,6 +869,105 @@ def mixed_markers(*, corridor=False):
     return image, labels, center, gain
 
 
+def marker_scene(rows):
+    dots = np.full((720, 960, 3), 235, np.uint8)
+    labels = []
+    for name, x, y, offset in rows:
+        dots[y - 2 : y + 3, x - 1 : x + 2] = 32
+        dots[y - 1 : y + 2, x - 2 : x + 3] = 32
+        labels.append(OcrLabel(name, x, y + offset, 10 * len(name), 19, 96))
+    return dots, labels
+
+
+def test_common_park_name_requires_the_pin_positions():
+    dots, labels = marker_scene(
+        [
+            ("Victory Park", 639, 349, -13),
+            ("Yelshanka", 272, 76, 13),
+            ("Lesopilnyy", 373, 634, -13),
+            ("Zonalnoye", 788, 179, -13),
+        ]
+    )
+    assert not sites.public_associations(labels)
+    fit = sites.public_fit(dots, labels, recovering=True)
+    assert fit and fit.automatic
+    park = next(p.geocode for p in fit.result.control_points if p.label.text == "Victory Park")
+    assert (park.lon, park.lat) == pytest.approx((46.05319, 51.54457), abs=1e-5)
+    assert sites.public_fit(np.full_like(dots, 235), labels, recovering=True) is None
+    assert sites.public_fit(dots[:, ::-1].copy(), labels, recovering=True) is None
+
+
+def test_precise_markers_overrule_a_confident_but_translated_caption_fit():
+    dots, labels = marker_scene(
+        [
+            ("Jordan", 738, 633, -13),
+            ("Tsuen Wan West", 541, 285, -13),
+            ("Kadoorie", 772, 556, -13),
+            ("Chak On Estate", 743, 465, -13),
+            ("Ma Wan", 313, 312, 13),
+        ]
+    )
+    center = complex(12701553.89951, 2553599.11683)
+    gain = complex(25.078137, 5.518634)
+
+    def error(fit):
+        p = fit.result.transform
+        actual = complex(*lonlat_to_mercator(p.lon, p.lat))
+        return abs((actual - center) / gain + 480 - 360j)
+
+    prior = alignment.match_places(labels, 960, 720)
+    assert prior and prior.automatic and error(prior) > 20
+    assert sites.confirm_symbols(np.full_like(dots, 235), labels, prior, None, 3) is prior
+    fit = sites.confirm_symbols(dots, labels, prior, None, 3)
+    assert fit.automatic and len(fit.result.control_points) == 5
+    assert fit.result.transform.source == "landmark-symbol-consensus"
+    assert error(fit) < 1
+
+
+@pytest.mark.parametrize(
+    ("rows", "missing"),
+    [
+        (
+            [
+                ("Hanoi / Gialam", 605, 300, 13),
+                ("Phu o", 269, 399, -13),
+                ("Duong Noi", 241, 522, 13),
+                ("Van ien", 508, 599, -13),
+            ],
+            {"Phu o": "Phú Đô", "Van ien": "Văn Điển"},
+        ),
+        (
+            [
+                ("Dessau Adria", 709, 521, -13),
+                ("Rolau", 533, 68, -13),
+                ("Kochstedt", 204, 550, 13),
+                ("Grokuhnau", 249, 231, 13),
+            ],
+            {"Rolau": "Roßlau", "Grokuhnau": "Großkühnau"},
+        ),
+        (
+            [
+                ("Hjgard", 447, 112, 13),
+                ("Mlholm", 503, 425, -13),
+                ("Vejle st", 727, 307, 13),
+                ("Sndermarken", 454, 480, 13),
+            ],
+            {"Hjgard": "Højgård", "Vejle st": "Vejle Øst", "Mlholm": "Mølholm"},
+        ),
+    ],
+)
+def test_short_omissions_need_independent_map_symbols(rows, missing):
+    dots, labels = marker_scene(rows)
+    assert all(not m.exact for m in sites._omitted_names(labels))
+    match = sites.joint_markers(dots, labels, None, 4, recovering=True)
+    assert match and match.automatic
+    controls = {p.label.text: p.geocode.display_name for p in match.result.control_points}
+    assert missing.items() <= controls.items()
+    assert not sites.joint_markers(np.full_like(dots, 235), labels, None, 4, recovering=True)
+    mirrored = [replace(label, x=959 - label.x) for label in labels]
+    assert not sites.joint_markers(dots[:, ::-1].copy(), mirrored, None, 4, recovering=True)
+
+
 @pytest.mark.parametrize("corridor", [False, True])
 def test_sparse_distributed_symbols_place_mixed_names_without_a_city(corridor):
     image, labels, center, gain = mixed_markers(corridor=corridor)

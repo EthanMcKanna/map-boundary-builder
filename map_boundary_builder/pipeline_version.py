@@ -41,6 +41,7 @@ PIPELINE_VERSION_FILES = (
     "lettering.py",
     "sites.py",
     "public_sites.tsv.gz",
+    "omissions.tsv.gz",
     "place_index.py",
     "request_options.py",
     "places.tsv.gz",

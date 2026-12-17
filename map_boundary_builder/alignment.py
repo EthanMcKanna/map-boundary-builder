@@ -943,6 +943,24 @@ def match_places(
     automatic &= n - streets >= 3 and s.scale * diagonal < 9_000_000
     if n <= 4 and s.minor <= s.p90:
         automatic = False
+    # Two exact names determine a similarity transform on their own.
+    # Fuzzy names can confirm that prediction only when every omitted
+    # label lands close to where the others put it. Keep a loose fit as
+    # a hint for independent road and symbol checks.
+    if n <= 4 and exact <= 2:
+        # A single long, distinctive name can still constrain a triangle.
+        # An extra match on a short OCR word adds much less evidence.
+        long_name = (
+            n == 3
+            and exact == 2
+            and all(
+                m.exact or (len(key(m.label.text)) >= 10 and m.label.confidence >= 75)
+                for m in support
+            )
+        )
+        automatic &= (
+            s.p90 < 0.006 * short and s.omission < 0.018 * short and (long_name or relative < 0.01)
+        )
     # One or two parks can supplement a few district names on a map with
     # no symbols. Require their measured text centres to be much closer to
     # the corresponding points than we would for a dense name cluster.

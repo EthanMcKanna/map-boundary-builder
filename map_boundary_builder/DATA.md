@@ -23,9 +23,12 @@ alternate spellings of the same feature.
 | villages.tsv.gz | 287,312 | Inhabited places below 500 residents (PPL and PPLL) absent from cities500 |
 | qualifiers.tsv.gz | 4,117 | Country and first-level administrative names and codes |
 | public_sites.tsv.gz | 293,701 | Selected parks, stations, airports, universities and other landmarks |
+| omissions.tsv.gz | 5,421 | Candidate readings of existing towns, districts and landmarks when the reader misses a glyph |
 
 Fifteen landmark entries lack a country code. Their coordinates can still
 corroborate a placement. They never supply a country hint.
+The omissions table contains no new locations. Its readings require
+independent map symbols and never count as exact matches.
 
 These are the input SHA-256 digests for the snapshot downloaded on
 December 16, 2026. GeoNames publishes changing files. Keep these source
@@ -45,6 +48,7 @@ prepares optional local caches.
 ```sh
 python -m tools.build_places out/names/cities500.zip --world out/names/allCountries.zip
 python -m tools.build_site_index out/names/allCountries.zip
+python -m tools.build_omissions
 python -m map_boundary_builder.place_index
 ```
 

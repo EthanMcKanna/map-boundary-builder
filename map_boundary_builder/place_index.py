@@ -18,7 +18,7 @@ try:
 except ImportError:
     _inflate = gzip.decompress
 
-TABLES = ("places", "local", "neighborhoods", "villages", "aliases", "public_sites")
+TABLES = ("places", "local", "neighborhoods", "villages", "aliases", "public_sites", "omissions")
 _HEADER = Struct("<4s32sI")
 _MAX_BYTES = 64 * 1024 * 1024
 

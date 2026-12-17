@@ -5,7 +5,7 @@ from __future__ import annotations
 import gzip
 import re
 import unicodedata
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import replace
 from math import cos, hypot, pi, sin
 from pathlib import Path
@@ -455,7 +455,7 @@ def _verified_marks(s, symbols, styles, w, h, needed):
         # Require precise, exact matches and reject a credible mirror
         # even when all labels have already voted.
         if (
-            s.minor < max(0.0042 * short, 4.5 * s.p90, 2.8 * s.omission, 0.70 * size)
+            s.minor < max(0.0035 * short, 4.5 * s.p90, 2 * s.omission, 0.56 * size)
             or s.major < 0.195 * short
             or s.p90 > 0.16 * size
             or not all(symbols[j].exact for j in s.ids)
@@ -466,10 +466,15 @@ def _verified_marks(s, symbols, styles, w, h, needed):
             for other in solve(symbols, w, h, max(size, 0.007 * short), reflected=True)
         ):
             return None
-    elif s.minor < 0.035 * short and (
-        s.omission > 0.5 * size or (s.minor < 0.015 * short and s.major < 0.16 * short)
-    ):
-        return None
+    elif s.minor < 0.035 * short:
+        # Integer coordinates round a disk centre by up to half a pixel
+        # per axis. Account for it only for a very tight, fully named fit.
+        exact = all(symbols[j].exact for j in s.ids)
+        rounding = hypot(0.5, 0.5) if exact and s.uncertainty < 0.002 * short else 0
+        if s.omission > 0.5 * size + rounding or (
+            s.minor < 0.015 * short and s.major < 0.16 * short
+        ):
+            return None
     if np.max(abs(observations[:, 0] - size)) > size * 0.4 or np.ptp(observations[:, 1]) > 85:
         return None
     # A reader may produce both a phrase and an individual word beside
@@ -542,13 +547,45 @@ def _predicted_symbols(fits, symbols, labels, boxes, dots, by_box, w, h, radius)
                 yield candidate, candidate._replace(label=replace(label, x=x, y=y)), (size, tone)
 
 
-def _plain_spelling(match):
-    """Recognize a missing non-ASCII letter only at a verified symbol."""
-    if match.exact:
-        return True
-    text = key(match.label.text)
-    plain = unicodedata.normalize("NFKD", match.name).encode("ascii", "ignore").decode()
+_CAPTION_NAMESAKES = 24
+
+
+def _ascii_reading(text, name):
+    """Some readers omit a non-ASCII glyph instead of transliterating it."""
+    plain = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
     return len(text) >= 5 and key(plain) == text
+
+
+def _plain_spelling(match):
+    """Recognize such a spelling as positive evidence only at a verified symbol."""
+    return match.exact or _ascii_reading(key(match.label.text), match.name)
+
+
+def _shared_omission(support):
+    """Detect a systematic OCR omission, such as ø in several Danish names."""
+    missing = {
+        c
+        for match in support
+        for c in unicodedata.normalize("NFKD", match.name.lower())
+        if not c.isascii() and c.isalpha()
+    }
+    return len(missing) == 1
+
+
+def _omitted_names(labels):
+    """Read through a lost glyph, even between two short parts of a name.
+
+    The standard fuzzy index needs three common letters at one end.
+    Neither end may survive when OCR misses the middle letter in Phú Đô.
+    These candidates are always inexact and only used at physical symbols.
+    """
+    terms = [key(label.text) for label in labels]
+    for i, _, name, u, v, _, region, kind, _ in table("omissions").lookup(
+        terms, False, max_hits=_CAPTION_NAMESAKES
+    ):
+        label = labels[i]
+        if label.confidence >= 76 and terms[i] not in landmarks._GENERIC:
+            yield Association(i, label, name, u, v, kind, 0.48, False, region)
 
 
 def joint_markers(rgb, labels, city, minimum, *, extra=None, recovering=False, villages=False):
@@ -568,11 +605,14 @@ def joint_markers(rgb, labels, city, minimum, *, extra=None, recovering=False, v
         )
         + extra
     )
+    recheck = recovering and not city and not villages and needed == 4 and len(labels) <= 64
+    if recheck:
+        known = {(m.box, m.lon, m.lat) for m in matches}
+        matches.extend(m for m in _omitted_names(labels) if (m.box, m.lon, m.lat) not in known)
     by_box = defaultdict(list)
     for m in matches:
         if m.kind not in _ROAD_TYPES and m.label.confidence >= 68:
             by_box[m.box].append(m)
-    recheck = recovering and not city and not villages and needed == 4 and len(labels) <= 64
     if len(by_box) < (3 if recheck else needed):
         return None
     boxes = list(by_box)[:256]
@@ -649,10 +689,14 @@ def joint_markers(rgb, labels, city, minimum, *, extra=None, recovering=False, v
     plain = all(_plain_spelling(m) for m in support)
     if (
         plain
+        and (
+            exact
+            or (s.minor > 0.035 * short and s.omission < 0.2 * size and _shared_omission(support))
+        )
         and s.p90 < 0.15 * size
         and s.omission < 0.3 * size
         and s.uncertainty < 0.002 * short
-        and s.minor > 0.035 * short
+        and s.minor > 0.019 * short
         and s.major > 0.15 * short
         and span < 180000
     ):
@@ -691,6 +735,36 @@ def joint_markers(rgb, labels, city, minimum, *, extra=None, recovering=False, v
     public = any(m.kind == "landmark" for m in support)
     source = "landmark-symbol-consensus" if public else "place-symbol-consensus"
     return placement(s, symbols, name, source, True, confidence, city_basis=basis)
+
+
+def confirm_symbols(rgb, labels, prior, city, minimum):
+    """Check sparse caption fits against a larger set of physical anchors.
+
+    Three town names printed at the same offset can fit perfectly while
+    translating the entire map. An independently identified fourth pin
+    distinguishes that translation from the true map origin.
+    """
+    if not prior or not prior.automatic or not 4 <= len(labels) <= 64:
+        return prior
+    result = prior.result
+    points = result.control_points
+    pinned = result.transform.source == "place-symbol-consensus"
+    if len(points) > 5 or (not pinned and result.transform.source != "place-consensus"):
+        return prior
+    if not pinned:
+        dots = native.dots(rgb, [p.label.oriented_box for p in points])
+        if len({(x, y) for _, x, y, _, _ in dots}) < 3:
+            return prior
+    h, w = rgb.shape[:2]
+    marked = joint_markers(rgb, labels, city, max(minimum, len(points)), recovering=True)
+    if (
+        marked
+        and marked.uncertainty_px < 0.005 * min(w, h)
+        and (not pinned or marked.uncertainty_px < prior.uncertainty_px)
+        and _consistent(result.transform, marked.result.transform, w, h)
+    ):
+        return marked
+    return prior
 
 
 def refine_dots(rgb, prior, minimum, *, alternatives=()):
@@ -807,7 +881,7 @@ def public_associations(labels, city=None, *, marked=False, approximate=False):
         return []
     # Ask for one more than the allowed number of namesakes, so a
     # truncated result cannot turn a worldwide chain into a local name.
-    limit = 500 if centers else 256 if marked and len(terms) <= 24 else 24
+    limit = 500 if centers else 256 if marked and len(terms) <= 24 else _CAPTION_NAMESAKES
     keys = list(terms)
     records = table("public_sites").lookup(keys, approximate, approximate, max_hits=limit + 1)
     groups = defaultdict(list)
@@ -932,6 +1006,56 @@ def _local_readings(labels, matches, w, h):
     return additions
 
 
+def _conflicting_label(result, labels, w, h):
+    """An unused local name can disprove an otherwise plausible placement."""
+    pose = result.transform
+    controls = {key(p.label.text) for p in result.control_points}
+    seen = set()
+    # An administrative label often contains the name of a nearby town.
+    # The town is not necessarily at the centre of that district.
+    phrases = [(key(l.text), l) for l in labels[:80] if l.confidence >= 60]
+
+    def in_phrase(token, label):
+        for text, full in phrases:
+            if len(text) < len(token) + 3 or token not in text:
+                continue
+            dx, dy = full.x - label.x, full.y - label.y
+            c, s = cos(full.angle), sin(full.angle)
+            if abs(dx * c + dy * s) <= full.width / 2 and abs(dy * c - dx * s) <= full.height / 2:
+                return True
+        return False
+
+    words = [
+        label
+        for token, label in phrases
+        if label.confidence >= 78 and len(token) >= 5 and not in_phrase(token, label)
+    ]
+    if not any(key(l.text) not in controls for l in words):
+        return False
+    # Keep all readings of the same label together. An unused namesake
+    # must not veto a geographically consistent observation.
+    candidates = associations(words, fuzzy=False) + public_associations(words)
+    scale = pose.meters_per_pixel
+    span = hypot(w, h) * scale
+    center = complex(*lonlat_to_mercator(*pixel_to_lonlat(w / 2, h / 2, w, h, pose)))
+    conflicts = set()
+    for m in candidates:
+        token = key(m.label.text)
+        if token in seen or token in controls or m.kind in _ROAD_TYPES:
+            continue
+        if any(token in name or name in token for name in controls):
+            continue
+        point = complex(*m.world)
+        if abs(point - center) > 0.9 * span:
+            continue
+        lon, lat = pixel_to_lonlat(m.label.x, m.label.y, w, h, pose)
+        if abs(point - complex(*lonlat_to_mercator(lon, lat))) <= 0.095 * span:
+            seen.add(token)
+        elif token not in landmarks._GENERIC:
+            conflicts.add(token)
+    return bool(conflicts - seen)
+
+
 def check_namesakes(fit, labels, w, h):
     """Downgrade a loose town fit when a nearby facility shares a caption.
 
@@ -953,6 +1077,15 @@ def check_namesakes(fit, labels, w, h):
         or not (fit.automatic or result.supported_radius_px is not None)
     ):
         return fit
+
+    def review():
+        proposed = replace(
+            result, transform=replace(pose, confidence=0.4), supported_radius_px=None
+        )
+        return replace(fit, result=proposed, automatic=False)
+
+    if len(result.control_points) <= 4 and _conflicting_label(result, labels, w, h):
+        return review()
     anchors = {
         key(p.label.text): complex(*lonlat_to_mercator(p.geocode.lon, p.geocode.lat))
         for p in result.control_points
@@ -966,8 +1099,10 @@ def check_namesakes(fit, labels, w, h):
             continue
         lon, lat = pixel_to_lonlat(label.x, label.y, w, h, pose)
         predicted = complex(*lonlat_to_mercator(lon, lat))
-        for _, _, u, v, _, _, cost in table("public_sites").local(token, lon, lat, radius):
-            if cost:
+        for _, name, u, v, _, _, cost in table("public_sites").local(token, lon, lat, radius):
+            # A dropped glyph cannot confirm a town, but the conflicting
+            # station still casts doubt on a three-point interpolation.
+            if cost and not _ascii_reading(token, name):
                 continue
             site = complex(*lonlat_to_mercator(u, v))
             if abs(site - predicted) > radius:
@@ -980,25 +1115,32 @@ def check_namesakes(fit, labels, w, h):
             anchor = anchors.get(token)
             if anchor is not None and abs(anchor - site) < 0.006 * short * pose.meters_per_pixel:
                 continue
-            review = replace(
-                result, transform=replace(pose, confidence=0.4), supported_radius_px=None
-            )
-            return replace(fit, result=review, automatic=False)
+            return review()
     return fit
 
 
 def public_fit(rgb, labels, city=None, minimum=3, *, recovering=False):
     """A fallback for maps outside the regional point and street extracts."""
     h, w = rgb.shape[:2]
-    extra = public_associations(labels, city, approximate=recovering)
+    # A mark is a more precise observation than a caption centre. Keep
+    # common names such as "Victory Park" for the symbol solver, without
+    # feeding hundreds of namesakes to the much looser text-only fit.
+    marked = public_associations(labels, city, marked=True, approximate=recovering)
+    extra = marked
+    if not city and len(marked) > _CAPTION_NAMESAKES:
+        counts = Counter(m.box for m in marked)
+        extra = [m for m in marked if counts[m.box] <= _CAPTION_NAMESAKES]
     if recovering and minimum <= 4:
         matches = associations(labels, city, anchored=True) + extra
-        extra.extend(_local_readings(labels, matches, w, h))
+        local = _local_readings(labels, matches, w, h)
+        marked = marked + local
+        extra = extra + local
+    if marked:
+        direct = joint_markers(rgb, labels, city, minimum, extra=marked, recovering=recovering)
+        if direct and direct.result.transform.source == "landmark-symbol-consensus":
+            return direct
     if not extra:
         return None
-    direct = joint_markers(rgb, labels, city, minimum, extra=extra, recovering=recovering)
-    if direct and direct.result.transform.source == "landmark-symbol-consensus":
-        return direct
     candidate = match_places(labels, w, h, city, max(4, minimum), extra=extra, recovering=recovering)
     if not candidate:
         return None

@@ -156,6 +156,33 @@ def displaced_trials(scenes, seed, count):
             yield dict(result, trial=trial, trial_seed=seed)
 
 
+def scattered_trials(scenes, seed, repeats):
+    """Present real neighbouring names at independent, unrelated locations.
+
+    This exercises only the first, fast town lookup, including its check
+    for contradictory public landmarks. None of these layouts has a map
+    projection. A review-only guess does not constitute a false export.
+    """
+    rng = random.Random(seed)
+    for town, country, center, gain, rows, sample in scenes:
+        for trial in range(repeats):
+            labels = [
+                OcrLabel(
+                    name,
+                    rng.uniform(45, WIDTH - 45),
+                    rng.uniform(55, HEIGHT - 55),
+                    10 * len(name),
+                    19,
+                    96,
+                )
+                for _, _, name in rows
+            ]
+            fit = alignment.match_places(labels, WIDTH, HEIGHT)
+            fit = sites.check_namesakes(fit, labels, WIDTH, HEIGHT)
+            result = score(fit, town, country, center, gain, sample, "towns", "scattered")
+            yield dict(result, trial=trial, trial_seed=seed)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mixed-sites", required=True, type=Path, help="GeoNames allCountries.zip")
@@ -175,10 +202,17 @@ def main():
         help="Additional jitter trials per text layout with known identities",
     )
     parser.add_argument("--projection-seed", type=int, default=723605435)
+    parser.add_argument(
+        "--scatter-repeats",
+        type=int,
+        default=0,
+        help="Additional randomized negative trials for the initial town lookup, per scene",
+    )
+    parser.add_argument("--scatter-seed", type=int, default=21754338)
     parser.add_argument("--out", type=Path, help="Optional detailed JSON Lines report")
     args = parser.parse_args()
-    if args.count < 1 or args.projection_trials < 0:
-        parser.error("--count must be positive and --projection-trials must be nonnegative")
+    if args.count < 1 or args.projection_trials < 0 or args.scatter_repeats < 0:
+        parser.error("--count must be positive and trial counts must be nonnegative")
     scenes = list(mixed_scenes(args.seed, args.count, args.mixed_sites))
     failures = 0
     with args.out.open("w") if args.out else nullcontext() as out:
@@ -213,6 +247,16 @@ def main():
             failures += wrong
             print(
                 "Projection only, exports", exports, "/", 2 * args.projection_trials, "wrong", wrong
+            )
+        if args.scatter_repeats:
+            wrong = 0
+            for row in scattered_trials(scenes, args.scatter_seed, args.scatter_repeats):
+                wrong += row["wrong"]
+                if out:
+                    print(json.dumps(row, ensure_ascii=False), file=out)
+            failures += wrong
+            print(
+                "Scattered town placements", wrong, "wrong in", len(scenes) * args.scatter_repeats
             )
     if failures:
         raise SystemExit(f"{failures} unsafe exports")

@@ -459,6 +459,8 @@ class _PlacementSearch:
         fit = match_places(self.labels, self.w, self.h, self.city, self.minimum, street_hints=seeds)
         fit = sites.refine_dots(self.rgb, fit, self.minimum)
         fit = sites.check_namesakes(fit, self.labels, self.w, self.h)
+        if not self.printed and not self.unscaled:
+            fit = sites.confirm_symbols(self.rgb, self.labels, fit, self.city, self.minimum)
         self.prior = _best(self.prior, fit)
         if check_sites:
             fit = self._public_sites(fit)
@@ -882,6 +884,7 @@ class _PlacementSearch:
         fit = match_places(labels, self.w, self.h, self.city, max(4, self.minimum))
         fit = sites.refine_dots(self.rgb, fit, max(4, self.minimum))
         fit = sites.check_namesakes(fit, labels, self.w, self.h)
+        fit = sites.confirm_symbols(self.rgb, labels, fit, self.city, self.minimum)
         if not fit or not fit.automatic:
             return self._recover_sites(labels)
         self._observe(labels)

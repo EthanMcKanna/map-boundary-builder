@@ -145,6 +145,62 @@ def test_sparse_town_fit_must_agree_with_an_unused_station():
     assert search.decide() is None
 
 
+def test_station_can_contradict_a_triangle_even_with_a_dropped_glyph():
+    # A reader that drops ß sees "Yorckstrae" rather than "Yorckstrasse".
+    labels = [
+        OcrLabel(name, x, y, len(name) * 10, 19, 96)
+        for name, x, y in [
+            ("Yorckstrae Bahn", 361, 166.89),
+            ("Mariendorf", 371.82, 613.67),
+            ("Treptow", 724.16, 165.77),
+            ("Schoneberg", 216.77, 95.4),
+        ]
+    ]
+    triangle = alignment.match_places(labels, 960, 720)
+    assert triangle and triangle.automatic and triangle.uncertainty_px < 4
+    search = search_for(labels)
+    search._places()
+    search._recover_sites(labels)
+    assert search.decide() is None
+
+
+def test_two_fuzzy_names_do_not_confirm_a_coincidence_between_distant_towns():
+    labels = [
+        OcrLabel(name, x, y, len(name) * 10, 19, 96)
+        for name, x, y in [
+            ("Kwai Hing", 351.67, 410.63),
+            ("Tuen Mun", 430.54, 610.35),
+            ("The Pacifica", 446.91, 643.68),
+            ("Qilong", 807.08, 299.26),
+            ("Kaiping", 210.46, 170.14),
+        ]
+    ]
+    search = search_for(labels)
+    search._places()
+    search._recover_sites(labels)
+    assert search.decide() is None
+
+
+def test_independent_local_caption_can_disprove_an_exact_triangle():
+    labels = [
+        OcrLabel(name, x, y, len(name) * 10, 19, 96)
+        for name, x, y in [
+            ("Mushketove", 61.17, 141.69),
+            ("Chumakivskyi", 533.67, 244.94),
+            ("Nova Dilnytsya", 101.90, 314.11),
+            ("Lysychanske", 650.27, 476.50),
+        ]
+    ]
+    fit = alignment.match_places(labels, 960, 720)
+    assert fit and fit.automatic and fit.uncertainty_px < 4
+    assert sites._conflicting_label(fit.result, labels, 960, 720)
+    assert not sites._conflicting_label(fit.result, labels[:2] + labels[3:], 960, 720)
+    search = search_for(labels)
+    search._places()
+    search._recover_sites(labels)
+    assert search.decide() is None
+
+
 def test_four_exact_positions_disambiguate_a_station_and_a_town():
     labels = [
         OcrLabel(*row, 96)
