@@ -15,10 +15,10 @@ from time import perf_counter
 
 import cv2
 import numpy as np
-import shapely
 
 from map_boundary_builder import atlas
 from map_boundary_builder.segment import segment_image
+from tools.export_checks import preserves_topology
 
 STYLES = ("day", "night", "pastel", "same", "outline")
 EXTRAS = ("mixed", "same-mixed")
@@ -109,22 +109,8 @@ def measure(seed, count, style, rgb, truth):
     # A piece of a second outline can have almost no effect on the
     # overlap score while adding a completely unrelated export polygon.
     # Measure the actual export, including all small rings and islands.
-    def topology(mask):
-        contours, parents = cv2.findContours(
-            mask.astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE
-        )
-        if parents is None:
-            return 0, 0
-        # Ignore isolated sampling specks in the rasterized *reference*.
-        rings = [p[3] == -1 for c, p in zip(contours, parents[0]) if cv2.contourArea(c) >= 4]
-        return rings.count(True), rings.count(False)
-
-    def exported(geometry):
-        parts = shapely.get_parts(geometry)
-        return len(parts), sum(len(p.interiors) for p in parts)
-
     topology_ok = len(results) == count and all(
-        topology(truth[i]) == exported(results[j].pixel_geometry) for i, j in enumerate(order)
+        preserves_topology(truth[i], results[j].pixel_geometry) for i, j in enumerate(order)
     )
     return {
         "seed": seed,

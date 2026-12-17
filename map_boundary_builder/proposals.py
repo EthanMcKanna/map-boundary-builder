@@ -906,6 +906,16 @@ def propose(grid, hints, tolerance, *, engine=None, predict=None, allow_model=No
     if predict and hints.target_rgb is None:
         if hints.seed_point is None and native.bare_network(grid.image):
             return None
+        if (
+            hints.seed_point is None
+            and native.parcel_texture(grid.image)
+            and (allow_model is None or allow_model())
+        ):
+            from .parcels import detect
+
+            result = detect(grid, tolerance)
+            if result is not None:
+                return result
         result = _districts(grid, hints.seed_point, tolerance, allow_model)
         if result is not None:
             return result

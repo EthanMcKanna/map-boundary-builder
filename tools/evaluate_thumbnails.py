@@ -70,6 +70,7 @@ def evaluate(group, style, seed, index, side, quality, through):
         row["passed"] = bool(
             row["returned"] == row["count"]
             and row["worst_iou"] >= 0.9
+            and row["topology_ok"]
             and row["center_ok"]
             and not row["extra_holes"]
         )

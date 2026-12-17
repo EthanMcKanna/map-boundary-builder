@@ -307,6 +307,39 @@ std::optional<Tones> surface_colors(const Bytes& image, const Bytes& prior) {
     return tones(rgb, mask);
 }
 
+// At low resolution individual parcels can blend into the intervening
+// pavement. A grid still has short brightness transitions throughout
+// the frame, even where there is no paint. Skip the reader on flat maps.
+bool parcel_texture(const Bytes& image) {
+    RGB rgb(image);
+    int w = rgb.w, h = rgb.h, side = std::min(w, h);
+    if (side < 120 || side > 384 || std::max(w, h) > std::min(768, 3 * side))
+        return false;
+    py::gil_scoped_release unlock;
+    int weak = 0, strong = 0;
+    std::array<int, 16> tiles{};
+    std::vector<int> above(w);
+    for (int x = 0; x < w; ++x)
+        above[x] = Ink(rgb.at(x, 0)).value();
+    for (int y = 1; y < h; ++y) {
+        int left = Ink(rgb.at(0, y)).value();
+        int row = 4 * (4 * y / h);
+        for (int x = 1; x < w; ++x) {
+            int value = Ink(rgb.at(x, y)).value();
+            int change = std::max(std::abs(value - left), std::abs(value - above[x]));
+            above[x] = left = value;
+            if (change > 4) {
+                ++tiles[row + 4 * x / w];
+                ++weak;
+                strong += change > 8;
+            }
+        }
+    }
+    int n = (w - 1) * (h - 1);
+    return strong > .15 * n && weak > .25 * n &&
+           (weak > .35 * n || *std::min_element(tiles.begin(), tiles.end()) > .14 * n / 16);
+}
+
 // A translucent wash over two materials preserves the difference between
 // those materials up to a common attenuation. A pair of unrelated coloured
 // regions has no reason to repeat that difference outside the selection.
@@ -578,6 +611,7 @@ py::object detail_mask(const Bytes& prior, const Floats& scores, const Floats& f
 
 } // namespace
 void bind_coating(py::module_& m) {
+    m.def("parcel_texture", &parcel_texture);
     m.def("surface_colors", &surface_colors);
     m.def("shared_tint", &shared_tint);
     m.def("detail_input", &detail_input);

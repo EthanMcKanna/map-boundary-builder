@@ -22,6 +22,13 @@ def export(kind, checkpoint, path):
         input_name, output_name = "rgb", "seams"
         inputs, padding = 3, 8
         outputs = ["divider"]
+    elif kind == "parcels":
+        from tools.train_detail import Detail
+
+        model = Detail(3)
+        input_name, output_name = "rgb", "terrain"
+        inputs, padding = 3, 16
+        outputs = ["coverage", "plot", "grid"]
     elif kind == "lettering":
         from tools.train_lettering import Text
 
@@ -102,7 +109,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "kind",
-        choices=("detail", "tonal", "inclusions", "districts", "lettering", "caption", "overprint"),
+        choices=(
+            "detail",
+            "tonal",
+            "inclusions",
+            "districts",
+            "lettering",
+            "caption",
+            "overprint",
+            "parcels",
+        ),
     )
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)

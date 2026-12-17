@@ -1,0 +1,31 @@
+{
+  "architecture": "parcels-v1",
+  "artifact": {
+    "bytes": 653453,
+    "sha256": "3f7261c55702a3dae5ce88ebe752d21e9cf88d18bde30f579dcb66860fafb067"
+  },
+  "license": "MIT",
+  "onnx_input_name": "rgb",
+  "onnx_output_name": "terrain",
+  "production": {
+    "input_channels": 3,
+    "logits": [
+      "coverage",
+      "plot",
+      "grid"
+    ],
+    "spatial_multiple": 16
+  },
+  "training": {
+    "checkpoint": "010000.pt",
+    "script": "tools/train_parcels.py",
+    "source": "Procedurally generated maps only",
+    "versions": {
+      "numpy": "2.4.6",
+      "onnx": "1.22.0",
+      "opencv-python-headless": "4.10.0.84",
+      "pillow": "12.2.0",
+      "torch": "2.12.1"
+    }
+  }
+}

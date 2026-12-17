@@ -114,6 +114,10 @@ def segment_image(
         if result is None and (hints.seed_point is not None or hints.target_rgb is not None):
             result = select(grid, predict() or [], simplify_px, guided=True)
     if result is not None:
+        # A model for continuously painted surfaces can undo a traced
+        # parcel exclusion. The parcel reader already checks its interior.
+        if (result.diagnostics or {}).get("segmentation_engine") == "parcels":
+            return result
         if not explicit and hints.seed_point is None and hints.target_rgb is None:
             from .detail import refine
 

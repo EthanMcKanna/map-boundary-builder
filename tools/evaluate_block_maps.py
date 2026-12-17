@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 
 from map_boundary_builder.segment import segment_image
+from tools.export_checks import preserves_topology
 
 
 def scene(seed, style, dark, hole):
@@ -93,6 +94,9 @@ def measure(seed, style, dark, hole, image, truth, centers, radius=7):
         bool(r.mask[y - radius : y + radius, x - radius : x + radius].mean() > 0.5) != hole
         for r, (x, y) in zip(best, centers)
     )
+    topology_ok = best is not None and len(found) == len(truth) and all(
+        preserves_topology(t, r.pixel_geometry) for t, r in zip(truth, best)
+    )
     extra_holes = sum(
         max(0, cv2.connectedComponents((~r.mask).astype(np.uint8))[0] - 2 - int(hole)) for r in found
     )
@@ -106,6 +110,7 @@ def measure(seed, style, dark, hole, image, truth, centers, radius=7):
         "worst_iou": round(score(best), 4) if best else 0.0,
         "center_ok": center_ok,
         "extra_holes": extra_holes,
+        "topology_ok": topology_ok,
         "methods": [(r.diagnostics or {}).get("method", r.style) for r in found],
         "ms": round(ms, 2),
     }
@@ -130,6 +135,7 @@ def main():
                         rows.append(row)
             clean = sum(
                 r["expected"] == r["returned"]
+                and r["topology_ok"]
                 and r["center_ok"]
                 and r["worst_iou"] >= 0.90
                 and not r["extra_holes"]
@@ -142,6 +148,8 @@ def main():
                 sum(r["expected"] == r["returned"] for r in rows),
                 "center",
                 sum(r["center_ok"] for r in rows),
+                "export topology",
+                sum(r["topology_ok"] for r in rows),
                 "no extra holes",
                 sum(not r["extra_holes"] for r in rows),
                 "all and IoU >= .90",
