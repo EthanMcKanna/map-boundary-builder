@@ -27,6 +27,7 @@ public branch village creek river lake springs apartments hospital heights bus
 transit university senior service zone pickup shopping golf plaza recreation
 police garden gardens supercenter office hotel apartments road street avenue
 express complex center general towers inn court regional main square united
+legend mapkey scale nottoscale mapnottoscale
 """.split())
 
 

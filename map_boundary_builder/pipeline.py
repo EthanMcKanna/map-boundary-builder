@@ -399,6 +399,7 @@ class _PlacementSearch:
         # Keep tentative readings out of camera selection and road search.
         self.caption_review: Placement | None = None
         self.contrast_labels = ()
+        self.site_cache = {}
         self.captions: lettering.Scan | None = None
         self.roads: GeoreferenceResult | None = None
 
@@ -474,7 +475,7 @@ class _PlacementSearch:
         if len(self.labels) >= max(4, self.minimum) and not (
             fit and fit.automatic and fit.uncertainty_px < 0.01 * self.short
         ):
-            public = sites.public_fit(self.rgb, self.labels, self.city, self.minimum)
+            public = self._fit_sites(self.labels)
             fit = _best(fit, public)
             # An OCR error can turn a station into the similarly named
             # town next door. Before accepting a loose, sparse placement,
@@ -487,9 +488,7 @@ class _PlacementSearch:
                 and len(self.labels) <= 80
                 and not (self.printed or self.unscaled)
             ):
-                alternative = sites.public_fit(
-                    self.rgb, self.labels, self.city, self.minimum, recovering=True
-                )
+                alternative = self._fit_sites(self.labels, recovering=True)
                 fit = _best(fit, alternative)
         self.prior = _best(self.prior, fit)
         return fit
@@ -803,7 +802,7 @@ class _PlacementSearch:
             more = marker_labels(self.rgb, self.labels, needed)
             if more:
                 labels = merge_labels(self.labels, more)
-                fit = sites.joint_markers(self.rgb, labels, self.city, needed, recovering=True)
+                fit = self._fit_markers(labels, needed)
                 if fit:
                     self._observe(labels)
                     self.prior = fit
@@ -835,10 +834,20 @@ class _PlacementSearch:
         self.prior = fit
         return fit
 
+    def _fit_sites(self, labels, *, recovering=False):
+        return sites.public_fit(
+            self.rgb, labels, self.city, self.minimum, recovering=recovering, site_cache=self.site_cache
+        )
+
+    def _fit_markers(self, labels, needed):
+        return sites.joint_markers(
+            self.rgb, labels, self.city, needed, recovering=True, site_cache=self.site_cache
+        )
+
     def _recover_sites(self, labels):
         if self.unscaled or self.printed or len(labels) > 80:
             return None
-        fit = sites.public_fit(self.rgb, labels, self.city, self.minimum, recovering=True)
+        fit = self._fit_sites(labels, recovering=True)
         if sites.reviewable_captions(fit, self.short):
             self.caption_review = _best(self.caption_review, fit)
         if (
@@ -960,7 +969,7 @@ class _PlacementSearch:
                 # The centres of these crops were inferred from disks.
                 # They cannot serve as independent text-only evidence.
                 labels = merge_labels(base, words)
-                fit = sites.joint_markers(self.rgb, labels, self.city, needed, recovering=True)
+                fit = self._fit_markers(labels, needed)
                 if fit:
                     self._observe(labels)
                     self.prior = fit
@@ -982,7 +991,7 @@ class _PlacementSearch:
             return None
         fit = self._recover_sites(labels)
         if not fit:
-            fit = sites.joint_markers(self.rgb, labels, self.city, needed, recovering=True)
+            fit = self._fit_markers(labels, needed)
             if fit:
                 self._observe(labels)
                 self.prior = fit

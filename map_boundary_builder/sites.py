@@ -19,6 +19,7 @@ from .alignment import (
     Association,
     _contradicted,
     _hint,
+    _line_votes,
     _misplaced_neighbors,
     _named_center,
     associations,
@@ -286,6 +287,9 @@ def _fit(name, matches, w, h, minimum, pinned, *, marker_size=0.0):
     # hall) can form a plausible triangle in an unrelated city.
     if not pinned:
         minimum = max(4, minimum)
+        # The reader retains both a stacked phrase and the words making
+        # it up. They can compete for a name but describe one location.
+        matches = _line_votes(matches)
     short = min(w, h)
     radius = max(5, short * (0.013 if pinned else 0.049))
 
@@ -588,7 +592,9 @@ def _omitted_names(labels):
             yield Association(i, label, name, u, v, kind, 0.48, False, region)
 
 
-def joint_markers(rgb, labels, city, minimum, *, extra=None, recovering=False, villages=False):
+def joint_markers(
+    rgb, labels, city, minimum, *, extra=None, recovering=False, villages=False, site_cache=None
+):
     """Register symbols with no prior guess about location or text offsets.
 
     Town, district and landmark names constrain the same projection. Keep
@@ -596,7 +602,9 @@ def joint_markers(rgb, labels, city, minimum, *, extra=None, recovering=False, v
     """
     needed = max(4, minimum)
     if extra is None:
-        extra = public_associations(labels, city, marked=True, approximate=recovering)
+        extra = public_associations(
+            labels, city, marked=True, approximate=recovering, site_cache=site_cache
+        )
     # With the village index in play there are many short namesakes.
     # Require five precisely positioned symbols with exact readings.
     matches = (
@@ -858,7 +866,41 @@ def refine_dots(rgb, prior, minimum, *, alternatives=()):
     return prior
 
 
-def public_associations(labels, city=None, *, marked=False, approximate=False):
+def _site_records(terms, approximate, limit, cache):
+    """Share name searches across readings of one image.
+
+    A different crop can move every box or change the order of the
+    captions. Reuse only the index rows and bind them to the current
+    observations on every pass, including when one spelling occurs twice.
+    """
+    groups = {}
+    missing = []
+    for token in terms:
+        key = token, approximate, limit
+        if cache is not None and key in cache:
+            groups[token] = cache[key]
+        else:
+            groups[token] = []
+            missing.append(token)
+    if missing:
+        # One extra result distinguishes an ambiguous chain from a full
+        # but usable set of namesakes. Preserve the native index order.
+        records = table("public_sites").lookup(
+            missing, approximate, approximate, max_hits=limit + 1
+        )
+        for i, token, name, lon, lat, _, region, _, cost in records:
+            if cost and (len(token) < 7 or len(missing[i]) < 6):
+                continue
+            groups[missing[i]].append((name, lon, lat, region, cost))
+        if cache is not None:
+            for token in missing:
+                values = groups[token]
+                if len(cache) < 512 and len(values) <= _CAPTION_NAMESAKES:
+                    cache[token, approximate, limit] = values
+    return groups
+
+
+def public_associations(labels, city=None, *, marked=False, approximate=False, site_cache=None):
     """Look up public landmark names, including non-Latin spellings.
 
     Several parks or hospitals can share a name. Never choose a namesake by
@@ -879,18 +921,10 @@ def public_associations(labels, city=None, *, marked=False, approximate=False):
     centers = _hint(city)
     if city and not centers:
         return []
-    # Ask for one more than the allowed number of namesakes, so a
-    # truncated result cannot turn a worldwide chain into a local name.
     limit = 500 if centers else 256 if marked and len(terms) <= 24 else _CAPTION_NAMESAKES
-    keys = list(terms)
-    records = table("public_sites").lookup(keys, approximate, approximate, max_hits=limit + 1)
-    groups = defaultdict(list)
-    for i, token, name, lon, lat, _, region, _, cost in records:
-        if cost and (len(token) < 7 or len(keys[i]) < 6):
-            continue
-        groups[i].append((name, lon, lat, region, cost))
+    groups = _site_records(terms, approximate, limit, site_cache)
     hits = []
-    for j, group in groups.items():
+    for token, group in groups.items():
         if len(group) > limit:
             continue
         for name, lon, lat, region, cost in group:
@@ -898,7 +932,7 @@ def public_associations(labels, city=None, *, marked=False, approximate=False):
                 x, y = lonlat_to_mercator(lon, lat)
                 if not any(hypot(x - u, y - v) <= 75000 for u, v in centers):
                     continue
-            for i in terms[keys[j]][:2]:
+            for i in terms[token][:2]:
                 label = labels[i]
                 hits.append(
                     Association(
@@ -1147,13 +1181,15 @@ def reviewable_captions(fit, short):
     )
 
 
-def public_fit(rgb, labels, city=None, minimum=3, *, recovering=False):
+def public_fit(rgb, labels, city=None, minimum=3, *, recovering=False, site_cache=None):
     """A fallback for maps outside the regional point and street extracts."""
     h, w = rgb.shape[:2]
     # A mark is a more precise observation than a caption centre. Keep
     # common names such as "Victory Park" for the symbol solver, without
     # feeding hundreds of namesakes to the much looser text-only fit.
-    marked = public_associations(labels, city, marked=True, approximate=recovering)
+    marked = public_associations(
+        labels, city, marked=True, approximate=recovering, site_cache=site_cache
+    )
     extra = marked
     if not city and len(marked) > _CAPTION_NAMESAKES:
         counts = Counter(m.box for m in marked)

@@ -6,10 +6,77 @@ import cv2
 import numpy as np
 import pytest
 
-from map_boundary_builder import alignment, atlas, reader, sites
+from map_boundary_builder import alignment, atlas, landmarks, reader, sites
 from map_boundary_builder.georef_transform import lonlat_to_mercator
 from map_boundary_builder.records import OcrLabel
 from tools.evaluate_traffic import cases
+
+
+def test_cartographic_notes_are_not_landmarks(monkeypatch):
+    labels = [
+        OcrLabel(text, 120, 100 + 20 * i, 50, 16, 98)
+        for i, text in enumerate(("Map not to scale", "ścale", "Legend", "Scale House"))
+    ]
+    monkeypatch.setattr(landmarks, "grouped", lambda keys, streets: keys)
+    assert landmarks.lookup(labels) == {"scalehouse": [3]}
+
+
+def test_regional_fit_counts_a_stacked_landmark_once(monkeypatch):
+    labels = [
+        OcrLabel("Memorial", 85, 100, 68, 14, 95),
+        OcrLabel("Memorial Elementary", 85, 108, 82, 30, 95),
+        OcrLabel("Memorial", 490, 100, 68, 14, 95),
+        OcrLabel("Valley Mall", 385, 360, 98, 14, 95),
+    ]
+    matches = [
+        alignment.Association(i, label, label.text, -97, 32, "poi", 1, True)
+        for i, label in enumerate(labels)
+    ]
+    votes = []
+
+    def record(rows, *args, **kwargs):
+        votes.extend(m.box if m.vote_id is None else m.vote_id for m in rows)
+        return []
+
+    monkeypatch.setattr(sites, "solve", record)
+    assert sites._fit("Region", matches, 600, 410, 3, False) is None
+    assert votes[0] == votes[1] and len(set(votes)) == 3
+
+
+def test_site_records_reuse_spellings_but_rebind_observations(monkeypatch):
+    calls = []
+
+    class Index:
+        def lookup(self, words, fuzzy, anchored, *, max_hits):
+            calls.append((words, fuzzy, max_hits))
+            assert anchored == fuzzy
+            return [
+                (i, word, word.title(), 1, 2, 3, "GB", "station", 0)
+                for i, word in enumerate(words)
+                if word != "unreadable"
+            ]
+
+    monkeypatch.setattr(sites, "table", lambda name: Index())
+    cache = {}
+
+    def read(words, *, marked=True, approximate=True, memo=cache):
+        labels = [OcrLabel(word, 77 * i, 90, 60, 17, 98) for i, word in enumerate(words)]
+        hits = sites.public_associations(
+            labels, marked=marked, approximate=approximate, site_cache=memo
+        )
+        assert all(hit.label is labels[hit.box] for hit in hits)
+        return [(hit.name, hit.box) for hit in hits]
+
+    read(["Larchfield", "Unreadable", "Southbank"])
+    words = ["Southbank", "Newmill", "Unreadable", "Larchfield", "Southbank"]
+    assert read(words) == [("Southbank", 0), ("Southbank", 4), ("Newmill", 1), ("Larchfield", 3)]
+    assert calls[-1] == (["newmill"], True, 257)
+    assert read(words) == read(words, memo={})
+    assert len(calls) == 3 and len(calls[-1][0]) == 4
+    read(words, approximate=False)
+    assert not calls[-1][1] and len(calls[-1][0]) == 4
+    read(words, marked=False)
+    assert calls[-1][2] == 25 and len(calls[-1][0]) == 4
 
 
 def test_traffic_geometry_confirms_the_venue_caption():
