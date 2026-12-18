@@ -57,6 +57,10 @@ def test_terrain_can_be_more_common_than_the_gray_wash():
         ("red", 2213378482, True),
         ("blue", 2213378510, True),
         ("blue", 864315016, False),
+        ("red", 862994103, False),  # a compressed point and a flat end under the same label
+        ("red", 4199674712, False),  # only a faint wash still marks the cut
+        ("blue", 1176283268, True),
+        ("blue", 5188581, False),
         ("graphite", 2213378905, True),
         ("graphite", 869247821, False),  # a faint outline around a dark region
     ],
@@ -66,6 +70,18 @@ def test_follow_the_paint_across_parks_roads_and_captions(style, seed, tilted):
         result = score(image, truth)
         assert result["one_shot"] and result["export_ok"]
         assert result["passed"], result
+
+
+def test_transition_without_a_stroke_keeps_the_measured_curve():
+    import cv2
+
+    image = np.full((440, 600, 3), 247, np.uint8)
+    cv2.ellipse(image, (290, 220), (198, 137), 16, 0, 360, (155, 88, 245), -1)
+    points = cv2.findContours(
+        np.uint8(image[:, :, 1] < 150), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )[0][0].reshape(-1, 2)
+    shell = np.vstack([points, points[:1]]).tolist()
+    assert proposals.native.outline(image, shell, [], False, allow_transition=True) is None
 
 
 @pytest.mark.parametrize("thickness", [1, 2])

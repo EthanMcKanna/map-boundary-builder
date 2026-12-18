@@ -95,7 +95,7 @@ def vectorize(mask, tolerance, *, labels=None):
     return geom
 
 
-def _refine_outline(grid, mask, geometry, *, allow_tonal=False):
+def _refine_outline(grid, mask, geometry, *, allow_tonal=False, allow_transition=False):
     """Measure the visible stroke in the source pixels, including thin oblique edges."""
     x, y, right, bottom = grid.window
     if (
@@ -114,7 +114,9 @@ def _refine_outline(grid, mask, geometry, *, allow_tonal=False):
 
     holes = list(body.interiors)
     probes = [local(ring) for ring in holes] if len(holes) <= 32 else []
-    fit = native.outline(grid.source, local(body.exterior), probes, allow_tonal, corner_endpoints)
+    fit = native.outline(
+        grid.source, local(body.exterior), probes, allow_tonal, corner_endpoints, allow_transition
+    )
     if fit is None:
         return mask, geometry, None
     vertices, support, traced = fit
@@ -322,6 +324,9 @@ class Proposal:
                 grid,
                 mask,
                 geometry,
+                # A step can be a divider between touching districts.
+                # Use it as the outside edge only on an isolated fill.
+                allow_transition=single and self.method == "fill",
                 allow_tonal=(inferred is not None and self.method != "bordered")
                 or (
                     single

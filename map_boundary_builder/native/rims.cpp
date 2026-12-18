@@ -946,6 +946,9 @@ struct RimFit {
     Outline& best;
     bool estimated_surface;
     const Ring& guide;
+    // A JPEG can erase the centre peak of a stroke. In that case the
+    // two sides must still meet at a consistent, narrow colour step.
+    bool transition = false;
     // A street can be stronger than the perimeter, especially in a
     // monochrome image. Penalize a shortcut only if it is appreciably
     // farther than the normal uncertainty on the underlying surface.
@@ -972,10 +975,19 @@ struct RimFit {
             double peak = ridge.level(p);
             double left = ridge.level(p + delta), right = ridge.level(p - delta);
             gradient += std::clamp(winding * (left - right) / 32., -1., 1.);
+            if (transition) {
+                P fine = direction(scan, j, span) * (3.3 * winding);
+                double jump = (ridge.level(p + fine) - ridge.level(p - fine)) / (high - low);
+                hits += winding * (left - right) > .48 * (high - low) && jump > .47;
+                total += std::clamp(jump, 0., 1.);
+                continue;
+            }
             hits += peak > low + .38 * (high - low) && peak - std::max(left, right) > .2 * (high - low);
             total += std::clamp((peak - low) / (high - low), 0., 1.);
         }
         double coverage = double(hits) / scan.size();
+        if (transition && (coverage < .74 || gradient < .76 * scan.size() || poly.size() > 26))
+            return;
         if (coverage <= .64 &&
             !(estimated_surface && side <= 384 && coverage >= .29 && gradient > .65 * scan.size()))
             return;
@@ -1370,7 +1382,7 @@ struct Turn {
     }
 
     Ring resolve(const Ring& ring, const RGB& rgb, double side, const float* result,
-                 const Profile* profile) const {
+                 const Profile* profile, const Pigment* wash) const {
         // Each side has a distribution along the bisector. The first
         // two bins mean the rays do not describe a corner here. Local
         // mass around each peak measures ambiguity independently.
@@ -1409,6 +1421,23 @@ struct Turn {
                      (edges > 1 || std::max(left, right) > .03 * side) &&
                      std::min(offset[0], offset[1]) < .004 * side &&
                      std::max(offset[0], offset[1]) < .007 * side;
+        // On a colour transition the two endpoints may independently
+        // agree on a flat edge even when the patch also admits a point.
+        // Check the proposed cut against the underlying wash.
+        if (wash && !edges && point < .35 && rejected < .28 && confidence > .50 &&
+            std::min(offset[0], offset[1]) > .018 * side &&
+            std::abs(offset[0] - offset[1]) < .009 * side) {
+            P a = x + u * offset[0], b = x + v * offset[1];
+            double sum = 0;
+            P delta = axis * std::clamp(.011 * side, 3.5, 8.);
+            for (int i = 1; i <= 13; ++i) {
+                P p = a + (b - a) * (double(i) / 14);
+                double jump = wash->sample(rgb, p + delta) - wash->sample(rgb, p - delta);
+                sum += jump;
+            }
+            if (sum / 13 > .30)
+                distinct = true;
+        }
         if (!distinct && !sharp && (rejected > .27 || confidence < .67))
             return {};
         if (point > .6 || sharp) {
@@ -1472,7 +1501,7 @@ struct TurnScan {
     double side, winding = 0, base = 0, gain = 0, bare = 0;
     bool night = false;
     bool ink(P p) const { return ridge.level(p) > base + .43 * gain; }
-    bool measure(const Ring& poly) {
+    bool measure(const Ring& poly, bool transition = false) {
         winding = signed_area(poly) > 0 ? 1. : -1.;
         std::vector<double> top, fill, background, paper;
         auto samples = uniform(poly, std::max(1., side / 270));
@@ -1489,6 +1518,10 @@ struct TurnScan {
         base = median(fill);
         gain = median(top) - base;
         bare = median(paper);
+        // The patch reader needs the visible surface levels even when
+        // there is no measurable peak. Do not infer a stroke from these.
+        if (transition && base - bare > 30)
+            gain = std::max(22., .48 * (base - bare));
         if (gain < 16)
             return false;
         night = median(background) < 128;
@@ -1646,7 +1679,7 @@ struct TurnScan {
     }
 };
 
-void corners(const RGB& rgb, Outline& best, const py::object& reader) {
+void corners(const RGB& rgb, Outline& best, const py::object& reader, bool transition = false) {
     auto& poly = best.polygon;
     if (poly.size() < 5 || poly.size() > 49 || best.coverage < .79)
         return;
@@ -1667,9 +1700,9 @@ void corners(const RGB& rgb, Outline& best, const py::object& reader) {
     if (poly.size() < 5 || poly.size() > 49)
         return;
     TurnScan scan{ridge, side};
-    if (!scan.measure(poly))
+    if (!scan.measure(poly, transition))
         return;
-    bool changed = scan.complete(poly);
+    bool changed = !transition && scan.complete(poly);
     if (reader.is_none() || (changed && !scan.measure(poly)) || scan.base - scan.bare < 10)
         return;
     // For partial evidence, batch both sides of the remaining breaks.
@@ -1702,7 +1735,7 @@ void corners(const RGB& rgb, Outline& best, const py::object& reader) {
     }
     for (int k = 0; k < batch; ++k) {
         auto result = turns[k].resolve(poly, rgb, side, answers.data() + 2 * k * Turn::bins,
-                                       measured ? &profile : nullptr);
+                                       measured ? &profile : nullptr, transition ? &best.ink : nullptr);
         if (!result.empty()) {
             poly = std::move(result);
             break;
@@ -1924,7 +1957,150 @@ py::object band(const Bytes& image, const Ring& shell, int polarity, const py::o
     return py::make_tuple(best.polygon, best.coverage, best.step);
 }
 
-bool prefer_ridge(const RGB& rgb, const Ring& shell, const Outline& first, const Outline& second) {
+// JPEG chroma subsampling can move the apparent half-step outside
+// the line. Use the green and luminance channel of the hairline model
+// to measure the actual stroke centre, independently of the colour.
+// Flat tints without a distinct peak retain their original contour.
+std::optional<double> stroke_offset(const RGB& rgb, const Ring& points, double winding) {
+    constexpr std::array<double, 11> positions{-4., 0., .5, 1., 1.5, 2., 2.5, 3., 3.5, 4., 7.};
+    std::array<std::vector<double>, positions.size()> samples;
+    for (int j = 0; j < int(points.size()); j += std::max(1, int(points.size() / 200))) {
+        auto ray = direction(points, j, 4) * winding;
+        for (size_t i = 0; i < positions.size(); ++i)
+            samples[i].push_back(Hairline::read(rgb, points[j] + ray * positions[i])[1]);
+    }
+    double outside = median(samples.front()), inside = median(samples.back());
+    double peak = 0, offset = 0;
+    for (size_t i = 1; i + 1 < positions.size(); ++i) {
+        double level = median(samples[i]);
+        double strength =
+            std::max(level - std::max(outside, inside), std::min(outside, inside) - level);
+        if (strength > peak) {
+            peak = strength;
+            offset = positions[i];
+        }
+    }
+    if (peak < 10 || offset >= 4.)
+        return {};
+    return offset;
+}
+
+// A strongly tinted interior still gives an oriented edge when the
+// border itself is too thin for either ridge detector. Estimate the
+// ink from the two sides of the provisional boundary. Keep only the
+// channel difference with the strongest consistent step, so light and
+// dark streets crossing the boundary largely cancel.
+Outline trace_transition(const RGB& rgb, const Ring& shell) {
+    if (!valid_shell(rgb, shell))
+        return {};
+    double side = std::min(rgb.w, rgb.h);
+    double area = signed_area(shell);
+    if (std::abs(area) < .055 * rgb.w * rgb.h || side < 240)
+        return {};
+    auto guide = simplify(shell, .007 * side);
+    if (guide.size() < 4 || guide.size() > 65)
+        return {};
+    double spacing = std::max(1., side / 1280.);
+    int radius = std::clamp(int(.012 * side), 5, 27);
+    int span = std::max(3, int(radius / spacing));
+    auto path = uniform(guide, spacing);
+    if (path.size() < size_t(4 * span) || path.size() > 10400)
+        return {};
+    double winding = area > 0 ? 1. : -1.;
+    std::array<std::vector<double>, 3> in, out;
+    for (int i = 0; i < int(path.size()); i += std::max(1, int(path.size() / 200))) {
+        auto d = direction(path, i, span) * (radius * winding);
+        auto a = path[i] + d, b = path[i] - d;
+        auto inside = rgb.bilinear(a[0], a[1]), outside = rgb.bilinear(b[0], b[1]);
+        for (int j = 0; j < 3; j++) {
+            int k = (j + 1) % 3;
+            in[j].push_back(double(inside[j]) - inside[k]);
+            out[j].push_back(double(outside[j]) - outside[k]);
+        }
+    }
+    double low = 0, high = 0;
+    int a = 0, b = 0;
+    for (int j = 0; j < 3; j++) {
+        double v = median(in[j]), base = median(out[j]);
+        if (std::abs(v - base) > high - low) {
+            a = v > base ? j : (j + 1) % 3;
+            b = v > base ? (j + 1) % 3 : j;
+            high = v > base ? v : -v;
+            low = v > base ? base : -base;
+        }
+    }
+    if (high - low < 39 || high < 32)
+        return {};
+    Ridge ridge{rgb, 1, .5 * (low + high), a, b};
+    auto crossings = [&](const Ring& p, double sign, Ring* normals, double shift) {
+        // Interpolate the half-level crossing, then check the colour
+        // shift a few pixels either side. A nearby road can interrupt
+        // the fill or produce another transition farther down the ray.
+        Ring pts;
+        pts.reserve(p.size());
+        for (int i = 0; i < int(p.size()); i++) {
+            auto dir = direction(p, i, span) * sign;
+            double prev = ridge.level(p[i] - dir * radius);
+            double best = 0;
+            P sample{};
+            for (int k = 1 - radius; k <= radius; k++) {
+                double val = ridge.level(p[i] + dir * k);
+                if (prev < ridge.threshold && val >= ridge.threshold) {
+                    double off = k - (val - ridge.threshold) / (val - prev);
+                    P q = p[i] + dir * off;
+                    double jump =
+                        (ridge.level(q + dir * 2.4) - ridge.level(q - dir * 2.4)) / (high - low);
+                    double merit = std::min(jump, 1.) - .2 * std::abs(off) / radius;
+                    if (jump > .49 && merit > best) {
+                        sample = q + dir * shift;
+                        best = merit;
+                    }
+                }
+                prev = val;
+            }
+            if (best > 0) {
+                pts.push_back(sample);
+                if (normals)
+                    normals->push_back(dir);
+            }
+        }
+        return pts;
+    };
+    Ring rays;
+    rays.reserve(path.size());
+    Ring points = crossings(path, winding, &rays, 0);
+    if (points.size() < .64 * path.size())
+        return {};
+    // Correct the colour edge for the offset of the visible stroke.
+    auto measured = stroke_offset(rgb, points, winding);
+    if (!measured)
+        return {};
+    double offset = *measured;
+    if (offset > 0)
+        for (size_t j = 0; j < points.size(); ++j)
+            points[j] = points[j] + rays[j] * offset;
+    Outline best;
+    Pigment ink{a, b, float(low), float(1. / (high - low))};
+    RimFit fit{ridge,       low, high, side, spacing, radius, span,
+               path.size(), ink, best, true, guide,   true};
+    fit.solve(points, spacing);
+    if (!best.polygon.empty()) {
+        auto aligned = uniform(best.polygon, spacing);
+        auto pix = crossings(aligned, signed_area(best.polygon) > 0 ? 1. : -1., nullptr, offset);
+        if (pix.size() >= .72 * aligned.size())
+            fit.solve(pix, spacing);
+    }
+    if (best.polygon.empty() || best.coverage < .80 || best.step < .80)
+        return {};
+    // Leave an already simple, close trace alone. Replacing a smooth
+    // bend with a few tangents can change an otherwise clean arc.
+    if (shell.size() < 3 * best.polygon.size() && deviation(guide, best.polygon, side) < .014)
+        return {};
+    return best;
+}
+
+bool prefer_ridge(const RGB& rgb, const Ring& shell, const Outline& first, Outline& second,
+                  const py::object& reader, bool& adjusted) {
     if (second.coverage <= .80)
         return false;
     bool coarse = first.polygon.size() > 28 && first.coverage < .93 &&
@@ -1948,31 +2124,49 @@ bool prefer_ridge(const RGB& rgb, const Ring& shell, const Outline& first, const
     double next = gap(second.polygon);
     if (!strong)
         return next < .046;
-    if (next < .027 || deviation(first.polygon, second.polygon, side) < .022)
+    if (next < .027)
         return true;
     double prev = gap(first.polygon);
-    return !(prev < .042 && prev + .017 < next);
+    if (prev >= .042 || prev + .017 >= next)
+        return true;
+    if (deviation(first.polygon, second.polygon, side) >= .022)
+        return false;
+    // A truncated corner can have both endpoints on two lines that
+    // extend well beyond it. Check the other direction as well. Give
+    // the line fit a chance to locate a short edge behind the caption.
+    if (deviation(second.polygon, first.polygon, side) < .022)
+        return true;
+    corners(rgb, second, reader);
+    adjusted = gap(second.polygon) <= prev + .017 ||
+               std::max(deviation(first.polygon, second.polygon, side),
+                        deviation(second.polygon, first.polygon, side)) < .022;
+    return adjusted;
 }
 
 py::object outline(const Bytes& image, const Ring& shell, const std::vector<Ring>& holes, bool tonal,
-                   const py::object& reader) {
+                   const py::object& reader, bool allow_transition) {
     RGB src(image);
     Outline best;
     std::vector<std::pair<size_t, Ring>> traced;
     {
         py::gil_scoped_release unlock;
+        bool adjusted = false;
         best = recover(src, shell, tonal);
         bool strong = best.coverage > .965 && best.ink.a < 3 && best.polygon.size() <= 28;
         if (!strong && (tonal || !best.polygon.empty())) {
             auto ridge = trace_rim(src, shell, tonal);
-            if (prefer_ridge(src, shell, best, ridge))
+            if (prefer_ridge(src, shell, best, ridge, reader, adjusted))
                 best = std::move(ridge);
         }
         if (tonal && best.polygon.empty())
             best = trace_hairline(src, shell);
-        if (best.ink.a < 3 || best.step > .4)
+        bool transition = best.polygon.empty();
+        if (transition && allow_transition) {
+            best = trace_transition(src, shell);
+            corners(src, best, reader, true);
+        } else if (!transition && !adjusted && (best.ink.a < 3 || best.step > .4))
             corners(src, best, reader);
-        if (!best.polygon.empty() && best.ink.a < 3 && holes.size() <= 32) {
+        if (!transition && best.ink.a < 3 && holes.size() <= 32) {
             for (size_t i = 0; i < holes.size(); ++i) {
                 auto fit = recover(src, holes[i], false, best.ink);
                 if (!fit.polygon.empty())
@@ -1992,6 +2186,6 @@ void bind_rims(py::module_& m) {
     m.def("band", &band, py::arg("image"), py::arg("shell"), py::arg("polarity"),
           py::arg("reader") = py::none());
     m.def("outline", &outline, py::arg("image"), py::arg("shell"), py::arg("holes"), py::arg("tonal"),
-          py::arg("reader") = py::none());
+          py::arg("reader") = py::none(), py::arg("allow_transition") = false);
 }
 } // namespace boundary

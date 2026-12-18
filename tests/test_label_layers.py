@@ -24,6 +24,7 @@ from tools.evaluate_thumbnails import evaluate as thumbnail
         ("separate", "outline", 2040498023, 14, 160),
         ("adjacent", "mono", 1615118524, 0, 192),
         ("adjacent", "mono", 1065323648, 4, 160),
+        ("crossing", "straight", 506885797, 3, 240),
         ("crossing", "side-roads", 1607338769, 30, 192),
         ("crossing", "curved-side-roads", 88860192, 18, 240),
         ("crossing", "curved-side-roads", 231451595, 26, 288),
@@ -33,6 +34,20 @@ def test_downsampling_preserves_choices_and_centres(group, style, seed, index, s
     for through in [True, False] if group == "crossing" else [False]:
         row = thumbnail(group, style, seed, index, side, 0, through)
         assert row["passed"], row
+
+
+@pytest.mark.parametrize(
+    "group,style,seed,index,side",
+    [
+        ("adjacent", "mono", 1989056705, 7, 320),
+        ("adjacent", "mono", 1507003839, 13, 240),
+        ("crossing", "straight", 2005020795, 7, 320),
+        ("crossing", "side-roads", 937741088, 116, 288),
+    ],
+)
+def test_compressed_divider_is_not_the_outer_edge(group, style, seed, index, side):
+    row = thumbnail(group, style, seed, index, side, 66, False)
+    assert row["passed"], row
 
 
 @pytest.mark.parametrize(
