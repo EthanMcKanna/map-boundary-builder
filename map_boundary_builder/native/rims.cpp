@@ -2129,6 +2129,13 @@ bool prefer_ridge(const RGB& rgb, const Ring& shell, const Outline& first, Outli
     double prev = gap(first.polygon);
     if (prev >= .042 || prev + .017 >= next)
         return true;
+    // A road badge can add several turns supported by its own bright
+    // lettering. Accept a simpler trace when it has stronger support,
+    // keeps its corners near the first fit and follows the surface step.
+    if (second.coverage > first.coverage && second.coverage > .96 && second.step > .96 &&
+        first.polygon.size() >= second.polygon.size() + 4 &&
+        deviation(second.polygon, first.polygon, side) < .016)
+        return true;
     if (deviation(first.polygon, second.polygon, side) >= .022)
         return false;
     // A truncated corner can have both endpoints on two lines that

@@ -344,9 +344,20 @@ Scene::Scene(RGB src) : rgb(src), w(src.w), h(src.h), shorter(std::min(w, h)), n
     // many near-white peaks at the expense of the separated paint cores.
     // Reserve distinct chromatic modes even when none is a dominant bin.
     auto clear = [&](Ink c) { return c.chroma() >= 34 && c.delta(background) >= 32; };
+    auto same_hue = [](Ink z, Ink c) {
+        int dot = z.u() * c.u() + z.v() * c.v();
+        int cross = z.u() * c.v() - z.v() * c.u();
+        return dot > 0 && std::abs(cross) < .52 * dot;
+    };
+    // Multiple brightness levels of one ink still occupy just one slot.
+    std::array<Ink, 6> distinct;
     int count = 0;
-    for (size_t i = 0; i < std::min(size_t(6), modes.size()); ++i)
-        count += clear(modes[i].color);
+    for (size_t i = 0; i < std::min(distinct.size(), modes.size()); ++i) {
+        Ink c = modes[i].color;
+        if (clear(c) && std::none_of(distinct.begin(), distinct.begin() + count,
+                                     [&](Ink z) { return same_hue(z, c); }))
+            distinct[count++] = c;
+    }
     if (count < 3 || largest < .12 * n) {
         auto weight = [&](const Bin& b) {
             auto color = b.average();
@@ -359,15 +370,8 @@ Scene::Scene(RGB src) : rgb(src), w(src.w), h(src.h), shorter(std::min(w, h)), n
             auto c = b.average();
             if (!clear(c) || b.total < .001 * n || b.edge > .14 * b.total)
                 return;
-            auto close = [&](const Mode& m) {
-                auto z = m.color;
-                if (!clear(z))
-                    return false;
-                int dot = z.u() * c.u() + z.v() * c.v();
-                int cross = z.u() * c.v() - z.v() * c.u();
-                return dot > 0 && std::abs(cross) < .52 * dot;
-            };
-            if (std::any_of(accents.begin(), accents.end(), close))
+            if (std::any_of(accents.begin(), accents.end(),
+                            [&](const Mode& m) { return same_hue(m.color, c); }))
                 return;
             accents.push_back({c, b.total, b.edge});
         };

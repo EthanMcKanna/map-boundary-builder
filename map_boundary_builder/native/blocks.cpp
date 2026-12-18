@@ -284,6 +284,14 @@ std::vector<Candidate> shaded_blocks(const Scene& s, const Paint& paint, const M
     Mask envelope = interpolate_blocks(s, paint, raw, span, color);
     bool balanced = !envelope.empty();
     if (!balanced) {
+        // Fragmented cores underestimate the grid spacing. Estimate
+        // the mean width from the ink per tile, corrected by the
+        // fraction of ink represented by those cores. Bound the
+        // correction so larger openings survive.
+        if (sizes.size() >= 500 && support < .62 * strong && span < 12) {
+            double pitch = total / std::sqrt(double(support) * sizes.size());
+            span = std::clamp(int(std::round(pitch)), span, std::min(12, 3 * span));
+        }
         int gap = std::clamp((span * 4 + 4) / 5, 3, 16);
         envelope = close_gaps(smooth(raw, s.w, s.h, 1, .44), s.w, s.h, gap);
         envelope = smooth(envelope, s.w, s.h, std::max(2, span / 3));
@@ -324,7 +332,7 @@ std::vector<Candidate> shaded_blocks(const Scene& s, const Paint& paint, const M
         // and hundreds of separate parcels remain visible.
         int gaps = r.area - cores;
         int separation = paint.sign * (gap_light - gaps * paint.ink.value());
-        bool fine_grid = sizes.size() >= 500 && support > .75 * strong && separation < -9 * gaps;
+        bool fine_grid = sizes.size() >= 500 && 3 * support > 2 * strong && separation < -9 * gaps;
         if ((density > .80f && 3 * support < 2 * strong) ||
             (density > .90f && 8 * support < 7 * strong && !fine_grid))
             continue;

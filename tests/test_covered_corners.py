@@ -72,6 +72,14 @@ def test_follow_the_paint_across_parks_roads_and_captions(style, seed, tilted):
         assert result["passed"], result
 
 
+@pytest.mark.parametrize("seed", [1176283149, 1176283166])
+def test_a_weak_parcel_grid_cannot_cut_up_a_tinted_surface(seed):
+    for image, truth, _ in pair(seed, "red", tilted=True):
+        result = score(image, truth)
+        assert result["one_shot"] and result["export_ok"], result
+        assert result["iou"] > 0.96, result
+
+
 def test_transition_without_a_stroke_keeps_the_measured_curve():
     import cv2
 

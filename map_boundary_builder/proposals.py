@@ -313,9 +313,15 @@ class Proposal:
         x, y, right, bottom = grid.window
         scale = max((right - x) / self.mask.shape[1], (bottom - y) / self.mask.shape[0])
         tolerance = min(simplify_px / scale, max(1.0, min(self.mask.shape) / 420))
+        # In a clearly repeated grid, the light pixels between parcels
+        # are streets. A second estimate based on a continuous wash must
+        # show a visible rim before it can change these boundaries.
         delineated = (
             self.method == "bordered" and self.support > 0.86 and self.density > 0.90
-        ) or (self.method == "blocks" and self.evidence > 0.8)
+        ) or (
+            self.method == "blocks"
+            and (self.evidence > 0.8 or min(self.evidence, self.texture, self.support) > 0.65)
+        )
         color = self.color if self.method == "fill" else None
         inferred = None
         if single:

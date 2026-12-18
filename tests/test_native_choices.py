@@ -592,6 +592,10 @@ def test_write_failure_finishes_stream_and_includes_timings(tmp_path, monkeypatc
         (889841639, "single", True, True),
         (3179919953, "single", True, True),
         (4023538242, "single", True, False),
+        (2800684542, "single", False, False),
+        (193387216, "single", True, False),
+        (3268938507, "same", True, False),
+        (2685321256, "different", True, True),
     ],
 )
 def test_shaded_blocks_leave_peers_selectable_and_preserve_exclusions(seed, style, dark, hole):
