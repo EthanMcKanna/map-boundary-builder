@@ -567,6 +567,67 @@ def _stroke(image, *, faded=False):
     return cv2.fillConvexPoly(np.zeros_like(line), hull, 1), line
 
 
+def unbroken_tint(image, prior):
+    """Look for a single paint layer wrapping a much darker or lighter street grid.
+
+    A translucent overlay shifts the colour of the entire background.
+    The streets can still have very different brightness. Measure the
+    chroma on the selected material and require one connected component,
+    no significant exclusions, and a separately visible perimeter.
+    """
+    y, cr, cb = cv2.split(cv2.cvtColor(image, cv2.COLOR_RGB2YCrCb))
+    samples = prior[::3, ::3] != 0
+    if np.count_nonzero(samples) < 32:
+        return None
+    depth, red, blue = (int(np.median(c[::3, ::3][samples])) for c in (y, cr, cb))
+    if (red - 128) ** 2 + (blue - 128) ** 2 < 25**2:
+        return None
+    tint = cv2.inRange(cr, red - 14, red + 14) & cv2.inRange(cb, blue - 14, blue + 14)
+    tint &= cv2.inRange(y, depth - 52, depth + 52)
+    total = cv2.countNonZero(tint)
+    area = cv2.countNonZero(prior)
+    if total < 0.98 * area or total > 0.76 * tint.size:
+        return None
+    if total - cv2.countNonZero(prior & tint) < 0.03 * area:
+        return None
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(tint)
+    if n < 2:
+        return None
+    k = 1 + stats[1:, cv2.CC_STAT_AREA].argmax()
+    size = stats[k, cv2.CC_STAT_AREA]
+    if size < 0.975 * total:
+        return None
+    raw = np.uint8(labels == k)
+    radius = min(max(1, round(min(y.shape) * 0.004)), 4)
+    brush = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
+    body = cv2.morphologyEx(raw, cv2.MORPH_CLOSE, brush)
+    contours = cv2.findContours(body, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+    cv2.fillPoly(body, [max(contours, key=cv2.contourArea)], 1)
+    if size < 0.99 * cv2.countNonZero(body):
+        return None
+    # A real opening can be much smaller than 1% of a city. A single
+    # connected gap missing from both measurements is enough to veto
+    # this shortcut, even if the average paint coverage looks excellent.
+    exposed = cv2.inRange(cr, red - 24, red + 24) & cv2.inRange(cb, blue - 24, blue + 24)
+    missing = cv2.subtract(body, raw) & (prior == 0).view(np.uint8) & ~exposed
+    minimum = max(12, round(size * 0.001))
+    if cv2.countNonZero(missing) >= minimum:
+        gaps = cv2.connectedComponentsWithStats(missing)[2][1:]
+        if gaps[:, cv2.CC_STAT_AREA].max() >= minimum:
+            return None
+    # A genuine divider must survive even when JPEG subsampling carries
+    # the colour onto it from both sides.
+    ink = cv2.inRange(y, 0, depth - 62) if depth > 136 else cv2.inRange(y, depth + 62, 255)
+    band = np.ones((2 * radius + 5,) * 2, np.uint8)
+    core = cv2.erode(body, band)
+    edge = body - cv2.erode(body, np.ones((3, 3), np.uint8))
+    if cv2.countNonZero(core & ink) > 0.05 * cv2.countNonZero(edge):
+        return None
+    if cv2.mean(cv2.dilate(ink, band), edge)[0] < 0.91 * 255:
+        return None
+    return body
+
+
 def stroke_envelope(image):
     """Use the hull to sample a fill independently of the selected mask."""
     result = _stroke(image)

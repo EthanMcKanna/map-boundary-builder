@@ -22,6 +22,9 @@ struct Region {
     int first = 0;
 };
 
+// Flip the requested pixels when the change preserves local connectivity.
+void move_border(Mask& mask, std::vector<int>& pending, int w, int h, int passes);
+
 struct Regions {
     int w, h;
     std::vector<int> label;

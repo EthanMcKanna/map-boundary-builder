@@ -2,9 +2,40 @@
 
 #include <pybind11/stl.h>
 
+#include <bit>
 #include <cstring>
 #include <type_traits>
 namespace boundary {
+
+// Rim pixels often alternate between ink, JPEG ringing and white type.
+// A dilation followed by a colour test can add disconnected specks or
+// surround a one-pixel gap. Move a pixel only if its eight neighbours
+// contain a single run of paint and a single run of background, each
+// with an edge contact. Check the current mask after every change.
+static bool simple_change(const Mask& mask, int i, int w, int h) {
+    int x = i % w;
+    bool top = i >= w, bottom = i < (h - 1) * w, right = x < w - 1;
+    unsigned ring = (top && mask[i - w]) | ((top && right && mask[i - w + 1]) << 1) |
+                    ((right && mask[i + 1]) << 2) | ((right && bottom && mask[i + w + 1]) << 3) |
+                    ((bottom && mask[i + w]) << 4) | ((bottom && x && mask[i + w - 1]) << 5) |
+                    ((x && mask[i - 1]) << 6) | ((x && top && mask[i - w - 1]) << 7);
+    unsigned transitions = ring ^ ((ring >> 1) | ((ring & 1) << 7));
+    return (ring & 0x55) && (~ring & 0x55) && std::popcount(transitions) == 2;
+}
+
+void move_border(Mask& mask, std::vector<int>& pending, int w, int h, int passes) {
+    for (int pass = 0; pass < passes && !pending.empty(); ++pass) {
+        size_t n = 0;
+        for (int i : pending)
+            if (simple_change(mask, i, w, h))
+                mask[i] ^= 1;
+            else
+                pending[n++] = i;
+        if (n == pending.size())
+            break;
+        pending.resize(n);
+    }
+}
 
 // A compile-time radius lets the compiler process several neighboring
 // columns per instruction. Keep the rolling sum for wider windows.

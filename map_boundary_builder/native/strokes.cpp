@@ -914,6 +914,16 @@ std::vector<Candidate> fine_dividers(const Scene& s, const Candidate& fill, bool
     auto nearby = vote(ink, s.w, s.h, 2, 1);
     int backed = std::count_if(edge.begin(), edge.end(), [&](int i) { return nearby[i]; });
     if (backed > .64 * edge.size()) {
+        // Where the rim is bold, a weak line with the same chroma as the
+        // paint is a feature underneath a translucent fill. Keep lines
+        // with evidence of a different pigment, even at lower contrast.
+        for (int i = 0; i < s.n; ++i)
+            ink[i] = depth[i] >= 70;
+        auto bold = vote(ink, s.w, s.h, 2, 1);
+        if (std::count_if(edge.begin(), edge.end(), [&](int i) { return bold[i]; }) > .65 * edge.size())
+            for (int i = 0; i < s.n; ++i)
+                if (depth[i] < 42 && !contrast[i])
+                    depth[i] = 0;
         auto shell = vote(fill.mask, s.w, s.h, 1, 1);
         std::vector<Candidate> best;
         for (int threshold : {28, 19, 14}) {
@@ -1077,7 +1087,15 @@ void complete_outline(Candidate& candidate, const Scene& s, std::vector<Candidat
     }
     if (std::abs(tone - paper) < 110) {
         line = vote(line, w, h, 1, 1);
-        midpoint(candidate.mask, line, w, h, 6);
+        // This is an open stroke. It can place the edge more precisely
+        // but cannot establish a new cutout or detached island by itself.
+        auto proposed = candidate.mask;
+        midpoint(proposed, line, w, h, 6);
+        std::vector<int> pending;
+        for (int i = 0; i < s.n; ++i)
+            if (proposed[i] != candidate.mask[i])
+                pending.push_back(i);
+        move_border(candidate.mask, pending, w, h, 12);
     }
 }
 

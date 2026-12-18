@@ -282,6 +282,7 @@ def test_ingress_can_pass_the_decoded_pixels_without_decoding_again(tmp_path, mo
         ("Houston", 81098503, "outline"),  # dense grid on a small viewport
         ("Miami", 2121674002, "tint"),  # all distinctive matches on one side
         ("Miami", 2779163212, "ink"),  # mostly water
+        ("San Antonio", 4021062216, "ink"),  # faint fragments inside one loop
         ("Austin", 2237414538, "ink"),  # a caption and a pin interrupt the loop
         ("Miami", 1082034984, "tint"),  # narrow tips on a low resolution JPEG
         ("Los Angeles", 1161463357, "muted"),  # shaded grid beneath salmon fill
@@ -295,6 +296,57 @@ def test_road_only_maps_restore_the_boundary_and_the_camera(tmp_path, city, seed
     result = evaluate(tmp_path / "map.jpg", city, scene)
     assert result["passed"], result
     assert evaluate(tmp_path / "mirror.jpg", city, scene, mirror=True)["passed"]
+
+
+@pytest.mark.parametrize(
+    "city,seed,card",
+    [
+        ("Houston", 1691625892, True),
+        ("San Francisco", 1016469512, True),
+        ("Dallas", 3781878736, True),
+        ("Miami", 352693290, True),
+        ("Los Angeles", 674566208, False),
+    ],
+)
+def test_roads_under_one_inked_wash_do_not_split_the_export(tmp_path, city, seed, card):
+    from tools.evaluate_map_challenge import evaluate, render
+
+    scene = render(city, seed, "muted", 3, card=card)
+    result = evaluate(tmp_path / "map.jpg", city, scene)
+    assert result["passed"] and result["iou"] > 0.98, result
+
+
+def test_unbroken_tint_requires_neither_a_divider_nor_a_small_exclusion():
+    from map_boundary_builder.coating import unbroken_tint
+
+    frame = np.full((340, 460, 3), 242, np.uint8)
+    cv2.rectangle(frame, (45, 40), (420, 308), (12, 13, 16), -1)
+    frame[44:305, 49:417] = (234, 159, 137)
+    prior = np.zeros(frame.shape[:2], np.uint8)
+    prior[44:305, 49:365] = 1
+    assert unbroken_tint(frame, prior) is not None
+    divided = frame.copy()
+    divided[44:305, 365:367] = (12, 13, 16)
+    assert unbroken_tint(divided, prior) is None
+    prior[160:176, 145:161] = 0
+    frame[160:176, 145:161] = 242
+    assert unbroken_tint(frame, prior) is None
+
+
+@pytest.mark.parametrize(
+    "city,seed,card",
+    [
+        ("Grand Rapids", 3121908275, True),  # white type beside a dark stroke
+        ("Las Vegas", 2396674263, True),  # multiple pinholes around the rim
+        ("San Diego", 516881762, True),  # second pass measuring the centreline
+        ("Orlando", 4072269466, False),
+    ],
+)
+def test_stroke_refinement_preserves_the_single_surface_through_geojson(city, seed, card):
+    from tools.evaluate_street_overlays import evaluate, render
+
+    result = evaluate(render(city, seed, "muted", 3, card=card))
+    assert result["passed"], result
 
 
 def test_suburb_limits_the_atlas_and_must_be_near_the_verified_camera(tmp_path):

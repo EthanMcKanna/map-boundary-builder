@@ -39,6 +39,19 @@ bool plausible(const Region& p, int short_side, int minimum) {
 }
 
 namespace {
+void grow_rim(Mask& mask, const Scene& s) {
+    int steps = radius(s.shorter, .0028);
+    auto fringe = vote(mask, s.w, s.h, steps, 1);
+    std::vector<int> pending;
+    for (int i = 0; i < s.n; ++i)
+        if (fringe[i] && !mask[i]) {
+            Ink c(s.rgb.data + 3 * i);
+            if (c.value() < 187 || c.value() >= 245)
+                pending.push_back(i);
+        }
+    move_border(mask, pending, s.w, s.h, steps * 2);
+}
+
 void seal(Mask& mask, const Scene& s, const Mask& raw, const Paint& paint) {
     // A cutout has its own background. Thin residual seams, road shields,
     // markers and label fragments should not become exported exclusions.
@@ -507,15 +520,8 @@ std::vector<Candidate> propose_fill(const Scene& s, Paint paint, bool guided, bo
         }
         if (grouped && paint.wash)
             seal(mask, s, raw, paint);
-        if (paint.ink.chroma() > 25 && paint.paper.value() > 185 && paint.paper.value() < 232) {
-            auto fringe = vote(mask, s.w, s.h, radius(s.shorter, .0028), 1);
-            for (int i = 0; i < s.n; ++i)
-                if (fringe[i] && !mask[i]) {
-                    Ink c(s.rgb.data + 3 * i);
-                    if (c.value() < 187 || c.value() >= 245)
-                        mask[i] = 1;
-                }
-        }
+        if (paint.ink.chroma() > 25 && paint.paper.value() > 185 && paint.paper.value() < 232)
+            grow_rim(mask, s);
         float color = std::min(1.f, std::sqrt(paint.norm) / 55.f);
         float clarity = std::min(1.f, std::abs(paint.value) / 55.f);
         float distinct = paint.wash ? .68f : .75f * color + .25f * clarity;

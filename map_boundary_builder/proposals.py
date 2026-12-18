@@ -16,7 +16,13 @@ import numpy as np
 import shapely
 from shapely.geometry import MultiPolygon, Polygon
 
-from .coating import corner_endpoints, faded_outline, reconstruct, stroke_envelope
+from .coating import (
+    corner_endpoints,
+    faded_outline,
+    reconstruct,
+    stroke_envelope,
+    unbroken_tint,
+)
 from .extract import ExtractionResult
 from .resample import area_resize
 from .runtime_config import PROPOSAL_THREADS
@@ -290,7 +296,7 @@ class Proposal:
             return False
         return not (other.evidence < 0.4 * self.evidence and other.method != self.method)
 
-    def result(self, grid, simplify_px, engine=None, *, single=True):
+    def result(self, grid, simplify_px, engine=None, *, single=True, neutral_rim=False):
         x, y, right, bottom = grid.window
         scale = max((right - x) / self.mask.shape[1], (bottom - y) / self.mask.shape[0])
         tolerance = min(simplify_px / scale, max(1.0, min(self.mask.shape) / 420))
@@ -327,7 +333,8 @@ class Proposal:
                 # A step can be a divider between touching districts.
                 # Use it as the outside edge only on an isolated fill.
                 allow_transition=single and self.method == "fill",
-                allow_tonal=(inferred is not None and self.method != "bordered")
+                allow_tonal=neutral_rim
+                or (inferred is not None and self.method != "bordered")
                 or (
                     single
                     and self.method in ("fill", "stroke")
@@ -768,6 +775,34 @@ def _reconcile(candidates, predictions):
     return candidates
 
 
+def _enclosed_predictions(grid, ranked, votes, tolerance):
+    """Check whether weak predictions are just pieces of one closed stroke."""
+    if len(ranked) != 1 or len(votes) < 2:
+        return None
+    outline = ranked[0]
+    if (
+        outline.method != "stroke"
+        or outline.edge > 0.01
+        or outline.density < 0.95
+        or outline.quality < 0.90
+        or outline.evidence < 0.94
+        or any(
+            p.quality > 0.92
+            or p.area > 0.50 * outline.area
+            or cv2.countNonZero(p.mask & outline.mask) < 0.95 * p.area * p.mask.size
+            for p in votes
+        )
+    ):
+        return None
+    try:
+        result = outline.result(grid, tolerance)
+    except ValueError:
+        return None
+    if result.diagnostics.get("outline_support", 0) < 0.94:
+        return None
+    return result
+
+
 def _rank(candidates, guided=False):
     def score(c):
         # A very faint tint on the entire land layer can be more
@@ -842,6 +877,42 @@ def _enclosing_rim(grid, choices, tolerance, engine, *, partial=False):
     return result
 
 
+def _continuous_layer(grid, lead, peers):
+    """Recover a single outlined tint split into modes by a dense road network."""
+    if (
+        lead.method not in ("fill", "stroke", "bordered")
+        or (lead.method == "bordered" and not peers)
+        or lead.area < 0.08
+        or lead.support > 0.73
+        or lead.density < 0.78
+        or lead.quality < 0.90
+        or lead.grouped
+        or max(lead.color) - min(lead.color) < 40
+        or any(
+            p.method not in ("fill", "bordered")
+            or p.grouped
+            or max(abs(a - b) for a, b in zip(lead.color, p.color)) > 28
+            for p in peers
+        )
+    ):
+        return None
+    mask = unbroken_tint(grid.image, lead.mask)
+    if mask is None:
+        return None
+    # Allow the original edge to reach the far side of the ink. Reject
+    # a competing patch which extends past the stroke itself.
+    band = cv2.dilate(mask, np.ones((7, 7), np.uint8))
+    if any(
+        cv2.countNonZero(band & part.mask) < 0.98 * part.area * mask.size
+        for part in (lead, *peers)
+    ):
+        return None
+    color = tuple(round(c) for c in cv2.mean(grid.image, mask)[:3])
+    return Proposal.measured(
+        grid, mask, "fill", color, lead.quality, lead.density, lead.evidence, False
+    )
+
+
 def select(grid, candidates, tolerance, *, guided=False, engine=None):
     if not (isfinite(tolerance) and tolerance >= 0):
         raise ValueError("Simplification must be finite and non-negative")
@@ -850,6 +921,17 @@ def select(grid, candidates, tolerance, *, guided=False, engine=None):
         return None
     lead = ranked[0]
     peers = [] if guided else [p for p in ranked[1:] if lead.peer(p)]
+    if not guided and engine is None:
+        combined = _continuous_layer(grid, lead, peers)
+        if combined is not None:
+            try:
+                result = combined.result(grid, tolerance, single=False, neutral_rim=True)
+            except ValueError:
+                pass
+            else:
+                if result.diagnostics.get("outline_support", 0) >= 0.90:
+                    result.diagnostics["continuous_layer"] = True
+                    return result
     single = not guided and not peers
     # A weak cluster of blocks can be just the portion of a larger
     # overlay drawn on top of parks. Check the visible enclosing line
@@ -1155,6 +1237,10 @@ def propose(grid, hints, tolerance, *, engine=None, predict=None, allow_model=No
                 candidates = _reconcile(ranked, votes)
                 if candidates and _panel_item(bars, candidates[0], votes):
                     candidates = []
+                elif candidates is votes and bars < 2 and not dashboard:
+                    measured = _enclosed_predictions(grid, ranked, votes, tolerance)
+                    if measured is not None:
+                        return measured
                 if not ranked and len(candidates) == 1:
                     p = candidates[0]
                     if (
