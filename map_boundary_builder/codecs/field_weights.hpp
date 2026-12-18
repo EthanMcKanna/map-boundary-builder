@@ -149,5 +149,6 @@ constexpr Graph graphs[] = {
     {"82ec1f7c4c07bff0c2fd81fd6f0c9c2fb162b6e0b4f71a13e25d470f6b104b09", "rgb", 653453, 0.0f, 1.0f, false, neighbors_v1}, // neighbors_v1.onnx
     {"cb55e9c9b95f617f72c87e107b008c8ed3cb72d090a68f109eee5a18a0ece94f", "text", 874273, 127.5f, 80.0f, true, caption_v1}, // overprint_v1.onnx
     {"3f7261c55702a3dae5ce88ebe752d21e9cf88d18bde30f579dcb66860fafb067", "rgb", 653453, 0.0f, 1.0f, false, neighbors_v1}, // parcels_v1.onnx
+    {"cbc6b9a00535f8354685685289370ca9f7163e11db95dc6b191cc6273a66c0b3", "rgb", 1485663, 0.0f, 1.0f, false, linework_v1}, // rings_v1.onnx
     {"fee2e20cc67102d8c4c6367ba47ff3ef0c395949aa73b4dccd495547234e1a94", "pixels", 654481, 0.0f, 1.0f, false, tonal_v1}, // tonal_v1.onnx
 };

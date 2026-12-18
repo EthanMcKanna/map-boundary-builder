@@ -59,13 +59,17 @@ def export(kind, checkpoint, path):
             if kind == "parcels"
             else ["coverage", "shared_edge", "multiple"]
         )
-    elif kind == "linework":
+    elif kind in ("linework", "rings"):
         from tools.train_linework import Contour
 
         model = Contour()
         input_name, output_name = "rgb", "lines"
         inputs, padding = 8, 32
-        outputs = ["surface", "stroke", "presence"]
+        outputs = (
+            ["surface", "stroke", "presence"]
+            if kind == "linework"
+            else ["exterior", "opening", "island"]
+        )
     elif kind == "corners":
         from tools.train_corners import net
 
@@ -164,6 +168,7 @@ if __name__ == "__main__":
         choices=(
             "detail",
             "linework",
+            "rings",
             "tonal",
             "inclusions",
             "districts",

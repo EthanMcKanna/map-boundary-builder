@@ -45,15 +45,16 @@ def features(rgb):
     ).clip(-3, 3)
 
 
-def _read(source):
+def read_lines(source, model):
     h, w = source.shape[:2]
     scale = min(192 / min(h, w), 416 / max(h, w))
     h, w = round(h * scale), round(w * scale)
-    fields = features(area_resize(source, (w, h)))
+    image = area_resize(source, (w, h))
+    fields = features(image)
     if h % 32 or w % 32:
         fields = np.pad(fields, ((0, 0), (0, -h % 32), (0, -w % 32)), mode="edge")
-    output = load_onnx_session(MODEL).run(None, {"rgb": fields[None]})[0]
-    return output[0, :, :h, :w]
+    output = load_onnx_session(model).run(None, {"rgb": fields[None]})[0]
+    return image, output[0, :, :h, :w]
 
 
 def _holes(mask):
@@ -149,7 +150,7 @@ def refine(grid, result, simplify_px, allow_model):
         or (allow_model and not allow_model())
     ):
         return result
-    fields = _read(grid.source)
+    _, fields = read_lines(grid.source, MODEL)
     x, y, right, bottom = grid.window
     pixels = result.mask[y:bottom, x:right]
     prior = np.uint8(area_resize(np.float32(pixels), fields.shape[:0:-1]) > 0.5)

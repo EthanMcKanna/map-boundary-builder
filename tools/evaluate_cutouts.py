@@ -22,12 +22,13 @@ from shapely.geometry import Polygon
 
 from map_boundary_builder.segment import segment_image
 from tools.evaluate_label_topology import _paper
+from tools.export_checks import preserves_topology
 
 STYLES = ("light", "dark", "color")
 CASES = ("labels", "open", "rim", "island", "pair", "both")
 
 
-def family(seed, style, short=None):
+def family(seed, style, short=None, *, outline=False):
     rng = np.random.default_rng(seed)
     w = int(rng.integers(556, 960))
     h = round(w * rng.uniform(0.75, 1.21))
@@ -68,7 +69,8 @@ def family(seed, style, short=None):
     assert not Polygon(gaps[0]).intersects(Polygon(gaps[1]))
     alpha = rng.uniform(0.21, 0.38)
     shaded = cv2.addWeighted(base, 1 - alpha, np.full_like(base, ink), alpha, 0)
-    width = max(1, round(rng.uniform(0.002, 0.005) * size))
+    thickness = (0.003, 0.007) if outline else (0.002, 0.005)
+    width = max(1, round(rng.uniform(*thickness) * size))
     quality = int(rng.choice([0, 85, 67, 48]))
     names = rng.choice(
         ["Devon", "Croft", "Union", "Valley", "Hilltop", "Eden", "Lake St", "Oxford"],
@@ -90,13 +92,17 @@ def family(seed, style, short=None):
         labels.append((name, anchor, font, scale, weight))
     text, halo = ((210,) * 3, (25,) * 3) if dark else ((40,) * 3, (244,) * 3)
     for case in CASES:
+        # Without a fill or an inner stroke an opening is invisible.
+        if outline and case == "open":
+            continue
         count = 0 if case == "labels" else 2 if case in ("pair", "both") else 1
         holes = gaps[:count]
         parts = islands[:count] if case in ("island", "both") else []
         rings = [shell, *holes, *parts]
         truth = cv2.fillPoly(np.zeros((h, w), np.uint8), rings, 1)
         image = base.copy()
-        cv2.copyTo(shaded, truth, image)
+        if not outline:
+            cv2.copyTo(shaded, truth, image)
         cv2.polylines(image, [shell] if case == "open" else rings, True, ink, width, cv2.LINE_AA)
         for name, anchor, font, scale, weight in labels:
             for pen, wide in [(halo, weight * 3), (text, weight)]:
@@ -128,7 +134,7 @@ def agreement(actual, expected):
     )
 
 
-def score(image, truth, holes, parts):
+def score(image, truth, holes, parts, *, check_export=False):
     try:
         answer = segment_image(image)
     except ValueError:
@@ -138,7 +144,9 @@ def score(image, truth, holes, parts):
     h = agreement(empty, holes)
     p = agreement(found[1:], parts)
     iou = float((answer.mask & truth).sum() / (answer.mask | truth).sum())
+    export = preserves_topology(truth, answer.pixel_geometry) if check_export else None
     return {
+        "export_ok": export,
         "method": answer.diagnostics["method"],
         "choices": 1 + len(answer.alternatives),
         "parts": len(found),
@@ -151,6 +159,7 @@ def score(image, truth, holes, parts):
             and h >= 0.66
             and p >= 0.5
             and not answer.alternatives
+            and export is not False
             and answer.pixel_geometry.is_valid
         ),
     }
@@ -161,6 +170,7 @@ def main():
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--rounds", type=int, default=40)
     parser.add_argument("--short", type=int)
+    parser.add_argument("--outline", action="store_true", help="Draw nested strokes without a fill")
     parser.add_argument("--styles", nargs="+", choices=STYLES, default=STYLES)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -172,9 +182,11 @@ def main():
         for style in args.styles:
             results = []
             for seed in np.random.default_rng(args.seed).integers(2**32, size=args.rounds):
-                for case, image, truth, holes, parts, q in family(int(seed), style, args.short):
+                for case, image, truth, holes, parts, q in family(
+                    int(seed), style, args.short, outline=args.outline
+                ):
                     start = perf_counter()
-                    row = score(image, truth, holes, parts)
+                    row = score(image, truth, holes, parts, check_export=args.outline)
                     results.append(row["passed"])
                     row.update(
                         case=case,
@@ -183,6 +195,7 @@ def main():
                         ms=round((perf_counter() - start) * 1000, 2),
                         side=min(image.shape[:2]),
                         quality=q,
+                        outline=args.outline,
                     )
                     print(json.dumps(row), file=f, flush=True)
             ok &= all(results)

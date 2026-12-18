@@ -133,6 +133,10 @@ def segment_image(
                 from .linework import refine as refine_linework
 
                 result = refine_linework(grid, result, simplify_px, allow_model)
+            if (result.diagnostics or {}).get("method") in ("model", "stroke", "blocks", "fill"):
+                from .rings import verify as verify_rings
+
+                result = verify_rings(grid, result, allow_model)
         return result
     raise ValueError("No service-area polygon could be extracted")
 

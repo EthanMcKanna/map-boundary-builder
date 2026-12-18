@@ -34,7 +34,7 @@ def compare():
             n, h, w = 1, *spec.shape[2:]
         elif path.stem == "lettering_v1":
             n, h, w = 1, 504, 672
-        elif path.stem == "linework_v1":
+        elif path.stem in ("linework_v1", "rings_v1"):
             n, h, w = 1, 192, 288
         else:
             n, h, w = 1, 176, 224

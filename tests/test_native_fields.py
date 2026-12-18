@@ -35,7 +35,7 @@ def test_shared_network_matches_portable_graph(native, path):
         sizes = [(3, 32, 101), (2, 32, 248)]
     elif spec.name == "corner":
         sizes = [(1, 32, 40), (9, 32, 40)]
-    elif path.stem == "linework_v1":
+    elif path.stem in ("linework_v1", "rings_v1"):
         sizes = [(1, 192, 288), (2, 64, 160)]
     elif isinstance(spec.shape[2], int):
         sizes = [(1, spec.shape[2], spec.shape[3])] * 2

@@ -86,7 +86,7 @@ def proposal():
 
 
 def test_skip_model_when_choice_or_evidence_is_already_present(monkeypatch):
-    monkeypatch.setattr(linework, "_read", lambda *_: pytest.fail("unnecessary read"))
+    monkeypatch.setattr(linework, "read_lines", lambda *_: pytest.fail("unnecessary read"))
     grid, original = proposal()
     for result in (
         replace(original, alternatives=(original,)),
