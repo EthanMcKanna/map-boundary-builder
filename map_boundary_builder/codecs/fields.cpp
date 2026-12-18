@@ -16,7 +16,7 @@ using namespace boundary;
 static_assert(std::endian::native == std::endian::little && sizeof(float) == 4);
 
 struct Layer {
-    int in, out, h, w, sy, sx, skip;
+    int in, out, h, w, sy, sx, py, px, skip;
     size_t weights, bias;
 };
 struct Graph {
@@ -103,8 +103,8 @@ struct Layout {
                 if (h != skip.h || w != skip.w)
                     throw std::invalid_argument("Image dimensions must match the encoder stride");
             } else {
-                h = (h + 2 * (s.h >= 3) - s.h) / s.sy + 1;
-                w = (w + 2 * (s.w >= 3) - s.w) / s.sx + 1;
+                h = (h + 2 * s.py - s.h) / s.sy + 1;
+                w = (w + 2 * s.px - s.w) / s.sx + 1;
             }
             if (h <= 0 || w <= 0)
                 throw std::invalid_argument("Tensor is too small");
@@ -125,8 +125,8 @@ struct Layout {
 
 template <int fixed = 0>
 void pack(const float* x, const Shape& src, float* row, int y, int u, int count, const Layer& s) {
-    int top = y * s.sy - (s.h >= 3);
-    int left = u * s.sx - (s.w >= 3);
+    int top = y * s.sy - s.py;
+    int left = u * s.sx - s.px;
     int step = fixed ? fixed : s.w * src.c;
     for (int k = 0; k < s.h; ++k) {
         int v = top + k;
@@ -256,14 +256,15 @@ class FieldNetwork {
         check_size(input.shape(3), input.shape(2));
         int h = input.shape(2), w = input.shape(3), n = input.shape(0);
         int stride = graph->layers.size() == 18 ? 16 : 8;
-        if (h * w > 4194304 || (graph->reading ? h != 32 : h % stride || w % stride))
+        if (h * w > 4194304 || (graph->reading ? h != 32 : h % stride || w % stride) ||
+            (graph->name == "corner" && w != 40))
             throw std::invalid_argument("Unexpected input size for field model");
         Layout layout(graph->layers, h, w);
         auto last = layout.planes.back();
         std::vector<py::ssize_t> shape;
         if (graph->reading) {
             if (last.h != 1)
-                throw std::invalid_argument("Expected one caption row");
+                throw std::invalid_argument("Expected one output row");
             shape = {n, last.w, last.c};
         } else {
             if (last.w * 2 != w || last.h * 2 != h)

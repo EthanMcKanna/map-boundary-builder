@@ -343,12 +343,17 @@ bool parcel_texture(const Bytes& image) {
 // A translucent wash over two materials preserves the difference between
 // those materials up to a common attenuation. A pair of unrelated coloured
 // regions has no reason to repeat that difference outside the selection.
-bool shared_tint(const Bytes& image, const Bytes& hull) {
+bool shared_tint(const Bytes& image, const Bytes& hull, const std::optional<Bytes>& peer,
+                 bool enclosed) {
     RGB rgb(image);
     int n = rgb.w * rgb.h;
-    if (hull.ndim() != 2 || hull.shape(0) != rgb.h || hull.shape(1) != rgb.w || n > 384 * 768)
+    auto valid = [&](const Bytes& a) {
+        return a.ndim() == 2 && a.shape(0) == rgb.h && a.shape(1) == rgb.w;
+    };
+    if (!valid(hull) || (peer && !valid(*peer)) || (enclosed && !peer) || n > 768 * 768)
         throw std::invalid_argument("Invalid tint survey");
     const auto* mask = hull.data();
+    const auto* region = peer ? peer->data() : nullptr;
     py::gil_scoped_release unlock;
     auto pair = tones(rgb, mask);
     if (!pair)
@@ -367,14 +372,16 @@ bool shared_tint(const Bytes& image, const Bytes& hull) {
         if (mask[i]) {
             ++inner;
             auto q = rgb.data + 3 * i;
-            if (Ink(q).delta(paint) > 10)
+            if ((enclosed && region[i]) || (!enclosed && Ink(q).delta(paint) > 10))
                 remaining.add(q);
         }
     auto& mode = remaining.peak();
     if (!mode.n || mode.n < .012 * inner)
         return false;
     Ink other = mode.mean();
-    if (other.delta(paint) < 15 || other.delta(paint) > 48)
+    if (other.delta(paint) < (region ? 12 : 15) || other.delta(paint) > 48)
+        return false;
+    if (enclosed && (other.delta(paper) < 17 || other.chroma() < 14))
         return false;
     // The original colour difference will be at least as large as
     // the one under the wash. Quantisation may split a peak over bins.
@@ -384,19 +391,43 @@ bool shared_tint(const Bytes& image, const Bytes& hull) {
                    paper.b + int(std::round(gain * (other.b - paint.b))));
     };
     Ink bare[] = {exposed(1), exposed(1.25), exposed(1.6)};
-    int match[3]{}, inside = 0, outside = 0;
+    int match[3]{}, on_peer[3]{}, total = 0, inside = 0, outside = 0;
+    int covered = 0, bare_votes = 0;
     for (int i = 0; i < n; ++i) {
         Ink c(rgb.data + 3 * i);
-        if (mask[i])
+        if (mask[i]) {
             inside += c.delta(other) <= 8;
-        else {
+            if (enclosed && region[i]) {
+                ++total;
+                covered += c.delta(other) <= 10;
+                bare_votes += c.delta(paper) <= 8;
+            }
+        } else {
             outside += c.delta(other) <= 8;
-            for (int j = 0; j < 3; ++j)
-                match[j] += c.delta(bare[j]) <= 8;
+            bool selected = !enclosed && region && region[i];
+            total += selected;
+            for (int j = 0; j < 3; ++j) {
+                if (c.delta(bare[j]) > 8)
+                    continue;
+                ++match[j];
+                on_peer[j] += selected;
+            }
         }
     }
-    return inside > .055 * inner && outside < .012 * (n - inner) &&
-           std::max({match[0], match[1], match[2]}) > .02 * (n - inner);
+    if (outside >= .012 * (n - inner))
+        return false;
+    if (enclosed)
+        return covered > .45 * total && bare_votes < .035 * total &&
+               std::max({match[0], match[1], match[2]}) > .02 * (n - inner);
+    if (inside <= .055 * inner)
+        return false;
+    // Discard an alternative only if this very surface also recurs
+    // independently of both candidates, e.g. a park crossing the rim.
+    for (int j = 0; j < 3; ++j)
+        if (match[j] > .02 * (n - inner) &&
+            (!region || (on_peer[j] > .35 * total && match[j] - on_peer[j] > .015 * (n - inner))))
+            return true;
+    return false;
 }
 
 // Compute the conditioning features in a single pass over the full image.
@@ -613,7 +644,8 @@ py::object detail_mask(const Bytes& prior, const Floats& scores, const Floats& f
 void bind_coating(py::module_& m) {
     m.def("parcel_texture", &parcel_texture);
     m.def("surface_colors", &surface_colors);
-    m.def("shared_tint", &shared_tint);
+    m.def("shared_tint", &shared_tint, py::arg("image"), py::arg("hull"), py::arg("peer") = py::none(),
+          py::arg("enclosed") = false);
     m.def("detail_input", &detail_input);
     m.def("detail_mask", &detail_mask, py::arg("prior"), py::arg("scores"), py::arg("features"),
           py::arg("interior") = py::none());

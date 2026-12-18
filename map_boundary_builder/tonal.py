@@ -17,6 +17,7 @@ import numpy as np
 import shapely
 from shapely.geometry import MultiPolygon, Polygon
 
+from .coating import corner_endpoints
 from .inclusions import _shapes, confirm_island
 from .model_extract import load_onnx_session
 
@@ -89,7 +90,7 @@ def _surface(mask, scale):
 def _trace(source, prior, direction, *, second_pass=False):
     if prior is None:
         return None
-    result = native.band(source, list(prior.exterior.coords), direction)
+    result = native.band(source, list(prior.exterior.coords), direction, corner_endpoints)
     if result is None:
         return None
     points, support, step = result
@@ -305,13 +306,20 @@ def detect(grid, allow_model):
                     # the line has jumped to a stronger street.
                     smooth = estimate.simplify(max(0.9, 0.006 * side))
                     found = (smooth, found[1], found[2])
-        if not found and estimate is None and prior is not None:
+        if estimate is None and (not found or (drift > 0.048 and found[1] < 0.97)):
             # On a map, parks halfway between paper and paint can
             # join the overlay to the surrounding terrain. Require strong
             # continuous ink around the remaining core before accepting it.
-            core = _surface(_coarse(gray, exposure, threshold=0.66), scale)
+            core = _surface(
+                _coarse(gray, exposure, threshold=0.72 if prior is None else 0.66), scale
+            )
             retry = _trace(grid.source, core, direction)
-            if retry and retry[1] > 0.88 and retry[2] > 0.55:
+            if (
+                retry
+                and retry[1] > (0.94 if prior is None else 0.88)
+                and retry[2] > 0.55
+                and (not found or retry[1] > found[1] + 0.015)
+            ):
                 found = retry
         if not found:
             found = _thin_rim(grid.source, estimate, direction, levels)

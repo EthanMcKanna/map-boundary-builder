@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 from .model_extract import load_onnx_session, rgb_fields
-from .proposals import Proposal, shared_results
+from .proposals import Proposal, _enclosing_rim, shared_results
 
 MODEL = Path(__file__).with_name("models") / "neighbors_v1.onnx"
 
@@ -121,6 +121,18 @@ def detect(grid, paper, palette, ranked, tolerance, allow_model):
     parts = native.neighbors(image, smooth, field, wall, paper, palette, fills)
     if not parts or sparse and (len(parts) < 3 or min(p[2] for p in parts) < 0.6):
         return None
+    # A park can extend through a translucent tint. Require both the
+    # repeated terrain colour and a single independently measured rim.
+    if (
+        len(parts) == 2
+        and support < 2
+        and len(palette) < 2
+        and len(ranked) >= 2
+        and native.shared_tint(image, parts[0][0] | parts[1][0])
+    ):
+        resolved = _enclosing_rim(grid, ranked, tolerance, None)
+        if resolved and resolved.diagnostics.get("outline_support", 0) >= 0.91:
+            return resolved
     if support < 0:
         if len(parts) != 2 or min(p[2] for p in parts) < 0.6:
             return None

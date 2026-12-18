@@ -3,10 +3,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import _boundary_native as native
 import cv2
 import numpy as np
+
+CORNER_MODEL = Path(__file__).with_name("models") / "corners_v1.onnx"
+
+
+def corner_endpoints(patches):
+    """Measure both ends of a broken stroke in the coordinates of its two sides."""
+    from .model_extract import load_onnx_session
+
+    if not CORNER_MODEL.is_file():
+        return None
+    return load_onnx_session(CORNER_MODEL).run(None, {"corner": patches})[0]
 
 
 @dataclass(frozen=True)
@@ -502,7 +514,9 @@ def reconstruct(image, prior, *, survey_rim=False, color=None, bordered=False):
             and support > 0.45 * cv2.countNonZero(candidate)
             and complexity(candidate) < 0.75 * complexity(prior)
         )
-        if common < 0.80 * count and not simpler:
+        # A hull around a stroke spans concavities. It is only a sampling
+        # prior. A large departure still needs a confirmed perimeter.
+        if common < (0.73 if survey_rim else 0.80) * count and not simpler:
             return None
         needs_rim = not simpler or conflict > 0.008 * count
     else:

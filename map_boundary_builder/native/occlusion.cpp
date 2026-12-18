@@ -257,9 +257,23 @@ int repair_labels(const RGB& rgb, Mask& area) {
         }
     Mask fill(gaps.parts.size());
     int count = 0;
+    // Along a slanted, resampled edge a chain of diagonal contacts can
+    // yield one-pixel rings. Preserve exposed paper even at that scale.
+    auto speck = [&](int i) {
+        Ink c(rgb.data + 3 * i);
+        if (c.chroma() < 24 || c.delta(paper) < 25)
+            return false;
+        if (area[i - w - 1] && area[i - w + 1] && area[i + w - 1] && area[i + w + 1])
+            return false;
+        for (int j : {i - 1, i + 1, i - w, i + w})
+            if (area[j] && c.delta(Ink(rgb.data + 3 * j)) <= 24)
+                return true;
+        return false;
+    };
     for (size_t k = 1; k < fill.size(); ++k) {
         auto& p = gaps.parts[k];
-        if (!p.edge && (((stats[k].caption(p, std::min(w, h)) || stats[k].fragment(p, rgb)) &&
+        if (!p.edge && ((p.area == 1 && speck(p.first)) ||
+                        ((stats[k].caption(p, std::min(w, h)) || stats[k].fragment(p, rgb)) &&
                          !surrounded(rgb, p.box)) ||
                         (p.area > .43 * p.box.area() && marker(rgb, p.box)))) {
             ++count;

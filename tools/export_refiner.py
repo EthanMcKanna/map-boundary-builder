@@ -13,6 +13,32 @@ from pathlib import Path
 import torch
 
 
+class CornerReader(torch.nn.Module):
+    """Read along the bisector, keeping the entire short axis in each feature."""
+
+    def __init__(self, trained):
+        super().__init__()
+        # Inference samples the two sides along rows of the image buffer.
+        for layer in trained:
+            if isinstance(layer, torch.nn.Conv2d):
+                layer.kernel_size = layer.kernel_size[::-1]
+                layer.stride = layer.stride[::-1]
+                layer.padding = layer.padding[::-1]
+                layer.weight.data = layer.weight.data.transpose(2, 3).contiguous()
+        # A 4x5 kernel spanning exactly four rows can return inconsistent
+        # results on a single input in ORT 1.27. Fold height into channels
+        # on both sides of the convolution. The coefficient order is unchanged.
+        bridge = trained[6]
+        bridge.weight.data = bridge.weight.data.reshape(32, 96, 1, 5)
+        bridge.in_channels = 96
+        bridge.kernel_size = (1, 5)
+        self.ops = trained
+
+    def forward(self, x):
+        features = self.ops[:6](x).reshape(-1, 96, 1, 40)
+        return self.ops[6:](features).reshape(-1, 2, 40).transpose(1, 2)
+
+
 def export(kind, checkpoint, path):
     weights = torch.load(checkpoint, map_location="cpu", weights_only=True)
     if kind == "districts":
@@ -33,6 +59,13 @@ def export(kind, checkpoint, path):
             if kind == "parcels"
             else ["coverage", "shared_edge", "multiple"]
         )
+    elif kind == "corners":
+        from tools.train_corners import net
+
+        model = net()
+        input_name, output_name = "corner", "endpoints"
+        inputs, padding = 4, 8
+        outputs = ["incoming", "outgoing"]
     elif kind == "lettering":
         from tools.train_lettering import Text
 
@@ -67,6 +100,12 @@ def export(kind, checkpoint, path):
     if kind in ("caption", "overprint"):
         sample = torch.ones(2, 1, 32, 224)
         axes = {input_name: {0: "n", 3: "width"}, output_name: {0: "n", 1: "length"}}
+    elif kind == "corners":
+        sample = torch.randn(4, inputs, 32, 40)
+        axes = {input_name: {0: "n"}, output_name: {0: "n"}}
+        expected = model(sample.transpose(2, 3)).squeeze(-1).transpose(1, 2)
+        model = CornerReader(model).eval()
+        torch.testing.assert_close(model(sample), expected, rtol=1e-4, atol=3e-5)
     elif kind == "inclusions":
         sample = torch.ones(1, inputs, 96, 96)
         axes = None
@@ -102,6 +141,8 @@ def export(kind, checkpoint, path):
     }
     if kind in ("caption", "overprint"):
         meta["production"]["height"] = 32
+    elif kind == "corners":
+        meta["production"].update(height=32, width=40)
     elif kind == "inclusions":
         meta["production"].update(height=96, width=96)
     path.with_suffix(path.suffix + ".json").write_text(
@@ -123,6 +164,7 @@ if __name__ == "__main__":
             "overprint",
             "parcels",
             "neighbors",
+            "corners",
         ),
     )
     parser.add_argument("checkpoint", type=Path)

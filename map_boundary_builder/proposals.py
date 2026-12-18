@@ -16,7 +16,7 @@ import numpy as np
 import shapely
 from shapely.geometry import MultiPolygon, Polygon
 
-from .coating import faded_outline, reconstruct, stroke_envelope
+from .coating import corner_endpoints, faded_outline, reconstruct, stroke_envelope
 from .extract import ExtractionResult
 from .runtime_config import PROPOSAL_THREADS
 
@@ -113,7 +113,7 @@ def _refine_outline(grid, mask, geometry, *, allow_tonal=False):
 
     holes = list(body.interiors)
     probes = [local(ring) for ring in holes] if len(holes) <= 32 else []
-    fit = native.outline(grid.source, local(body.exterior), probes, allow_tonal)
+    fit = native.outline(grid.source, local(body.exterior), probes, allow_tonal, corner_endpoints)
     if fit is None:
         return mask, geometry, None
     vertices, support, traced = fit
@@ -146,7 +146,27 @@ def _refine_outline(grid, mask, geometry, *, allow_tonal=False):
         overlap = previous.intersection(updated).area
         if overlap > 0.78 * (previous.area + updated.area - overlap):
             holes[idx] = updated.exterior
-    if traced:
+    if holes and len(parts) == 1 and len(holes) <= 8 and support >= 0.90:
+        # A park under the wash can have the same hue as bare land. Keep
+        # every traced inner rim. For unlined openings require the observed
+        # colour shift to repeat in terrain outside the measured perimeter.
+        scale = np.array(grid.image.shape[1::-1]) / [right - x, bottom - y]
+
+        def stencil(points):
+            path = np.rint((points - [x, y] + 0.5) * scale - 0.5).astype(np.int32)
+            return cv2.fillPoly(np.zeros(grid.image.shape[:2], np.uint8), [path], 1)
+
+        surface = stencil(exterior)
+        lined = {idx for idx, _ in traced}
+        holes = [
+            ring
+            for j, ring in enumerate(holes)
+            if j in lined
+            or not native.shared_tint(
+                grid.image, surface, stencil(shapely.get_coordinates(ring)), enclosed=True
+            )
+        ]
+    if traced or len(holes) != len(body.interiors):
         parts[k] = Polygon(exterior, holes)
         adjusted = parts[0] if len(parts) == 1 else MultiPolygon(parts)
         if adjusted.is_valid:
@@ -753,7 +773,7 @@ def _rank(candidates, guided=False):
     return sorted((c for c in candidates if guided or c.plausible()), key=score, reverse=True)
 
 
-def _enclosing_rim(grid, choices, tolerance, engine):
+def _enclosing_rim(grid, choices, tolerance, engine, *, partial=False):
     """Distinguish fragments of a single overlay from independent regions."""
     if any(p._shares_edge(q) for i, p in enumerate(choices) for q in choices[i + 1 :]):
         return None
@@ -766,14 +786,28 @@ def _enclosing_rim(grid, choices, tolerance, engine):
     if survey is None:
         return None
     mask, color = survey.mask, survey.color
+    if partial and (
+        cv2.countNonZero(mask) < 1.25 * cv2.countNonZero(choices[0].mask)
+        or not native.shared_tint(grid.image, mask)
+    ):
+        return None
     # An unfilled loop inside the tint can be an exclusion. Only count
     # it as such if the measured hole explains the complete stroke and
     # its interior has little support as a filled object.
     gaps = None
+    terrain = False
     for item in choices:
         size = cv2.countNonZero(item.mask)
         common = cv2.countNonZero(cv2.bitwise_and(mask, item.mask))
         if common >= 0.67 * size:
+            continue
+        if (
+            item is not choices[0]
+            and item.method in ("fill", "blocks")
+            and common < 0.04 * size
+            and native.shared_tint(grid.image, mask, item.mask)
+        ):
+            terrain = True
             continue
         if item.method != "stroke" or item.support > 0.25 or common > 0.3 * size:
             return None
@@ -793,7 +827,8 @@ def _enclosing_rim(grid, choices, tolerance, engine):
         result = merged.result(grid, tolerance, engine, single=False)
     except ValueError:
         return None
-    if not result.diagnostics.get("outline_support"):
+    support = result.diagnostics.get("outline_support")
+    if not support or ((terrain or partial) and support < 0.91):
         return None
     result.diagnostics["coating_reconstructed"] = True
     if survey.estimated_islands:
@@ -830,13 +865,18 @@ def select(grid, candidates, tolerance, *, guided=False, engine=None):
             break
     if not selected:
         return None
-    if (
-        single
-        and not survey
-        and lead.support < 0.80
-        and not selected[0].diagnostics.get("outline_support")
-    ):
-        resolved = _enclosing_rim(grid, [lead], tolerance, engine)
+    if single and not survey and not selected[0].diagnostics.get("outline_support"):
+        # A road can split the overlay into fragments that each look
+        # convincing on their own. Require a larger, independently traced
+        # rim and evidence of the same wash over multiple backgrounds.
+        partial = lead.support >= 0.80
+        if partial and not (
+            lead.method == "fill"
+            and isinstance(selected[0].pixel_geometry, Polygon)
+            and selected[0].pixel_geometry.interiors
+        ):
+            return selected[0]
+        resolved = _enclosing_rim(grid, [lead], tolerance, engine, partial=partial)
         if resolved is not None:
             return resolved
         if lead.method == "fill" and selected[0].contour_count > 1:

@@ -157,6 +157,8 @@ PIPELINE_VERSION_OPTIONAL_FILES = (
     "models/districts_v1.onnx.json",
     "models/neighbors_v1.onnx",
     "models/neighbors_v1.onnx.json",
+    "models/corners_v1.onnx",
+    "models/corners_v1.onnx.json",
     "models/parcels_v1.onnx",
     "models/parcels_v1.onnx.json",
     "ocr_models/ch_PP-OCRv4_det_infer.onnx",
@@ -246,7 +248,8 @@ def runtime_dependency_versions(packages: tuple[str, ...]):
 
 def runtime_dependency_signature(packages: tuple[str, ...]) -> str:
     versions = [
-        f"{package}={package_version}" for package, package_version in runtime_dependency_versions(packages)
+        f"{package}={package_version}"
+        for package, package_version in runtime_dependency_versions(packages)
     ]
     versions.append(f"cv2={cv2_runtime_version()}")
     return ",".join(versions)

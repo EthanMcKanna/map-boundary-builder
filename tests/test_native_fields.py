@@ -33,6 +33,8 @@ def test_shared_network_matches_portable_graph(native, path):
     assert net.name == spec.name
     if spec.name == "text":
         sizes = [(3, 32, 101), (2, 32, 248)]
+    elif spec.name == "corner":
+        sizes = [(1, 32, 40), (9, 32, 40)]
     elif isinstance(spec.shape[2], int):
         sizes = [(1, spec.shape[2], spec.shape[3])] * 2
     else:
@@ -70,6 +72,9 @@ def test_rejects_changed_weights_and_invalid_tensor_shapes(native):
     text = native.Net((ROOT / "caption_v1.onnx").read_bytes())
     with pytest.raises(ValueError):
         text.run(ok[:, :1], 1)
+    corners = native.Net((ROOT / "corners_v1.onnx").read_bytes())
+    with pytest.raises(ValueError):
+        corners.run(np.zeros((1, 4, 32, 39), np.float32), 1)
 
 
 def test_replaced_field_uses_portable_backend(native, tmp_path, monkeypatch):

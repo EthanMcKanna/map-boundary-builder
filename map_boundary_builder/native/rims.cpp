@@ -1,6 +1,7 @@
-#include "pixels.hpp"
+#include "regions.hpp"
 #include "rings.hpp"
 
+#include <bit>
 #include <optional>
 #include <pybind11/stl.h>
 #include <queue>
@@ -410,6 +411,7 @@ struct Outline {
     double coverage = 0, score = 0;
     Pigment ink{};
     double step = 0;
+    int polarity = 1;
 };
 
 // A colour-difference ridge can vanish in a JPEG thumbnail. Measure the
@@ -917,6 +919,24 @@ Ring straight(const Ring& pixels, double side, double spacing, double gap_fracti
 // shield can have the right colour on its edge, but rarely carries the
 // same inside/outside step. A pair of tight turns on a very short edge
 // also requires stronger evidence than an uninterrupted line.
+// Largest one-sided discrepancy of the coarse surface from the fitted outline.
+double deviation(const Ring& guide, const Ring& poly, double side) {
+    double high = 0;
+    for (P p : guide) {
+        double closest = side * side;
+        for (size_t j = 1; j < poly.size(); ++j) {
+            P d = poly[j] - poly[j - 1], e = p - poly[j - 1];
+            double t = std::clamp(dot(e, d) / std::max(1.e-6, dot(d, d)), 0., 1.);
+            P u = e - d * t;
+            closest = std::min(closest, dot(u, u));
+            if (closest <= high)
+                break;
+        }
+        high = std::max(high, closest);
+    }
+    return std::sqrt(high) / side;
+}
+
 struct RimFit {
     const Ridge& ridge;
     double low, high, side, spacing;
@@ -925,6 +945,15 @@ struct RimFit {
     Pigment ink;
     Outline& best;
     bool estimated_surface;
+    const Ring& guide;
+    // A street can be stronger than the perimeter, especially in a
+    // monochrome image. Penalize a shortcut only if it is appreciably
+    // farther than the normal uncertainty on the underlying surface.
+    double departure(const Ring& poly) const {
+        if (!estimated_surface || guide.empty() || guide.size() > 128 || poly.size() > 96)
+            return 0;
+        return std::clamp(2.2 * (deviation(guide, poly, side) - .034), 0., .22);
+    }
 
     void evaluate(Ring poly) const {
         if (poly.size() < 4)
@@ -965,8 +994,10 @@ struct RimFit {
             .90 * scan.size() / samples -
             .04 * kinks *
                 (estimated_surface && step < .94 ? 1 : std::clamp((.97 - coverage) * 10., 0., 1.));
+        if (score > best.score)
+            score -= departure(poly);
         if (score > best.score && simple(poly))
-            best = {std::move(poly), coverage, score, ink, step};
+            best = {std::move(poly), coverage, score, ink, step, ridge.polarity};
     }
 
     void solve(const Ring& pixels, double pitch) const {
@@ -1006,6 +1037,679 @@ double median(std::vector<double>& values) {
     return *mid;
 }
 
+// Measure near-neutral lettering over a corner independently of the
+// boundary colour. Sum both horizontally and vertically to support
+// rotated captures. Coordinates and returned distances are in pixels.
+struct Caption {
+    int dim = -1;
+    double shift = 0, height = 0, score = 0;
+};
+Caption lettering(const RGB& rgb, P x, double side, bool night) {
+    int stride = std::max(1, int(side / 960));
+    int p = int(std::round(x[0])), q = int(std::round(x[1])), r = int(.125 * side);
+    int l = std::max(0, p - r), t = std::max(0, q - r);
+    int w = 1 + (std::min(rgb.w - 1, p + r) - l) / stride,
+        h = 1 + (std::min(rgb.h - 1, q + r) - t) / stride;
+    if (w < 4 || h < 4)
+        return {};
+    Mask foreground(w * h);
+    std::array<std::vector<int>, 2> count{std::vector<int>(w), std::vector<int>(h)};
+    for (int j = 0; j < h; ++j)
+        for (int i = 0; i < w; ++i) {
+            Ink c(rgb.at(l + i * stride, t + j * stride));
+            if ((night ? c.g > 155 : c.g < 122) && c.chroma() < 51) {
+                foreground[j * w + i] = 1;
+                ++count[0][i];
+                ++count[1][j];
+            }
+        }
+    Caption best;
+    double scale = side / stride;
+    for (int k : {1, 0}) {
+        int n = k ? h : w, len = k ? w : h;
+        auto occupied = [&](int i) { return count[k][i] > .0112 * scale; };
+        for (int i = 0; i < n;) {
+            if (!occupied(i)) {
+                ++i;
+                continue;
+            }
+            int start = i, finish = i;
+            int dark = 0;
+            while (i < n && i <= finish + 1 + 2 * int(.0018 * scale)) {
+                if (occupied(i))
+                    finish = i;
+                dark += count[k][i++];
+            }
+            int height = finish - start + 1;
+            if (height < std::max(3., .004 * scale) || height > .046 * scale)
+                continue;
+            int low = len, high = -1;
+            for (int a = 0; a < len; ++a) {
+                int hits = 0;
+                for (int b = start; b <= finish; ++b)
+                    hits += foreground[k ? b * w + a : a * w + b];
+                if (hits >= .16 * height) {
+                    low = std::min(low, a);
+                    high = a;
+                }
+            }
+            if (high - low < std::max(1.7 * height, .034 * scale))
+                continue;
+            double along = (x[1 - k] - (k ? l : t)) / stride;
+            double shift = (k ? t : l) + stride * .5 * (start + finish) - x[k];
+            double gap = stride * std::max({0., low - along, along - high});
+            if (gap > .035 * side)
+                continue;
+            double score =
+                dark / (1 + (.35 * std::abs(shift) + gap) / (.028 * side)) / std::sqrt(height);
+            if (score > best.score)
+                best = {k, shift, double(height * stride), score};
+        }
+    }
+    return best;
+}
+
+// A district corner can be hidden by a label. A line fit to the label
+// itself can also look like a plausible (shorter) edge. Learn the actual
+// profile of the border around the rest of this image and compare just
+// the alternatives in the interrupted section.
+struct Profile {
+    const Ridge& ridge;
+    double side, reach, winding;
+    using Values = std::array<double, 7>;
+    Values expected;
+    double gain;
+    bool color = false;
+
+    Values sample(P p, P towards) const {
+        auto at = [&](double distance) { return ridge.level(p + towards * distance); };
+        return {at(-reach), at(-2), at(-1), at(0), at(1), at(2), at(reach)};
+    }
+    double match(const Values& values) const {
+        Values error;
+        for (int k = 0; k < 7; ++k)
+            error[k] = std::abs(values[k] - expected[k]) / gain;
+        double average = 0;
+        for (int k = 1; k < 6; ++k)
+            average += error[k] * .2;
+        return .23 * std::max(0., 1 - error[3] / .64) + .32 * std::max(0., 1 - average / .51) +
+               .21 * std::max(0., 1 - error[0] / .39) + .24 * std::max(0., 1 - error[6] / .48);
+    }
+
+    bool measure(const Ring& ring) {
+        auto contour = uniform(ring, std::max(1., side / 360));
+        if (contour.size() < 48)
+            return false;
+        std::vector<Values> samples;
+        for (int j = 0; j < int(contour.size()); ++j)
+            samples.push_back(sample(contour[j], direction(contour, j, 3) * winding));
+        std::vector<double> layer(samples.size());
+        for (int k = 0; k < 7; ++k) {
+            for (size_t j = 0; j < samples.size(); ++j)
+                layer[j] = samples[j][k];
+            expected[k] = median(layer);
+        }
+        gain = expected[3] - std::max(expected[6], expected[0]);
+        if (gain < (color ? 25 : 35) || expected[6] - expected[0] < 12)
+            return false;
+        double quality = 0;
+        for (auto& s : samples)
+            quality += match(s);
+        return quality > (color ? .54 : .66) * samples.size();
+    }
+    // Integrate excess agreement per pixel, so a long detour through
+    // unrelated background loses to a short gap between visible strokes.
+    double integral(P a, P b, int limit = 100) const {
+        double size = length(b - a);
+        if (size < .01)
+            return 0;
+        P ray = normal(b - a) * (winding / size);
+        int count = std::clamp(int(size + .5), 1, limit);
+        double sum = 0;
+        for (int j = 0; j < count; ++j)
+            sum += match(sample(a + (b - a) * ((j + .5) / count), ray)) - .32;
+        return sum * size / count;
+    }
+    // Estimate the principal directions from the visible sides. Fold
+    // the orientations modulo a quarter-turn so perpendicular sides
+    // vote for the same pair of directions even on a rotated capture.
+    std::optional<P> grid(const Ring& ring) const {
+        P sum{0, 0};
+        double total = 0;
+        for (size_t i = 1; i < ring.size(); ++i) {
+            P v = ring[i] - ring[i - 1];
+            double w = length(v);
+            if (w < .042 * side)
+                continue;
+            double angle = 4 * std::atan2(v[1], v[0]);
+            sum = sum + P{std::cos(angle), std::sin(angle)} * w;
+            total += w;
+        }
+        if (total <= 0 || length(sum) < .56 * total)
+            return {};
+        double angle = .25 * std::atan2(sum[1], sum[0]);
+        return P{std::cos(angle), std::sin(angle)};
+    }
+
+    void mend(Ring& ring) const {
+        for (int cycle = 0; cycle < 2; ++cycle)
+            if (!edit(ring))
+                break;
+    }
+    bool edit(Ring& ring) const {
+        int n = int(ring.size() - 1);
+        Ring revised;
+        bool connector = false;
+        auto axes = grid(ring);
+        std::vector<double> sizes(n), evidence(n);
+        for (int i = 0; i < n; ++i) {
+            sizes[i] = length(ring[i + 1] - ring[i]);
+            evidence[i] = integral(ring[i], ring[i + 1]);
+        }
+        double best = 0;
+        // Bound the search even on a large image with many short sides.
+        int budget = 1800;
+        for (int k = 0; k < n && budget > 0; ++k) {
+            double dab = sizes[k];
+            if (dab < .015 * side || evidence[k] < .20 * dab)
+                continue;
+            P a = ring[k], b = ring[k + 1], u = (b - a) * (1 / dab);
+            double base = 0, arc = 0;
+            for (int edges = 0; edges <= std::min(10, n - 3) && budget > 0; ++edges) {
+                int j = (k + 1 + edges) % n;
+                if (edges) {
+                    base += evidence[(j + n - 1) % n];
+                    arc += sizes[(j + n - 1) % n];
+                    if (arc > .179 * side)
+                        break;
+                    if (arc < 3 || base > .25 * arc)
+                        continue;
+                }
+                double dcd = sizes[j];
+                if (dcd < .015 * side || evidence[j] < .20 * dcd)
+                    continue;
+                P c = ring[j], d = ring[j + 1], v = (d - c) * (1 / dcd);
+                double det = dot(u, normal(v));
+                auto consider = [&](Ring points, double improvement) {
+                    if (improvement <= best)
+                        return;
+                    for (P p : points)
+                        if (p[0] < 0 || p[1] < 0 || p[0] >= ridge.rgb.w || p[1] >= ridge.rgb.h)
+                            return;
+                    bool adding = points.size() == 2 && edges > 0 && arc < .035 * side;
+                    for (int i = edges + 2; i <= n; ++i)
+                        points.push_back(ring[(k + i) % n]);
+                    points.push_back(points.front());
+                    if (points.size() < 4 || signed_area(points) * winding <= 0 || !simple(points))
+                        return;
+                    best = improvement;
+                    revised = std::move(points);
+                    connector = adding;
+                };
+                auto change = [&](double first, double second, P p, P q) {
+                    double score = first < 0 ? -integral(p, b) : integral(b, p);
+                    score += second < 0 ? -integral(c, q) : integral(q, c);
+                    return score - base;
+                };
+                // Test a single intersection, a straight continuation, and a short
+                // connecting side. Score only the lengths that would change.
+                if (edges && std::abs(det) > .23) {
+                    P x = b + u * (dot(c - b, normal(v)) / det);
+                    double first = dot(x - b, u), second = dot(c - x, v);
+                    if (std::max(std::abs(first), std::abs(second)) < .109 * side &&
+                        std::min(dab + first, dcd + second) > .017 * side) {
+                        double score = change(first, second, x, x);
+                        if (axes) {
+                            auto aligned = [&](P d) {
+                                return std::min(std::abs(dot(d, *axes)),
+                                                std::abs(dot(d, normal(*axes)))) < .07;
+                            };
+                            if (aligned(u) && aligned(v))
+                                score += .078 * arc;
+                            else
+                                score -= .026 * arc;
+                        }
+                        consider({x}, score - .025 * arc - .0012 * side);
+                    }
+                }
+                if (edges > 1 && dot(u, v) > .99 && arc > 5) {
+                    P l = b - u * std::min(.025 * side, dab * .75);
+                    P r = c + v * std::min(.025 * side, dcd * .75);
+                    double gain = integral(l, r) - integral(l, b) - integral(c, r) - base;
+                    if (gain > .085 * arc && std::abs(dot(c - b, normal(u))) < .005 * side)
+                        consider({}, gain);
+                }
+                P axis;
+                if (dot(u, v) > .993 && edges) {
+                    axis = (u + v) * .5;
+                    if (std::abs(dot(c - b, normal(axis))) < .012 * side)
+                        continue;
+                } else if (axes && std::abs(det) > .23 && std::abs(det) < .985) {
+                    axis = std::min(std::abs(dot(*axes, u)), std::abs(dot(*axes, v))) > .4
+                               ? *axes
+                               : normal(*axes);
+                    if (std::min(std::abs(dot(axis, u)), std::abs(dot(axis, v))) < .35)
+                        continue;
+                } else
+                    continue;
+                if (!edges) {
+                    double span = std::min({.03 * side, dab * .65, dcd * .65});
+                    if (std::min(integral(b - u * span, b), integral(c, c + v * span)) > .20 * span)
+                        continue;
+                }
+                double mid = .5 * dot(c - b, axis),
+                       range = std::min(.075 * side, std::abs(mid) * 1.2 + .042 * side);
+                // Slide a connector perpendicular to the dominant axis and
+                // intersect it with the two supported edges.
+                int count = std::clamp(int(range + .5), 5, 48);
+                for (int i = -count; i <= count && --budget > 0; ++i) {
+                    double dx = mid + i * range / count;
+                    double first = dx / dot(axis, u), second = (2 * mid - dx) / dot(axis, v);
+                    if (first + dab < .018 * side || second + dcd < .018 * side ||
+                        std::max(std::abs(first), std::abs(second)) > .105 * side)
+                        continue;
+                    P p = b + u * first, q = c - v * second;
+                    if (length(q - p) < .012 * side || length(q - p) > .147 * side)
+                        continue;
+                    double connection = integral(p, q);
+
+                    double score = connection + change(first, second, p, q);
+                    consider({p, q}, score - .052 * arc - .035 * std::abs(mid - dx) -
+                                         (edges ? .002 * side : .004 * side));
+                }
+            }
+        }
+        if (best > 0 && connector && !color) {
+            P step = revised[1] - revised[0], center = (revised[0] + revised[1]) * .5;
+            if (length(step) < .047 * side) {
+                auto text = lettering(ridge.rgb, center, side, ridge.polarity > 0);
+                if (text.dim >= 0 && std::abs(step[text.dim]) > .85 * length(step) &&
+                    std::abs(text.shift) + .5 * length(step) <= .84 * text.height + .002 * side)
+                    return false;
+            }
+        }
+        if (best > 0)
+            ring = std::move(revised);
+        return best > 0;
+    }
+};
+
+// The two longest approaches can be visible while the point where they
+// meet is covered. Project the patch onto the bisector and its transverse
+// direction. In these coordinates the rays have slopes +1 and -1, so a
+// single reader handles rotated images and both wide and narrow turns.
+struct Turn {
+    int from, to, edges;
+    P x, u, v, axis;
+    double left, right;
+    int hits;
+
+    static constexpr int bins = 40, across = 32;
+    static constexpr double pitch = .003;
+    static constexpr int plane = bins * across;
+    void sample(const Ridge& ridge, double side, double peak, double fill, double paper, bool night,
+                float* out) const {
+        P transverse = (u - v) * .5;
+        for (int i = 0; i < bins; ++i) {
+            P center = x + axis * ((i - 4) * pitch * side);
+            for (int j = 0; j < across; ++j) {
+                P p = center + transverse * ((j - 15.5) * .0065 * side);
+                auto c = ridge.rgb.bilinear(p[0], p[1]);
+                double level = ridge.polarity * (ridge.a == 3 ? .30 * c[0] + .59 * c[1] + .11 * c[2]
+                                                              : double(c[ridge.a] - c[ridge.b]));
+                double sat =
+                    *std::max_element(c.begin(), c.end()) - *std::min_element(c.begin(), c.end());
+                int k = j * bins + i;
+                out[k] = std::clamp((level - fill) / std::max(12., peak - fill), -2., 2.);
+                out[k + plane] =
+                    std::clamp((level - paper) / std::max(12., fill - paper) - .5, -2., 2.);
+                out[k + 2 * plane] = (c[1] - 128) / (night ? 105.f : -105.f);
+                out[k + 3 * plane] = std::clamp(sat / 82 - (ridge.a == 3 ? 1.4 : .6), -2., 2.);
+            }
+        }
+    }
+
+    Ring resolve(const Ring& ring, const RGB& rgb, double side, const float* result,
+                 const Profile* profile) const {
+        // Each side has a distribution along the bisector. The first
+        // two bins mean the rays do not describe a corner here. Local
+        // mass around each peak measures ambiguity independently.
+        double rejected = 0, point = 0, confidence = 1;
+        std::array<double, 2> offset;
+        for (int k = 0; k < 2; ++k) {
+            int peak = 0;
+            for (int i = 0; i < bins; ++i) {
+                if (!std::isfinite(result[2 * i + k]))
+                    return {};
+                if (result[2 * i + k] > result[2 * peak + k])
+                    peak = i;
+            }
+            double total = 0, local = 0, sum = 0, bad = 0, sharp = 0;
+            for (int i = 0; i < bins; ++i) {
+                double w = std::exp(result[2 * i + k] - result[2 * peak + k]);
+                total += w;
+                if (i < 2)
+                    bad += w;
+                else if (i < 7)
+                    sharp += w;
+                if (std::abs(i - peak) <= 2) {
+                    local += w;
+                    sum += w * (i - 4);
+                }
+            }
+            rejected += .5 * bad / total;
+            point += .5 * sharp / total;
+            confidence = std::min(confidence, local / total);
+            offset[k] = sum / local * pitch * side;
+        }
+        bool distinct = point < .065 && rejected < .18 && confidence > .45 &&
+                        std::min(offset[0], offset[1]) > .018 * side &&
+                        std::abs(offset[0] - offset[1]) < .011 * side;
+        bool sharp = point > .56 && rejected < .20 && confidence > .54 && edges &&
+                     (edges > 1 || std::max(left, right) > .03 * side) &&
+                     std::min(offset[0], offset[1]) < .004 * side &&
+                     std::max(offset[0], offset[1]) < .007 * side;
+        if (!distinct && !sharp && (rejected > .27 || confidence < .67))
+            return {};
+        if (point > .6 || sharp) {
+            if (!edges)
+                return {};
+            offset = {0., 0.};
+        } else if (point > .36 || *std::min_element(offset.begin(), offset.end()) < .006 * side ||
+                   *std::max_element(offset.begin(), offset.end()) > .095 * side)
+            return {};
+        double change = std::max(std::abs(left - offset[0]), std::abs(right - offset[1]));
+        if (edges < 2 && change < std::max(2., .005 * side))
+            return {};
+        if (!distinct && !sharp && confidence < .79 && change > .03 * side)
+            return {};
+        Ring path{x + u * offset[0]};
+        if (offset[1] > 0)
+            path.push_back(x + v * offset[1]);
+        for (P p : path)
+            if (p[0] < 0 || p[1] < 0 || p[0] >= rgb.w || p[1] >= rgb.h)
+                return {};
+        const int n = int(ring.size() - 1);
+        if (profile) {
+            // When the patch is ambiguous, require the proposed segments
+            // to explain more of the observed rim than the ones they replace.
+            auto score = [&](P a, P b) { return profile->integral(a, b) + .13 * length(b - a); };
+            double prior = 0, revised = 0;
+            for (int j = 0; j < edges; ++j)
+                prior += score(ring[(from + 1 + j) % n], ring[(from + 2 + j) % n]);
+            if (path.size() == 2)
+                revised = score(path[0], path[1]);
+            P b = ring[from + 1], c = ring[to];
+            if (offset[0] > left)
+                prior += score(path.front(), b);
+            else
+                revised += score(b, path.front());
+            if (offset[1] > right)
+                prior += score(c, path.back());
+            else
+                revised += score(path.back(), c);
+            if (confidence < .67 &&
+                (prior > revised || (hits >= 2 && edges == 1 && prior > .7 * revised)))
+                return {};
+        }
+        if (std::min(length(path.front() - ring[from]), length(path.back() - ring[to + 1])) <
+            .025 * side)
+            return {};
+        for (int j = 1; j < n - edges; ++j)
+            path.push_back(ring[(to + j) % n]);
+        path.push_back(path.front());
+        if (path.size() < 4 || signed_area(path) * signed_area(ring) <= 0 || !simple(path))
+            return {};
+        return path;
+    }
+};
+
+// Keep intact corners unchanged. Find pairs of long, visible sides of
+// a short interrupted run. The intersection and normals define a local
+// coordinate system independent of zoom, rotation and stroke thickness.
+struct TurnScan {
+    const Ridge& ridge;
+    double side, winding = 0, base = 0, gain = 0, bare = 0;
+    bool night = false;
+    bool ink(P p) const { return ridge.level(p) > base + .43 * gain; }
+    bool measure(const Ring& poly) {
+        winding = signed_area(poly) > 0 ? 1. : -1.;
+        std::vector<double> top, fill, background, paper;
+        auto samples = uniform(poly, std::max(1., side / 270));
+        if (samples.size() < 48)
+            return false;
+        for (int i = 0; i < int(samples.size()); ++i) {
+            P p = samples[i], ray = direction(samples, i, 3) * (.012 * side * winding);
+            top.push_back(ridge.level(p));
+            fill.push_back(ridge.level(p + ray));
+            P q = p - ray;
+            background.push_back(ridge.rgb.bilinear(q[0], q[1])[1]);
+            paper.push_back(ridge.level(q));
+        }
+        base = median(fill);
+        gain = median(top) - base;
+        bare = median(paper);
+        if (gain < 16)
+            return false;
+        night = median(background) < 128;
+        return true;
+    }
+    std::vector<Turn> find(const Ring& poly, bool model) const {
+        const auto& rgb = ridge.rgb;
+        std::vector<Turn> turns;
+        const int n = int(poly.size()) - 1;
+        if (n < 4)
+            return {};
+        std::vector<int> strong;
+        for (int j = 0; j < n; ++j)
+            if (length(poly[j + 1] - poly[j]) >= (model ? .084 : .089) * side)
+                strong.push_back(j);
+        if (strong.size() < 2)
+            return {};
+        for (int jump = 1; jump <= (model && strong.size() > 2 ? 2 : 1); ++jump)
+            for (size_t z = 0; z < strong.size(); ++z) {
+                int i = strong[z], j = strong[(z + jump) % strong.size()];
+                int k = (j - i + n) % n - 1;
+                if (k > 9)
+                    continue;
+                P a = poly[i], b = poly[i + 1], c = poly[j], d = poly[j + 1];
+                P u = (a - b) * (1 / length(a - b)), v = (d - c) * (1 / length(d - c));
+                double det = dot(normal(v), u);
+                if (dot(u, v) < (model ? -.48 : -.43) || dot(u, v) > (model ? .87 : .86) ||
+                    det * winding < 0)
+                    continue;
+                P x = b + u * (dot(c - b, normal(v)) / det);
+                if (x[0] < 0 || x[1] < 0 || x[0] >= rgb.w || x[1] >= rgb.h)
+                    continue;
+                P axis = (u + v) * (1 / length(u + v));
+                // Parameterize both rays by their projection onto the
+                // bisector. All predicted and measured offsets use this unit.
+                double cosine = dot(axis, u);
+                u = u * (1 / cosine);
+                v = v * (1 / cosine);
+                if (std::min(dot(b - x, axis), dot(c - x, axis)) < (model ? -.030 : -.014) * side)
+                    continue;
+                int hits = 0;
+                bool nearby = true;
+                for (int m = 0; m <= k; ++m) {
+                    P p = poly[(i + 1 + m) % n];
+                    if (length(p - x) > (model ? .23 : .109) * side) {
+                        nearby = false;
+                        break;
+                    }
+                    if (m == k)
+                        break;
+                    P q = poly[(i + 2 + m) % n];
+                    for (int r = 2; r <= 8; ++r)
+                        hits += ink(p + (q - p) * (.1 * r));
+                }
+                if (!nearby)
+                    continue;
+                if (jump > 1 || hits > (model ? .68 : .23) * 7 * k) {
+                    if (!model || k < 1 || k > 3)
+                        continue;
+                    auto extension = [&](P dir, P start) {
+                        double d = dot(start - x, axis);
+                        if (d < .03 * side)
+                            return 0.;
+                        double sum = 0;
+                        for (int r = 1; r <= 10; ++r) {
+                            P p = x + dir * (d * (1. - .079 * r));
+                            sum += ink(p);
+                        }
+                        return sum;
+                    };
+                    double l = extension(u, b), r = extension(v, c);
+                    if (l + r < 7 || std::min(l, r) < 2)
+                        continue;
+                }
+                if (model && !k) {
+                    int covered = 0;
+                    for (int q = 0; q <= 3; ++q)
+                        for (auto dir : {u, v})
+                            covered += ink(x + dir * (.0097 * q * side));
+                    if (covered > 5)
+                        continue;
+                }
+                turns.push_back({i, j, k, x, u, v, axis, dot(b - x, axis), dot(c - x, axis), hits});
+            }
+
+        return turns;
+    }
+    // A clearly positioned caption is enough to place a sharp or
+    // truncated corner when the adjacent strokes agree on their ends.
+    bool complete(Ring& poly) const {
+        const auto& rgb = ridge.rgb;
+        const int n = int(poly.size()) - 1;
+        for (auto& turn : find(poly, false)) {
+            auto [i, j, k, x, u, v, axis, left, right, hits] = turn;
+            P a = poly[i], d = poly[j + 1];
+            auto end = [&](P dir) {
+                unsigned history = 0;
+                for (int r = 0; r < .10 * side; ++r) {
+                    history = ((history << 1) | ink(x + dir * r)) & 31;
+                    if (r >= 4 && std::popcount(history) >= 3)
+                        return double(r - 4);
+                }
+                return side;
+            };
+            double first = end(u), last = end(v);
+            double lo = std::min(first, last), hi = std::max(first, last);
+            if ((k == 0 && lo < .012 * side) || hi > .095 * side || lo > .086 * side)
+                continue;
+            Caption word = lettering(rgb, x, side, night);
+            if (word.dim < 0)
+                continue;
+            double inc = axis[word.dim], t = word.shift * inc;
+            // A caption across the bisector can hide a clipped tip. The
+            // visible ends on both sides must agree with the text position.
+            // A caption centred on the intersection can hide a sharp vertex.
+            double distance = 0;
+            if (std::abs(inc) > .84 && t > .016 * side && t < .084 * side && lo > .012 * side &&
+                std::abs(.5 * (lo + hi) - t) < word.height + .012 * side) {
+                distance = .63 * t + .37 * (.77 * lo + .23 * hi - .26 * word.height);
+                if (distance < .021 * side)
+                    continue;
+                if (k == 1 &&
+                    std::max(std::abs(left - distance), std::abs(right - distance)) < .004 * side)
+                    continue;
+            } else {
+                if (k == 0 || hits > .12 * 7 * k)
+                    continue;
+                bool across = std::abs(inc) > .84 && std::abs(word.shift) < .013 * side &&
+                              lo < .022 * side && hi < .043 * side;
+                bool along = std::abs(inc) < .40 && std::abs(word.shift) < .021 * side &&
+                             hi < .060 * side &&
+                             (lo < .013 * side ||
+                              (k > 1 && lo * std::abs(v[word.dim] - u[word.dim]) < 1.12 * word.height));
+                if (!across && !along)
+                    continue;
+            }
+            if (std::min(length(x - a), length(x - d)) - distance / dot(axis, u) < .041 * side)
+                continue;
+            Ring alt{x + u * distance};
+            if (distance > 0)
+                alt.push_back(x + v * distance);
+            if (std::any_of(alt.begin(), alt.end(), [&](P p) {
+                    return p[0] < 0 || p[1] < 0 || p[0] >= rgb.w || p[1] >= rgb.h;
+                }))
+                continue;
+            for (int r = 1; r < n - k; ++r)
+                alt.push_back(poly[(j + r) % n]);
+            alt.push_back(alt.front());
+            if (alt.size() >= 4 && signed_area(alt) * winding > 0 && simple(alt)) {
+                poly = std::move(alt);
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+void corners(const RGB& rgb, Outline& best, const py::object& reader) {
+    auto& poly = best.polygon;
+    if (poly.size() < 5 || poly.size() > 49 || best.coverage < .79)
+        return;
+    double side = std::min(rgb.w, rgb.h);
+    if (side < 200)
+        return;
+    Ridge ridge{rgb, best.polarity, 0, best.ink.a, best.ink.b};
+    Profile profile{ridge, side, std::clamp(.012 * side, 4., 24.), signed_area(poly) > 0 ? 1. : -1.,
+                    {},    0};
+    profile.color = ridge.a < 3;
+    // Require a strong step across a colour rim. A nearby badge can otherwise
+    // look like a bend, even when its interior is a different shade.
+    bool reliable = profile.color ? best.coverage > .965 || best.step > .83 : best.step >= .42;
+    bool measured = profile.measure(poly);
+    if (reliable && measured)
+        profile.mend(poly);
+
+    if (poly.size() < 5 || poly.size() > 49)
+        return;
+    TurnScan scan{ridge, side};
+    if (!scan.measure(poly))
+        return;
+    bool changed = scan.complete(poly);
+    if (reader.is_none() || (changed && !scan.measure(poly)) || scan.base - scan.bare < 10)
+        return;
+    // For partial evidence, batch both sides of the remaining breaks.
+    // Only replace one turn per trace. Every other candidate was measured
+    // against the original vertices and could depend on the edited side.
+    auto turns = scan.find(poly, true);
+    if (turns.empty() || turns.size() > 10)
+        return;
+
+    const int batch = int(turns.size());
+    std::vector<float> answers;
+    {
+        py::gil_scoped_acquire lock;
+        Floats patches({batch, 4, Turn::across, Turn::bins});
+        {
+            float* data = patches.mutable_data();
+            py::gil_scoped_release release;
+            for (int k = 0; k < batch; ++k)
+                turns[k].sample(ridge, side, scan.base + scan.gain, scan.base, scan.bare, scan.night,
+                                data + k * 4 * Turn::plane);
+        }
+        auto reply = reader(patches);
+        if (reply.is_none())
+            return;
+        auto logits = reply.cast<Floats>();
+        if (logits.ndim() != 3 || logits.shape(0) != batch || logits.shape(1) != Turn::bins ||
+            logits.shape(2) != 2)
+            throw std::invalid_argument("Unexpected corner response");
+        answers.assign(logits.data(), logits.data() + logits.size());
+    }
+    for (int k = 0; k < batch; ++k) {
+        auto result = turns[k].resolve(poly, rgb, side, answers.data() + 2 * k * Turn::bins,
+                                       measured ? &profile : nullptr);
+        if (!result.empty()) {
+            poly = std::move(result);
+            break;
+        }
+    }
+}
+
 Outline trace_rim(const RGB& rgb, const Ring& exterior, bool tonal, int surface_polarity = 0) {
     if (!valid_shell(rgb, exterior))
         return {};
@@ -1021,6 +1725,7 @@ Outline trace_rim(const RGB& rgb, const Ring& exterior, bool tonal, int surface_
         return {};
 
     Outline best;
+    const Ring guide = surface_polarity ? simplify(exterior, .009 * side) : Ring{};
     std::optional<Pigment> color;
     if (!surface_polarity)
         color = pigment(rgb, path, span, radius * 2, false);
@@ -1052,8 +1757,8 @@ Outline trace_rim(const RGB& rgb, const Ring& exterior, bool tonal, int surface_
         }
         if (high - low < (surface_polarity && side <= 384 ? 12 : 19))
             continue;
-        RimFit fit{ridge,       low, high, double(side),          spacing, radius, span,
-                   path.size(), ink, best, bool(surface_polarity)};
+        RimFit fit{ridge,       low, high, double(side),           spacing, radius, span,
+                   path.size(), ink, best, bool(surface_polarity), guide};
         if (surface_polarity)
             for (double eps : {.002, .004, .007, .012}) {
                 auto initial = simplify(exterior, eps * side);
@@ -1204,7 +1909,7 @@ std::optional<std::array<int, 2>> tone_levels(const Bytes& image) {
     return std::array<int, 2>{light ? 255 - lo : lo, light ? 255 - hi : hi};
 }
 
-py::object band(const Bytes& image, const Ring& shell, int polarity) {
+py::object band(const Bytes& image, const Ring& shell, int polarity, const py::object& reader) {
     RGB rgb(image);
     if (polarity != 1 && polarity != -1)
         throw std::invalid_argument("Expected light or dark ink");
@@ -1212,13 +1917,45 @@ py::object band(const Bytes& image, const Ring& shell, int polarity) {
     {
         py::gil_scoped_release unlock;
         best = trace_rim(rgb, shell, true, polarity);
+        corners(rgb, best, reader);
     }
     if (best.polygon.empty())
         return py::none();
     return py::make_tuple(best.polygon, best.coverage, best.step);
 }
 
-py::object outline(const Bytes& image, const Ring& shell, const std::vector<Ring>& holes, bool tonal) {
+bool prefer_ridge(const RGB& rgb, const Ring& shell, const Outline& first, const Outline& second) {
+    if (second.coverage <= .80)
+        return false;
+    bool coarse = first.polygon.size() > 28 && first.coverage < .93 &&
+                  second.polygon.size() < .5 * first.polygon.size() && second.step > .93;
+    if (coarse)
+        return true;
+    bool strong = second.coverage > .86;
+    bool compare = first.coverage > .86 && first.polygon.size() <= 28 &&
+                   first.polygon.size() <= 1.8 * second.polygon.size() &&
+                   first.coverage + .023 >= second.coverage && second.coverage < .985;
+    if ((strong && !compare) || (!strong && (!first.polygon.empty() || second.step < .55)) ||
+        second.polygon.size() > 60)
+        return strong;
+    double side = std::min(rgb.w, rgb.h);
+    auto guide = simplify(shell, .008 * side);
+    if (guide.size() > 128 || guide.size() < 4)
+        return strong;
+    auto gap = [&](const Ring& p) {
+        return std::max(deviation(guide, p, side), deviation(p, guide, side));
+    };
+    double next = gap(second.polygon);
+    if (!strong)
+        return next < .046;
+    if (next < .027 || deviation(first.polygon, second.polygon, side) < .022)
+        return true;
+    double prev = gap(first.polygon);
+    return !(prev < .042 && prev + .017 < next);
+}
+
+py::object outline(const Bytes& image, const Ring& shell, const std::vector<Ring>& holes, bool tonal,
+                   const py::object& reader) {
     RGB src(image);
     Outline best;
     std::vector<std::pair<size_t, Ring>> traced;
@@ -1228,11 +1965,13 @@ py::object outline(const Bytes& image, const Ring& shell, const std::vector<Ring
         bool strong = best.coverage > .965 && best.ink.a < 3 && best.polygon.size() <= 28;
         if (!strong && (tonal || !best.polygon.empty())) {
             auto ridge = trace_rim(src, shell, tonal);
-            if (ridge.coverage > .86)
+            if (prefer_ridge(src, shell, best, ridge))
                 best = std::move(ridge);
         }
         if (tonal && best.polygon.empty())
             best = trace_hairline(src, shell);
+        if (best.ink.a < 3 || best.step > .4)
+            corners(src, best, reader);
         if (!best.polygon.empty() && best.ink.a < 3 && holes.size() <= 32) {
             for (size_t i = 0; i < holes.size(); ++i) {
                 auto fit = recover(src, holes[i], false, best.ink);
@@ -1250,7 +1989,9 @@ py::object outline(const Bytes& image, const Ring& shell, const std::vector<Ring
 
 void bind_rims(py::module_& m) {
     m.def("tone_levels", &tone_levels);
-    m.def("band", &band);
-    m.def("outline", &outline);
+    m.def("band", &band, py::arg("image"), py::arg("shell"), py::arg("polarity"),
+          py::arg("reader") = py::none());
+    m.def("outline", &outline, py::arg("image"), py::arg("shell"), py::arg("holes"), py::arg("tonal"),
+          py::arg("reader") = py::none());
 }
 } // namespace boundary
