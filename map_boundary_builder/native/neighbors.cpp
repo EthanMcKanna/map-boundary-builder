@@ -110,14 +110,71 @@ struct Sheet {
         return to_ink(median);
     }
 
+    // A separate median can come from a park. Check that a divider
+    // follows this interior on sides which face another painted area.
+    bool divided(const Regions& islands, int id) const {
+        const auto& box = islands.parts[id].box;
+        int transitions = 0, borders = 0;
+        int radius = std::max(3, std::min(w, h) / 54);
+        for (int y = box.y0; y < box.y1; ++y)
+            for (int x = box.x0; x < box.x1; ++x) {
+                int i = y * w + x;
+                if (islands.label[i] != id)
+                    continue;
+                for (int step : {-1, 1, -w, w}) {
+                    if ((step == -1 && x < radius) || (step == 1 && x + radius >= w) ||
+                        (step == -w && y < radius) || (step == w && y + radius >= h))
+                        continue;
+                    if (islands.label[i + step] == id || !region[i + radius * step])
+                        continue;
+                    ++transitions;
+                    for (int j = 1; j <= radius; ++j)
+                        if (wall[i + j * step] > 1.f) {
+                            ++borders;
+                            break;
+                        }
+                }
+            }
+        return transitions > .18 * std::min(w, h) && borders > .62 * transitions;
+    }
+
     // Complete the observed palette with robust samples from the interiors
     // of faces. Some dark maps have only one global peak above the noise.
     void interiors() {
-        Mask core(n);
-        for (int i = 0; i < n; ++i)
-            core[i] = region[i] && wall[i] < -1;
-        core = vote(vote(core, w, h, 1, 9), w, h, 1, 1);
-        Regions islands(core, w, h);
+        auto extract = [&](float threshold) {
+            Mask core(n);
+            for (int i = 0; i < n; ++i)
+                core[i] = region[i] && wall[i] < threshold;
+            return Regions(vote(vote(core, w, h, 1, 9), w, h, 1, 1), w, h);
+        };
+        Regions islands = extract(-1.f);
+        // A faint divider interrupted by a label may join two large
+        // interiors. Look for a split as we move further from doubtful
+        // pixels. Only trust the split into peers, not erosion fragments.
+        auto broad = [&](const Regions& r) {
+            int count = 0, smallest = n, largest = 0, total = 0;
+            for (size_t k = 1; k < r.parts.size(); ++k) {
+                int size = r.parts[k].area;
+                if (size < .045 * n)
+                    continue;
+                ++count;
+                total += size;
+                smallest = std::min(smallest, size);
+                largest = std::max(largest, size);
+            }
+            return std::make_tuple(count, total, smallest / double(std::max(1, largest)));
+        };
+        auto [count, total, ratio] = broad(islands);
+        if (count < 6 && (ratio < .68 || count < int(centers.size()))) {
+            for (float level : {-1.75f, -2.15f, -2.8f}) {
+                Regions trial = extract(level);
+                auto [peers, area, even] = broad(trial);
+                if (area > .64 * total && even > .56 && peers >= 3 && peers > count) {
+                    islands = std::move(trial);
+                    break;
+                }
+            }
+        }
         std::vector<int> ids;
         for (int id = 1; id < int(islands.parts.size()); ++id)
             if (islands.parts[id].area >= .012 * n)
@@ -132,6 +189,12 @@ struct Sheet {
         const bool comparable = ids.size() >= 3 && islands.parts[ids[2]].area >= .045 * n &&
                                 islands.parts[ids[2]].area >= .42 * islands.parts[ids[0]].area;
         std::array<bool, 11> matched{};
+        std::vector<int> divided_face(ids.size(), -1);
+        auto partitioned = [&](size_t k) {
+            if (divided_face[k] < 0)
+                divided_face[k] = divided(islands, ids[k]);
+            return divided_face[k] != 0;
+        };
         for (size_t k = 0; k < ids.size(); ++k) {
             int id = ids[k];
             if (centers.size() > 10)
@@ -141,14 +204,16 @@ struct Sheet {
             // A separate interior can also be a park under the paint.
             // Only resolve a narrow colour interval when there are other
             // independent, broad faces to support a subdivision.
-            bool neighbor = false;
+            bool neighbor = false, partition = false;
             if (piece.area > .045 * n && (centers.size() >= 3 || comparable)) {
                 for (size_t j = 0; j < ids.size(); ++j) {
                     if (j == k || islands.parts[ids[j]].area < .045 * n)
                         continue;
                     float d = difference(samples[j], paint, 2.64f);
-                    if (d > 9 * 9 && d < 18 * 18)
+                    if (d > 9 * 9 && d < 18 * 18) {
                         neighbor = true;
+                        partition |= partitioned(j);
+                    }
                 }
             }
             int slot = -1;
@@ -163,8 +228,11 @@ struct Sheet {
             if (slot >= 0 && !matched[slot]) {
                 centers[slot] = paint;
                 matched[slot] = true;
-            } else
-                add(paint, neighbor ? 9 : 17, true);
+            } else if (ids.size() > 1 || centers.size() < 2)
+                add(paint, neighbor ? 9 : 17,
+                    !(neighbor && comparable && partition &&
+                      islands.parts[ids[2]].area >= .76 * islands.parts[ids[0]].area &&
+                      partitioned(k)));
         }
         if (centers.size() > 10)
             return;
@@ -190,10 +258,10 @@ struct Sheet {
     // A patch of exposed paper may itself have letters on it.
     // Check both the depth of the bare prediction and whether a known
     // pigment continues across this particular opening.
-    Mask openings(const std::vector<float>& cost) {
+    Mask openings(const std::vector<float>& cost, bool outlined) {
         Regions gaps(region, w, h, false);
         struct Count {
-            float depth = 0, sum = 0;
+            float depth = 0, sum = 0, seam = -100;
             int matches = 0, faint = 0;
         };
         std::vector<Count> evidence(gaps.parts.size());
@@ -206,17 +274,30 @@ struct Sheet {
             auto& z = evidence[k];
             z.depth = std::max(z.depth, -inside[i]);
             z.sum -= inside[i];
+            z.seam = std::max(z.seam, wall[i]);
             z.matches += cost[i] < 19 * 19;
             z.faint += cost[i] < 26 * 26;
         }
+        float strongest = 0;
+        for (size_t k = 1; k < gaps.parts.size(); ++k)
+            if (gaps.parts[k].area >= .004 * n)
+                strongest = std::max(strongest, evidence[k].depth);
         Mask fill(gaps.parts.size());
         for (size_t j = 1; j < gaps.parts.size(); ++j) {
             const auto& p = gaps.parts[j];
             if (p.edge || p.area > .08 * n)
                 continue;
             auto z = evidence[j];
-            fill[j] = p.area < .0015 * n || (p.area < .004 * n && z.depth < 2.5f) ||
-                      (z.matches > .60 * p.area && z.sum < 5 * p.area) ||
+            // A word can look like a shallow gap. Look for exposed paper
+            // relative to the other gaps on this map. A divider reaching
+            // the opening provides independent support for a thin rim.
+            float minimum = outlined && z.seam < -2.5f ? 1.8f : 1.f;
+            bool open = p.area >= .0025 * n &&
+                        (z.seam > -1.5f || (p.area >= .0031 * n && z.depth > minimum)) &&
+                        strongest < 4 * z.depth && z.sum >= .30 * p.area && z.faint < .20 * p.area;
+            fill[j] = p.area < .0019 * n ||
+                      (p.area < (outlined ? .006 : .004) * n && z.depth < 2.5f && !open) ||
+                      (z.matches > .60 * p.area && z.sum < 5 * p.area && z.depth < 7.5f) ||
                       (z.faint > .78 * p.area && z.depth < 3.f);
         }
         // A label over an inlet can close it with a weak bridge. If the
@@ -226,14 +307,17 @@ struct Sheet {
         Mask uncertain;
         for (size_t k = 1; k < gaps.parts.size(); ++k) {
             const auto& p = gaps.parts[k];
-            if (p.edge || fill[k] || evidence[k].depth > 2.5f || p.area > .025 * n)
+            if (p.edge || fill[k] || p.area > .025 * n)
                 continue;
             if (uncertain.empty())
                 uncertain.resize(n);
             auto b = p.box;
+            // A divider can carry ink across a real inlet. Away from a
+            // divider, a little continuous tint is enough to keep it closed.
+            float bridge = evidence[k].seam < -1.5f ? .6f : 1.f;
             for (int y = std::max(0, b.y0 - reach); y < std::min(h, b.y1 + reach); ++y)
                 for (int x = std::max(0, b.x0 - reach); x < std::min(w, b.x1 + reach); ++x)
-                    uncertain[y * w + x] = inside[y * w + x] < 1.f;
+                    uncertain[y * w + x] |= inside[y * w + x] < bridge;
         }
         if (!uncertain.empty()) {
             Regions bridges(uncertain, w, h);
@@ -337,6 +421,54 @@ void extend(Mask& ids, int w, int h) {
     }
 }
 
+// Measure travel cost through uncertain ink. Crossing a strong divider
+// or an exposed part of the map should be more expensive than following
+// uninterrupted paint under an inscription.
+void propagate(const Sheet& s, Mask& labels) {
+    int w = s.w, h = s.h;
+    constexpr int unknown = 1 << 27;
+    std::vector<int> dist(s.n);
+    Mask tension(s.n);
+    std::vector<int> band;
+    for (int i = 0; i < s.n; ++i) {
+        if (labels[i])
+            continue;
+        dist[i] = unknown;
+        if (!s.region[i])
+            continue;
+        tension[i] = Byte(std::round(std::clamp((s.wall[i] + 1.75f) * 2.3f, 0.f, 17.f)));
+        band.push_back(i);
+    }
+    auto sweep = [&](int i, int step) {
+        int start = dist[i], cost = start, path = 0;
+        for (int next : {step, step * w, step * (w + 1), step * (w - 1)}) {
+            int j = i + next;
+            int d = dist[j] + ((std::abs(next) == 1 || std::abs(next) == w) ? 3 : 4) + tension[i] +
+                    tension[j];
+            if (d < cost) {
+                cost = d;
+                path = j;
+            }
+        }
+        if (cost != start) {
+            labels[i] = labels[path];
+            dist[i] = cost;
+            return true;
+        }
+        return false;
+    };
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        bool changed = false;
+        for (auto i : band)
+            changed |= sweep(i, -1);
+        for (auto i = band.rbegin(); i != band.rend(); ++i)
+            changed |= sweep(*i, 1);
+        if (!changed)
+            break;
+    }
+    extend(labels, w, h);
+}
+
 struct Face {
     Ink color;
     Mask mask;
@@ -427,12 +559,13 @@ std::vector<Face> seeds(const Sheet& s, const Mask& nearest, const std::vector<f
         connected = vote(vote(connected, w, h, 1, 9), w, h, 1, 1);
         Regions pieces(connected, w, h);
         int id = biggest(pieces);
-        if (!id || pieces.parts[id].area < .018 * n)
+        bool broad = std::count(s.interior.begin(), s.interior.end(), j + 1) > .036 * n;
+        if (!id || pieces.parts[id].area < (broad ? .012 : .018) * n)
             continue;
         int core = 0;
         for (int i = 0; i < n; ++i)
             core += pieces.label[i] == id && s.wall[i] < -.6f;
-        if (core < .012 * n)
+        if (core < (broad ? .009 : .012) * n)
             continue;
         if (faces.size() >= 5)
             return {};
@@ -446,8 +579,20 @@ std::vector<Face> seeds(const Sheet& s, const Mask& nearest, const std::vector<f
                 labels[i] = Byte(faces.size() + 1);
                 ++hits;
             }
-        if (hits)
+        if (hits) {
+            // A label can disconnect the clean samples in a narrow face.
+            // Where several pigments compete for the gap, keep individual
+            // pixels that agree with the median of a connected interior.
+            bool distinct_hue = s.centers.size() > 2;
+            for (int k = 0; k < int(s.centers.size()); ++k)
+                if (k != j && difference(s.centers[j], s.centers[k], 2.f) < 31 * 31)
+                    distinct_hue = false;
+            if (distinct_hue)
+                for (int i = 0; i < n; ++i)
+                    if (s.interior[i] == j + 1 && s.wall[i] < -1.2f && !labels[i] && close[i])
+                        labels[i] = Byte(faces.size() + 1);
             faces.push_back({s.centers[j], Mask(n), 0});
+        }
     }
     return faces;
 }
@@ -507,16 +652,108 @@ void align_exterior(Sheet& s, Mask& exterior, const Mask& labels, const std::vec
     }
 }
 
+// A pale tint and a park may have comparable contrast against white.
+// Grow out from a trusted edge only where one of the known colours
+// continues almost unchanged. Use the same rule for exposed terrain,
+// and preserve both the connectivity and the interior exclusions.
+void follow_pigment(Sheet& s, Mask& exterior, const Mask& labels, const std::vector<Face>& faces) {
+    int w = s.w;
+    if (!s.terrain)
+        s.terrain = exposed_colors(s.rgb, s.background, s.inside);
+    Mask move(s.n);
+    std::vector<int> front;
+    for (int y = 1; y < s.h - 1; ++y)
+        for (int x = 1; x < w - 1; ++x) {
+            int i = y * w + x;
+            if (s.inside[i] < -6.f || s.inside[i] > 5.f || (!s.region[i] && !exterior[i]))
+                continue;
+            Ink p = faces[labels[i] - 1].color;
+            if (p.chroma() < 30)
+                continue;
+            float tint = pixel_cost(s, i, p);
+            if (exterior[i]) {
+                if (tint > 9 * 9 || pixel_cost(s, i, s.background) < 29 * 29)
+                    continue;
+            } else {
+                if (tint < 21 * 21)
+                    continue;
+                bool park = false;
+                for (Ink u : *s.terrain)
+                    if (pixel_cost(s, i, u) < 7 * 7) {
+                        park = true;
+                        break;
+                    }
+                if (!park)
+                    continue;
+            }
+            move[i] = 1;
+            for (int j : {i - w, i + w, i - 1, i + 1})
+                if ((s.region[i] ? exterior[j] : s.region[j] && labels[i] == labels[j])) {
+                    front.push_back(i);
+                    break;
+                }
+        }
+    // Bridge a fine road crossing a broad patch only when the
+    // original image resolves detail at this scale.
+    if (std::min(w, s.h) >= 400 && front.size() > 15 &&
+        std::count(move.begin(), move.end(), 1) > .005 * s.n) {
+        auto joined = close_gaps(move, w, s.h, 2);
+        for (int y = 1; y < s.h - 1; ++y)
+            for (int x = 1; x < w - 1; ++x) {
+                int i = y * w + x;
+                if (joined[i] && s.region[i] && s.inside[i] < 5 &&
+                    pixel_cost(s, i, faces[labels[i] - 1].color) > 16 * 16)
+                    move[i] = 1;
+            }
+    }
+    for (size_t k = 0; k < front.size(); ++k) {
+        int i = front[k];
+        if (!move[i] || !simple_pixel(s.region, i, w))
+            continue;
+        s.region[i] = !s.region[i];
+        exterior[i] = !s.region[i];
+        move[i] = 0;
+        for (int j : {i - w, i + w, i - 1, i + 1})
+            if (move[j] && s.region[j] != s.region[i] && (s.region[j] || labels[i] == labels[j]))
+                front.push_back(j);
+    }
+}
+
 void join_rims(const Sheet& s, Mask& labels) {
     // A caption crossing a genuine exclusion can pinch the ring open
     // by a pixel or two. Keep the rim together only if one face owns
     // almost all of it. A cut shared by several neighbours stays open.
+    Mask near_divider;
     for (const auto& rim : s.rims) {
         std::array<int, 6> counts{};
         for (int i : rim)
             ++counts[labels[i]];
         int owner = int(std::max_element(counts.begin(), counts.end()) - counts.begin());
-        if (owner && counts[owner] >= .9 * rim.size())
+        // A divider may approach the opening without intersecting
+        // the sampled rim. Check a wider band for a short interruption
+        // before enforcing a single owner. Compute it once for the sheet.
+        double minimum = .925;
+        if (counts[owner] > .67 * rim.size() && counts[owner] < minimum * rim.size()) {
+            int crossing = 0;
+            for (int i : rim)
+                crossing += s.wall[i] > 0;
+            if (crossing <= .02 * rim.size()) {
+                if (near_divider.empty()) {
+                    Mask visible(s.n);
+                    for (int j = 0; j < s.n; ++j)
+                        visible[j] = s.wall[j] > .5f;
+                    near_divider = vote(visible, s.w, s.h, std::max(4, std::min(s.w, s.h) / 34), 1);
+                }
+                int near = 0;
+                for (int i : rim)
+                    near += near_divider[i];
+                if (near < .03 * rim.size())
+                    minimum = .68;
+                else
+                    minimum = crossing ? .87 : .90;
+            }
+        }
+        if (owner && counts[owner] >= minimum * rim.size())
             for (int i : rim)
                 labels[i] = Byte(owner);
     }
@@ -540,7 +777,12 @@ bool connected_faces(const Sheet& s, const Mask& labels, std::vector<Face>& face
         for (int i = 0; i < n; ++i) {
             if (parts.label[i] == main) {
                 owners[i] = Byte(j + 1);
-                reliable += difference(Ink(s.rgb.data + 3 * i), face.color, 2.f) < 31 * 31;
+                // A weak swatch inferred from a road can lie within the
+                // tolerance of the paper itself. Count only pixels better
+                // explained by the paint than by the exposed map.
+                Ink observed(s.rgb.data + 3 * i);
+                float paint = difference(observed, face.color, 2.f);
+                reliable += paint < 31 * 31 && paint < difference(observed, s.background, 2.f);
             } else
                 lost += face.mask[i];
         }
@@ -595,7 +837,7 @@ std::vector<Face> assign(Sheet& s) {
     std::vector<float> cost(n, 1.e8f);
     match(s, nearest, cost);
     bool outlined = has_outline(s, nearest);
-    Mask exterior = s.openings(cost);
+    Mask exterior = s.openings(cost, outlined);
     if (outlined) {
         auto border = vote(exterior, w, h, 1, 1);
         for (int i = 0; i < n; ++i)
@@ -606,9 +848,16 @@ std::vector<Face> assign(Sheet& s) {
     auto faces = seeds(s, nearest, cost, outlined, labels);
     if (faces.size() < 2)
         return {};
-    extend(labels, w, h);
-    if (!outlined)
+    // In a thumbnail just one word can span several adjacent
+    // regions. Penalize paths that jump across a visible divider.
+    if (std::min(w, h) < 300)
+        propagate(s, labels);
+    else
+        extend(labels, w, h);
+    if (!outlined) {
         align_exterior(s, exterior, labels, faces);
+        follow_pigment(s, exterior, labels, faces);
+    }
     join_rims(s, labels);
     if (!connected_faces(s, labels, faces))
         return {};
@@ -634,7 +883,7 @@ py::list neighbors(const Bytes& image, const Floats& smooth_rgb, const Floats& i
         for (auto c : palette)
             s.add(to_ink(c), 11);
         for (auto c : fills)
-            s.add(to_ink(c), 15);
+            s.add(to_ink(c), 15, palette.size() >= 2 && fills.size() > palette.size());
         if (s.surface()) {
             s.interiors();
             faces = assign(s);
@@ -646,9 +895,21 @@ py::list neighbors(const Bytes& image, const Floats& smooth_rgb, const Floats& i
             }
             // With no second peak in the global palette, either local
             // fill can be the part of a single tint lying over a park.
-            if (palette.size() < 2 && faces.size() == 2 &&
-                s.ground_shift(faces[0].color, faces[1].color, false))
-                faces.clear();
+            if (palette.size() < 2 && faces.size() == 2) {
+                // Texture can bias the median by a few units. Check
+                // the original modes as well when both correspond to
+                // the recovered faces.
+                auto a = faces[0].color, b = faces[1].color;
+                if (s.ground_shift(a, b, false))
+                    faces.clear();
+                else if (fills.size() == 2) {
+                    auto u = to_ink(fills[0]), v = to_ink(fills[1]);
+                    if (a.delta(v) < a.delta(u))
+                        std::swap(u, v);
+                    if (a.delta(u) < 12 && b.delta(v) < 12 && s.ground_shift(u, v, false))
+                        faces.clear();
+                }
+            }
         }
     }
     py::list result;

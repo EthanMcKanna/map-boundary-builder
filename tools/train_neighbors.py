@@ -84,7 +84,9 @@ def network(r, floor, scale):
     np.clip(floor, 0, 255, out=floor)
 
 
-def sample(seed, size=160, varied=False, sheets=False):
+def sample(
+    seed, size=160, varied=False, sheets=False, crowded=False, occluded=False, scatter=False
+):
     r = random.Random(seed)
     g = np.random.default_rng(seed)
     u = r.uniform
@@ -97,7 +99,14 @@ def sample(seed, size=160, varied=False, sheets=False):
     if cartography:
         printed = True
         striped = c() < 0.61
+    cluster = crowded and c() < (0.83 if occluded else 0.69)
+    dense = cluster and occluded and c() < 0.83
+    if cluster:
+        cartography = printed = True
+        striped = c() < 0.64
     factor = r.choice((2, 2, 3) if hard else (1, 2, 2, 2, 3))
+    if dense:
+        factor = r.choice((1, 2, 2))
     n = size * factor
     day = c() < 0.68
     value = u(209, 252) if day else u(23, 55)
@@ -151,6 +160,8 @@ def sample(seed, size=160, varied=False, sheets=False):
     if varied and c() < (0.35 if cartography else 0.85):
         network(r, floor, factor)
     count = r.choice((2, 3, 4, 5, 5) if hard else (1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 5))
+    if dense and c() < 0.52:
+        count = i(3, 5)
     cover = np.zeros((n, n), np.uint8)
     x, y = i(n // 4, 3 * n // 4), i(n // 4, 3 * n // 4)
     sx, sy = u(0.26, 0.62) * n, u(0.24, 0.6) * n
@@ -227,13 +238,42 @@ def sample(seed, size=160, varied=False, sheets=False):
                 )
     sections *= cover
     anchor = (i(n // 6, 5 * n // 6), i(n // 6, 5 * n // 6))
-    if c() < 0.62:
+    # Exclusions may run through a boundary or touch several districts.
+    # Choose a random point on an interior interface, reserving comparable
+    # examples with no gap at all. Avoid learning a bias towards holes
+    # at the deepest point of any one district.
+    if scatter and cluster and count > 1 and c() < 0.65:
+        margin = cv2.distanceTransform(cover, cv2.DIST_L2, 3)
+        step = cv2.morphologyEx(sections, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+        near = margin > n * u(0.067, 0.172)
+        if c() < 0.84:
+            near &= step > 0
+        ys, xs = np.nonzero(near)
+        if len(xs):
+            idx = i(0, len(xs) - 1)
+            x, y = int(xs[idx]), int(ys[idx])
+            radius = min(u(0.028, 0.112) * n, u(0.14, 0.36) * n / count, margin[y, x] * 0.61)
+            shift = u(0.03, 0.99)
+            xx = x + round(radius * shift * u(-1, 1))
+            yy = y + round(radius * shift * u(-1, 1))
+            anchor = (xx, yy)
+            if c() < 0.61:
+                path = outline(r, xx, yy, radius, radius * u(0.5, 1.55), u(0.015, 0.33))
+                cv2.fillPoly(cover, [path], 0)
+                sections *= cover
+            if c() < 0.27:
+                anchor = (x, y)
+    elif cluster or c() < 0.62:
         interior = np.uint8(sections == i(1, count))
         _, depth, _, ab = cv2.minMaxLoc(cv2.distanceTransform(interior, cv2.DIST_L2, 3))
-        if depth > 0.038 * n:
+        if depth > (0.024 if dense else 0.038) * n:
             anchor = ab
-            if c() < 0.73:
+            if c() < (0.54 if cluster else 0.73):
                 radius = min(u(0.027, 0.14) * n, depth * u(0.32, 0.75))
+                if cluster:
+                    radius = min(depth * u(0.32, 0.68), n * u(0.04, 0.12))
+                if dense:
+                    radius = min(depth * u(0.45, 0.78), n * u(0.037, 0.073))
                 path = outline(r, *anchor, radius, radius * u(0.49, 1.22), u(0.04, 0.27))
                 cv2.fillPoly(cover, [path], 0)
                 sections *= cover
@@ -252,6 +292,9 @@ def sample(seed, size=160, varied=False, sheets=False):
         mono = False
         alpha = u(0.24, 0.49) if c() < 0.47 else u(0.47, 0.83)
         rim = c() < 0.39
+    if dense and c() < 0.62:
+        alpha = u(0.34, 0.7)
+        hard = c() < 0.41
     offset = i(0, 179)
     delta = r.choice((-1, 1)) * u(3.5, 11)
     base_s = i(120, 225)
@@ -316,7 +359,7 @@ def sample(seed, size=160, varied=False, sheets=False):
                 i(1, 3 * factor),
             )
     if printed:
-        overlays = varied and c() < 0.78
+        overlays = cluster or (varied and c() < 0.78)
         if overlays:
             from PIL import Image, ImageDraw
 
@@ -326,13 +369,24 @@ def sample(seed, size=160, varied=False, sheets=False):
             draw = ImageDraw.Draw(frame)
         # Opaque text, road shields, translucent halos and text across
         # narrow dividers. Leave the target clean under every inscription.
-        for j in range(i(2, 13)):
+        lines = r.choice([1, 2, 2, 3, 3, 3, 4]) if cluster else 0
+        if cluster:
+            if dense:
+                lines = r.choice((1, 2, 2, 3, 3, 3, 4))
+            font_height = u(6.5, 14.0) * factor
+            pitch = font_height * u(0.78, 1.54)
+            start = anchor[1] - (lines - 1) * pitch * u(0.21, 0.79)
+        for j in range(i(2, 13) + lines):
             x, y = anchor if not j else (i(0, n), i(0, n))
             size_px = round(u(4.7, 12.3) * factor)
             if cartography:
                 size_px = round(u(4.3, 11.0) * factor)
                 if j and j < 5 and c() < 0.56:
                     x, y = anchor[0] + i(-n // 3, n // 3), anchor[1] + i(-n // 8, n // 8)
+            if j < lines:
+                size_px = round(font_height)
+                x = anchor[0] + round(pitch * u(-0.85, 0.85))
+                y = round(start + j * pitch)
             pen = i(23, 86) if day else i(180, 251)
             halo = i(201, 255) if day else i(12, 62)
             text = r.choice(
@@ -351,7 +405,10 @@ def sample(seed, size=160, varied=False, sheets=False):
                 ]
             )
             if overlays:
-                size_px = round(size_px * u(0.74, 1.3))
+                if dense and j < lines:
+                    size_px = round(font_height * u(0.86, 1.13))
+                else:
+                    size_px = round(size_px * u(0.74, 1.3))
 
                 def color(v):
                     return tuple(int(np.clip(v + i(-9, 9), 0, 255)) for _ in range(3))
@@ -369,25 +426,37 @@ def sample(seed, size=160, varied=False, sheets=False):
                     fill=color(pen),
                     font=font_at(size_px),
                     anchor="mm",
-                    stroke_width=i(1, factor + 1),
+                    stroke_width=round(factor * u(0.55, 1.4)) if dense else i(1, factor + 1),
                     stroke_fill=color(halo),
                 )
             else:
                 annotate(floor, x, y, text, size_px, r.choice((0, 1, 1, factor)), pen, halo)
         if overlays:
             floor = np.float32(frame)
-        if c() < 0.33:
+        if dense:
+            turns = i(0, 3)
+            for _ in range(turns):
+                floor = cv2.rotate(floor, cv2.ROTATE_90_CLOCKWISE)
+                sections = cv2.rotate(sections, cv2.ROTATE_90_CLOCKWISE)
+                cover = cv2.rotate(cover, cv2.ROTATE_90_CLOCKWISE)
+                anchor = n - 1 - anchor[1], anchor[0]
+        elif c() < 0.33:
             floor = cv2.rotate(floor, cv2.ROTATE_90_CLOCKWISE)
             sections = cv2.rotate(sections, cv2.ROTATE_90_CLOCKWISE)
             cover = cv2.rotate(cover, cv2.ROTATE_90_CLOCKWISE)
+            anchor = n - 1 - anchor[1], anchor[0]
     for k in range(i(0, 6) if printed else i(0, 19)):
         s = r.choice(["Pine", "Spring", "Oakville", "Newport", "Rd", "120", "N", "Seaside"])
         cv2.putText(
             floor, s, (i(-n // 9, n), i(0, n)), 0, u(0.08, 0.31) * factor, stroke, 1, cv2.LINE_AA
         )
     img = np.clip(floor, 0, 255).astype(np.uint8)
-    if c() < 0.75:
+    if not cluster and c() < 0.75:
         img = jpg(img, i(57 if hard else 52, 96))
+    if dense and c() < 0.55:
+        width = round(size * u(0.93, 1.37))
+        img = cv2.resize(img, (width, width), interpolation=cv2.INTER_AREA)
+        img = jpg(img, i(51, 95))
     img = cv2.resize(img, (size, size), interpolation=cv2.INTER_AREA)
     if c() < 0.81:
         img = jpg(img, i(39, 92))
@@ -409,7 +478,14 @@ def sample(seed, size=160, varied=False, sheets=False):
     for k in range(count):
         votes += cv2.dilate(np.uint8(labels == k + 1), np.ones((5, 5), np.uint8))
     seam = np.uint8(votes > 1) * 255
-    return img, np.stack([full, seam], -1), int(len(ids) > 1)
+    layers = [full, seam]
+    if crowded:
+        focus = np.zeros_like(full)
+        if cluster:
+            point = tuple(round(x / factor) for x in anchor)
+            cv2.circle(focus, point, round(0.16 * size), 255, -1)
+        layers.append(focus)
+    return img, np.stack(layers, -1), int(len(ids) > 1)
 
 
 class Scenes(torch.utils.data.Dataset):
@@ -420,7 +496,15 @@ class Scenes(torch.utils.data.Dataset):
         return self.args.batch * self.args.steps
 
     def __getitem__(self, k):
-        return sample(self.args.seed + k, self.args.side, self.args.varied, self.args.sheets)
+        return sample(
+            self.args.seed + k,
+            self.args.side,
+            self.args.varied,
+            self.args.sheets,
+            self.args.crowded,
+            self.args.occluded,
+            self.args.scatter,
+        )
 
 
 def train(args):
@@ -442,22 +526,35 @@ def train(args):
     for i, (x, y, c) in enumerate(data, 1):
         x = x.permute(0, 3, 1, 2).contiguous().to(args.device).float() / 100 - 1.28
         target = y.permute(0, 3, 1, 2).contiguous().to(args.device).float() / 255
+        if args.crowded:
+            focus, target = target[:, 2:3], target[:, :2]
         label = c.float().to(args.device)
         logits = model(x)
         a = target[:, :1]
         borders = F.max_pool2d(a, 5, 1, 2) + F.max_pool2d(-a, 5, 1, 2)
         err = F.binary_cross_entropy_with_logits(logits[:, :2], target, reduction="none")
         main = (err[:, :1] * (1 + 2 * borders)).mean()
+        if args.crowded:
+            main += 5.0 * (err[:, :1] * focus).mean()
         if args.varied:
             # Penalize islands of confident error away from a true edge.
             main += (torch.square(logits[:, :1].sigmoid() - a) * (1 - borders)).mean()
         cells = (err[:, 1] * (1 + 0.8 * target[:, 1])).mean()
+        if args.crowded:
+            cells += 2.0 * (err[:, 1:2] * focus).mean()
         if args.sheets:
             # Weight the least reliable areas by local connected error.
             dev = (logits[:, :2].sigmoid() - target).abs()
             windows = F.avg_pool2d(dev, 7, 4)
             main += 0.1 * torch.amax(windows[:, 0], dim=(1, 2)).mean()
             cells += 0.055 * torch.amax(windows[:, 1], dim=(1, 2)).mean()
+        if args.occluded:
+            # A narrow bridge or a small enclosed opening can disappear
+            # with very little effect on the average per-pixel loss.
+            surface = logits[:, :1].sigmoid()
+            delta = F.avg_pool2d((surface - a) * (1 - borders), 9, 4)
+            largest = torch.amax(delta, dim=(1, 2, 3)) - torch.amin(delta, dim=(1, 2, 3))
+            main += 0.086 * largest.mean()
         evidence = logits[:, 2].mean((1, 2))
         classification = F.binary_cross_entropy_with_logits(evidence, label)
         loss = main + 1.15 * cells + 0.045 * classification
@@ -491,6 +588,9 @@ if __name__ == "__main__":
     parser.add_argument("--save", type=int, default=2000)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--tune", type=Path)
+    parser.add_argument("--crowded", action="store_true")
+    parser.add_argument("--occluded", action="store_true")
+    parser.add_argument("--scatter", action="store_true")
     parser.add_argument("--sheets", action="store_true")
     parser.add_argument("--varied", action="store_true")
     parser.add_argument("--rate", type=float, default=0.004)

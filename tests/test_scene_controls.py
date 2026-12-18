@@ -32,6 +32,7 @@ from tools.evaluate_controls import measure
         (305732785, "photo", 92, 288),
         (2108585688, "chart", 59, 160),
         (1718284111, "app-ui", 84, 435),
+        (314043875, "app-ui", None, 640),
     ],
 )
 def test_no_floating_controls_wedges_or_silhouettes(seed, family, quality, height):

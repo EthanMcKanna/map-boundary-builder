@@ -11,7 +11,11 @@ The joint solver uses pixels inside the regions to estimate each ink. It
 checks for the same colour shift on visible land outside the paint to
 avoid splitting a region at a park. It assigns obscured pixels to nearby
 interiors, checks connectivity, and keeps a common outline for every pair
-of neighbours. A user tap can bypass the joint solver.
+of neighbours. On thumbnails, the distance to an interior includes the
+cost of crossing a divider or exposed paper. If an enclosed spot has weak
+evidence, the decoder checks it at additional scales and orientations.
+It can give several districts part of the rim of a single opening. A user
+tap can bypass the joint solver.
 
 The vector tracer splits shared paths at junctions and simplifies the
 same path identically in both directions. This matters even where one
@@ -35,6 +39,36 @@ python -m tools.evaluate_shared_edges --seed 589351934 --rounds 40 --out out/edg
 python -m tools.evaluate_shared_edges --seed 962761562 --rounds 160 --out out/edges-b.jsonl
 python -m tools.evaluate_shared_edges --seed 534373517 --rounds 360 --out out/edges-c.jsonl
 python -m tools.evaluate_shared_edges --seed 1069241587 --rounds 520 --out out/edges-d.jsonl
+```
+
+### Crowded labels and gaps on dividers
+
+`--stacked` positions three rows of type over the same small region.
+`--straddle` centres the target on a divider. Removing an opening in the
+middle of one district should change its hole count. Removing an opening
+across the divider should usually change the hole count of the union
+alone. The test derives the expected counts directly from the masks before
+any text, roads, downsampling artefacts or JPEG noise can obscure the edge.
+
+The first set below includes both members of every pair. The next two
+commands render both members as well. For comparison with earlier runs,
+count only rows with `excluded` true in those two sets.
+
+| Development set | Passed | Correct proposal count |
+| --- | ---: | ---: |
+| Stacked text | 1,756 / 1,760 | 1,760 |
+| Opening across a divider, stacked text | 708 / 710 | 710 |
+| Opening across a divider, single line | 750 / 750 | 750 |
+
+One genuine opening hidden under three labels on a 185-pixel map was
+filled in. Five other misses preserved topology but fell short of 90%
+IoU for at least one district. The seeds were used during development.
+These rates measure regression coverage on this renderer.
+
+```sh
+python -m tools.evaluate_shared_edges --stacked --seed 532776051 --rounds 176 --out out/stacked.jsonl
+python -m tools.evaluate_shared_edges --stacked --straddle --seed 48892571 --rounds 142 --out out/stacked-crossing.jsonl
+python -m tools.evaluate_shared_edges --straddle --seed 827349013 --rounds 150 --out out/crossing.jsonl
 ```
 
 ## Whole maps and phone cards
@@ -85,8 +119,9 @@ python -m tools.evaluate_controls --count 4096 --seed 813658569 --out out/contro
 
 Training uses procedural maps and labels. The training renderer is
 separate from the evaluation renderers. It generates the clean ownership
-map before adding annotations. The last stage increases the weight of
-spatially concentrated errors. We selected its 16,000-step checkpoint
+map before adding annotations. The last two stages add small districts,
+overlapping labels and openings at varying positions. The final stage
+increases the weight of spatially concentrated errors. We selected its 16,000-step checkpoint
 from a 22,000-step learning rate schedule. The distributed model metadata
 records the package versions and SHA-256. Rebuilding on a different
 device or with different fonts may change the weights.
@@ -100,7 +135,14 @@ python -m tools.train_neighbors --device mps --workers 3 --batch 10 \
 python -m tools.train_neighbors --device mps --workers 3 --batch 10 \
   --seed 2753461665 --steps 22000 --varied --sheets --rate .0011 \
   --tune out/neighbors/varied/018000.pt --output out/neighbors/sheets
-python -m tools.export_refiner neighbors out/neighbors/sheets/016000.pt \
+python -m tools.train_neighbors --device mps --workers 3 --batch 10 \
+  --seed 3200693113 --steps 20000 --varied --sheets --crowded --rate .00092 \
+  --tune out/neighbors/sheets/016000.pt --output out/neighbors/crowded
+python -m tools.train_neighbors --device mps --workers 3 --batch 8 \
+  --seed 369783641 --steps 22000 --varied --sheets --crowded --occluded \
+  --scatter --side 192 --rate .00079 --tune out/neighbors/crowded/016000.pt \
+  --output out/neighbors/occluded
+python -m tools.export_refiner neighbors out/neighbors/occluded/016000.pt \
   out/neighbors/neighbors_v1.onnx
 ```
 

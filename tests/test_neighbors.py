@@ -33,6 +33,23 @@ from tools.export_checks import preserves_partition
         (1134482572, 4, 193, "pale", 57),
         (96856480, 4, 462, "pale", 57),
         (506527721, 4, 540, "pale", 57),
+        (1822486312, 2, 193, "ramp", 57),
+        (119130425, 2, 268, "ramp", 79),
+        (896074818, 2, 540, "ramp", 57),
+        (342251115, 3, 268, "ramp", 57),
+        (181994817, 4, 193, "pale", 57),
+        (713695820, 5, 320, "border", 79),
+        (1566839793, 5, 193, "ramp", 79),
+        (1781151332, 5, 193, "dark", 79),
+        (165604951, 5, 193, "ramp", 0),
+        (117498940, 5, 320, "pale", 79),
+        (1198494187, 5, 193, "light", 79),
+        (1074170604, 4, 268, "pale", 79),
+        (2109544288, 3, 540, "pale", 79),
+        (1329591714, 4, 540, "pale", 57),
+        (1045503072, 2, 268, "ramp", 57),
+        (1232080223, 5, 268, "pale", 0),
+        (1773814127, 2, 540, "pale", 0),
     ],
 )
 def test_printed_word_over_continuous_paint_or_exclusion(seed, count, side, style, quality):
@@ -40,6 +57,71 @@ def test_printed_word_over_continuous_paint_or_exclusion(seed, count, side, styl
         rgb, masks = scene(seed, count, side, style, excluded, quality)
         row = measure(seed, count, style, rgb, masks, partition=True)
         assert row["passed"], row
+
+
+@pytest.mark.parametrize(
+    "seed,count,side,style,quality,stacked,straddle",
+    [
+        (773768546, 2, 185, "light", 0, True, True),
+        (35408067, 2, 238, "light", 0, True, True),
+        (1690187259, 2, 270, "dark", 57, True, True),
+        (98877886, 5, 315, "ramp", 57, True, True),
+        (1706729136, 2, 201, "ramp", 79, True, True),
+        (1416503095, 5, 540, "pale", 0, False, True),
+        (2014035202, 2, 320, "border", 57, False, True),
+        (1169047745, 2, 193, "border", 57, False, False),
+        (695271522, 5, 320, "pale", 0, False, False),
+        (1171070554, 4, 185, "pale", 57, True, False),
+        (1706581401, 5, 185, "border", 57, True, False),
+        (987196251, 2, 185, "border", 79, True, False),
+        (525196002, 2, 185, "pale", 57, True, False),
+        (178186377, 5, 185, "border", 57, True, False),
+        (1234770891, 3, 185, "dark", 79, True, True),
+        (542907700, 2, 201, "ramp", 79, True, True),
+        (1226580907, 5, 315, "border", 57, True, True),
+    ],
+)
+def test_label_block_over_shared_edge(seed, count, side, style, quality, stacked, straddle):
+    # An opening split across a divider belongs to the union alone.
+    # The same lettering on an uninterrupted sheet must leave no holes.
+    for excluded in (False, True):
+        rgb, masks = scene(
+            seed, count, side, style, excluded, quality, stacked=stacked, straddle=straddle
+        )
+        row = measure(seed, count, style, rgb, masks, partition=True)
+        assert row["passed"], row
+
+
+def test_second_look_is_only_for_uncertain_enclosed_patches(monkeypatch):
+    image = np.zeros((288, 360, 3), np.uint8)
+    field = np.full((3, 192, 240), 8.0, np.float32)
+    reads = []
+
+    def predict(pixels, session, side):
+        reads.append((pixels.shape[:2], side))
+        return field.copy() if side == 192 else np.zeros((3, 256, 256), np.float32)
+
+    monkeypatch.setattr(neighbors, "rgb_fields", predict)
+    # A bay open to the outside and a deep exclusion need no further reads.
+    field[0, 0:60, 100:110] = -0.1
+    field[0, 67:94, 80:98] = -8
+    neighbors._inspect(image, None)
+    assert reads == [((288, 360), 192)]
+    reads.clear()
+    field[0, 67:94, 80:98] = -0.1
+    scores, support = neighbors._inspect(image, None)
+    assert reads == [((288, 360), 192), ((360, 288), 232), ((288, 360), 256), ((360, 288), 208)]
+    np.testing.assert_allclose(scores[:2], field[:2] / 4)
+    assert support == 8
+
+    # A weak dip above zero at high resolution only refines the surface.
+    reads.clear()
+    field[0, 67:94, 80:98] = 1.6
+    scores, support = neighbors._inspect(image, None)
+    assert reads == [((288, 360), 192), ((288, 360), 288), ((360, 288), 304)]
+    np.testing.assert_allclose(scores[0], field[0] / 3)
+    np.testing.assert_array_equal(scores[1:], field[1:])
+    assert support == 8
 
 
 def subdivision():
