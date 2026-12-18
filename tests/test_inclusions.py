@@ -11,7 +11,7 @@ import shapely
 from shapely.geometry import MultiPolygon, Point, Polygon, box
 
 from map_boundary_builder import inclusions
-from map_boundary_builder.coating import _local_paint, _split_opening
+from map_boundary_builder.coating import Coating, _local_paint, _split_opening
 from map_boundary_builder.detail import _interrupted_fill, _trim_crossing
 from map_boundary_builder.extract import ExtractionResult
 from map_boundary_builder.proposals import Grid, _rasterize, native
@@ -33,6 +33,28 @@ def material():
         mask, "test", body, mask.mean(), 1, 0.98, diagnostics={"method": "fill"}
     )
     return grid, result, bg, ink
+
+
+def test_a_stroke_can_keep_its_exterior_without_cutting_through_verified_paint():
+    _, result, _, ink = material()
+    prior = result.mask.view(np.uint8)
+    prior[22:35, 34:61] = 0
+    solid = np.zeros_like(prior)
+    cv2.fillPoly(solid, [np.int32(result.pixel_geometry.exterior.coords)], 1)
+    paper = 1 - solid
+    paint = solid.copy()
+    paint[27:30, :] = 0  # a road across one of the apparent openings
+    observed = Coating(solid, False, ink, 0, (paper, paint))
+    assert observed.continuous_under(prior)
+    assert not observed.continuous_under(solid)
+    assert not replace(observed, samples=None).continuous_under(prior)
+    assert not replace(observed, mask=prior).continuous_under(prior)
+    # A small real opening must survive even when a much larger one is spurious.
+    paper[23:27, 40:48] = 1
+    assert not observed.continuous_under(prior)
+    paper[23:27, 40:48] = 0
+    paint[22:35, 34:61] = 0
+    assert not observed.continuous_under(prior)
 
 
 def test_removing_a_road_cannot_introduce_a_new_hole_or_detached_tip():

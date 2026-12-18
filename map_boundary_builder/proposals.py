@@ -323,7 +323,10 @@ class Proposal:
                         isinstance(rim, Polygon)
                         and isinstance(geometry, Polygon)
                         and len(rim.interiors) > len(geometry.interiors)
-                        and direct.diagnostics.get("occlusions_repaired")
+                        and (
+                            direct.diagnostics.get("occlusions_repaired")
+                            or inferred.continuous_under(self.mask)
+                        )
                     ):
                         fitted = Polygon(rim.exterior, geometry.interiors)
                         if fitted.is_valid and fitted.intersection(geometry).area > 0.95 * max(

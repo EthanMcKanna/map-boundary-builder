@@ -1158,6 +1158,31 @@ std::optional<std::array<int, 2>> tone_levels(const Bytes& image) {
     if (hi - low_mode < 21 && hi - base >= 22)
         low_mode = mode(0, std::min(mid, base + 9));
     lo = low_mode;
+    if (hi - lo < 21) {
+        // An intermediate shade of terrain can be more frequent than the
+        // overlay. Look for a separate peak beyond that patch, but
+        // require a mode on both sides of a genuine histogram dip.
+        if (hi - lo < 9 || std::abs(base - lo) > 10)
+            return {};
+        int start = std::max(lo + 22, hi + 7);
+        if (start >= 253)
+            return {};
+        int next = mode(start, 256);
+        if (next == start || next > lo + 120)
+            return {};
+        auto density = [&](int j) {
+            int count = 0;
+            for (int k = std::max(0, j - 3); k <= std::min(255, j + 3); ++k)
+                count += values[k];
+            return count;
+        };
+        int trough = total;
+        for (int j = hi + 2; j < next; ++j)
+            trough = std::min(trough, density(j));
+        if (density(next) < .036 * total || trough > .8 * density(next))
+            return {};
+        hi = next;
+    }
     if (hi - lo < 21 || base > lo + .45 * (hi - lo))
         return {};
     // A faint dye can shift every pixel by a little in the same

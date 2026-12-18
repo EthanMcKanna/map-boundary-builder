@@ -54,12 +54,12 @@ def _read(image, levels, limit, *, minimum=0):
     return scores[0, :, :hh, :ww], np.array([w / ww, h / hh])
 
 
-def _coarse(gray, exposure):
+def _coarse(gray, exposure, threshold=0.54):
     # Extreme intensities are more likely to be ink than either surface.
     # Downweight them before voting across the width of a small label.
     r = max(2, round(0.023 * min(gray.shape)))
     weight = np.clip(1.65 - abs(exposure - 0.5) * 1.3, 0.15, 1.0)
-    lut = np.uint8(128 + 120 * weight * np.clip(2 * (exposure - 0.54), -1, 1))
+    lut = np.uint8(128 + 120 * weight * np.clip(2 * (exposure - threshold), -1, 1))
     smooth = cv2.blur(cv2.LUT(gray, lut), (2 * r + 1,) * 2)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (2 * max(1, r // 4) + 1,) * 2)
     ink = cv2.morphologyEx(np.uint8(smooth > 128), cv2.MORPH_OPEN, kernel)
@@ -305,6 +305,14 @@ def detect(grid, allow_model):
                     # the line has jumped to a stronger street.
                     smooth = estimate.simplify(max(0.9, 0.006 * side))
                     found = (smooth, found[1], found[2])
+        if not found and estimate is None and prior is not None:
+            # On a map, parks halfway between paper and paint can
+            # join the overlay to the surrounding terrain. Require strong
+            # continuous ink around the remaining core before accepting it.
+            core = _surface(_coarse(gray, exposure, threshold=0.66), scale)
+            retry = _trace(grid.source, core, direction)
+            if retry and retry[1] > 0.88 and retry[2] > 0.55:
+                found = retry
         if not found:
             found = _thin_rim(grid.source, estimate, direction, levels)
     if not found:

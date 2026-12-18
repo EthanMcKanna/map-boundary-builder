@@ -15,6 +15,35 @@ class Coating:
     needs_rim: bool
     color: tuple[int, int, int]
     estimated_islands: int
+    samples: tuple[np.ndarray, np.ndarray] | None = None
+
+    def continuous_under(self, prior):
+        """Check each enclosed gap in the stroke proposal against observed map colours."""
+        if self.samples is None:
+            return False
+        paper, paint = self.samples
+        h, w = prior.shape
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(1 - prior, connectivity=4)
+        if count > 34:
+            return False
+        found = False
+        for i in range(1, count):
+            x, y, width, height, area = stats[i]
+            if x == 0 or y == 0 or x + width == w or y + height == h:
+                continue
+            box = np.s_[y : y + height, x : x + width]
+            gap = np.uint8(labels[box] == i)
+            # Require direct evidence throughout the gap. A few tinted
+            # roads crossing otherwise bare paper do not establish a fill.
+            if (
+                area < 16
+                or cv2.mean(self.mask[box], gap)[0] < 0.98
+                or cv2.mean(paint[box], gap)[0] < 0.55
+                or cv2.mean(paper[box], gap)[0] > 0.02
+            ):
+                return False
+            found = True
+        return found
 
 
 def _pigment_fragments(ink, depth, paint, paper, area):
@@ -498,7 +527,8 @@ def reconstruct(image, prior, *, survey_rim=False, color=None, bordered=False):
                 split = _split_opening(prior, candidate, paper, paint)
                 if split is not None:
                     return Coating(split, False, tuple(pair[3:]), 0)
-    return Coating(candidate, needs_rim, tuple(pair[3:]), estimates)
+    samples = (paper, paint) if bordered and not needs_rim else None
+    return Coating(candidate, needs_rim, tuple(pair[3:]), estimates, samples)
 
 
 def _stroke(image, *, faded=False):

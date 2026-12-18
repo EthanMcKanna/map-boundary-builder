@@ -229,10 +229,13 @@ bool underlying(Ink a, Ink b, Ink paper, const std::vector<Ink>& surfaces, bool 
         int x = c.r - paper.r, y = c.g - paper.g, v = c.b - paper.b;
         int scale = x * x + y * y + v * v;
         int d = r * x + g * y + z * v;
-        if (!scale || (directional && d <= 0) || std::abs(d) < .10 * scale || std::abs(d) > .85 * scale)
+        if (!scale || (directional && d <= 0) || std::abs(d) < .10 * scale || std::abs(d) > .92 * scale)
             continue;
         float residual = r * r + g * g + z * z - float(d) * d / scale;
-        if (residual < 25)
+        // A very transparent layer transmits almost the entire
+        // background step. Require agreement to rounding precision
+        // before treating such a slight tint as the same material.
+        if (residual < (std::abs(d) > .85 * scale ? 4 : 25))
             return true;
     }
     return false;

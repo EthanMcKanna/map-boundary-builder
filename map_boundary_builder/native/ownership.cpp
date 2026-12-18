@@ -159,9 +159,17 @@ void restore_notches(const Scene& s, Candidate& c) {
         if (i + s.w < s.n)
             adjacent(i + s.w);
     }
+    if (std::find(contacts.begin(), contacts.end(), 3) == contacts.end())
+        return;
+    Mask proposed = c.mask;
     for (int i = 0; i < s.n; ++i)
         if (contacts[bridges.label[i]] == 3)
-            c.mask[i] = 0;
+            proposed[i] = 0;
+    // A notch in a single face may change its outline, but cannot
+    // produce a detached island. A word on the perimeter can.
+    if (!c.grouped && Regions(proposed, s.w, s.h).parts.size() > 2)
+        return;
+    c.mask = std::move(proposed);
 }
 
 // When a shared border runs along an irregular coastline it can enter

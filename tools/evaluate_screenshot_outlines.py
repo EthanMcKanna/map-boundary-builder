@@ -20,6 +20,7 @@ from map_boundary_builder.decode import decode
 from map_boundary_builder.real_benchmark import resolve_image_path
 from map_boundary_builder.segment import segment_image
 from tools.evaluate_label_topology import WORDS, _font
+from tools.export_checks import preserves_topology
 
 BENCHMARKS = Path(__file__).resolve().parents[1] / "benchmarks"
 
@@ -128,9 +129,14 @@ def score(image, target):
         )
     )
     clean = not result.alternatives and isinstance(out, Polygon) and not out.interiors
+    truth = cv2.fillPoly(
+        np.zeros(image.shape[:2], np.uint8), [np.int32(np.rint(target.exterior.coords))], 1
+    )
+    exported = clean and preserves_topology(truth, out)
     return {
-        "passed": clean and iou >= 0.98 and worst <= max(3.0, min(image.shape[:2]) * 0.006),
+        "passed": exported and iou >= 0.98 and worst <= max(3.0, min(image.shape[:2]) * 0.006),
         "one_shot": clean,
+        "export_ok": exported,
         "iou": round(iou, 5),
         "worst_px": round(worst, 3),
         "vertices": int(shapely.get_num_coordinates(out)) - 1,
