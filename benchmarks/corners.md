@@ -25,13 +25,14 @@ should not be counted as independent estimates of production accuracy.
 | 4196162798 | 112 | No | 1120/1120 | 1005/1120 |
 | 859482186 | 96 | No | 960/960 | 859/960 |
 | 246538279 | 96 | Yes | 960/960 | 866/960 |
-| 1176283109 | 128 | Yes | 1280/1280 | 1171/1280 |
+| 1176283109 | 128 | Yes | 1280/1280 | 1170/1280 |
 | 2213378401 | 104 | Yes | 1040/1040 | 933/1040 |
 
 In the 6,000 images above the median maximum displacement was 0.47 px.
-At the 95th percentile it was 5.00 px. Estimating the colour change
-when a JPEG blurred the stroke improved 31 cases to within tolerance
-and took none out. The largest miss dropped from 56.44 to 29.47 px.
+At the 95th percentile it was 5.03 px. In an earlier paired experiment,
+estimating the colour change when a JPEG blurred the stroke improved 31
+cases to within tolerance and took none out. The largest miss dropped
+from 56.44 to 29.47 px.
 Some individual errors grew by up to 1.69 px. A complete
 export can still require local correction. When comparing checkpoints,
 check individual regressions and inspect the worst errors as well as

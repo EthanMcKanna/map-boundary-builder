@@ -53,11 +53,11 @@ The license applies to the derived databases. See the two manifests for
 exact input hashes, [BBBike](https://download.bbbike.org/osm/bbbike/) extract
 URLs, Overpass queries, and road bounding boxes.
 
-* [landmarks.npz](../map_boundary_builder/landmarks.npz) contains 1,050,758
-  name and coordinate records across 35 regional extracts. Aliases and
+* [landmarks.npz](../map_boundary_builder/landmarks.npz) contains 1,179,692
+  name and coordinate records across 41 regional extracts. Aliases and
   branches count separately. Coverage varies within each region.
-* [streets.npz](../map_boundary_builder/streets.npz) contains 98,743
-  sampled road name and coordinate records across 12 US regions.
+* [streets.npz](../map_boundary_builder/streets.npz) contains 99,616
+  sampled road name and coordinate records across 13 US regions.
   These samples help propose a viewport. A name can cover an entire street,
   so a text match alone cannot establish the position of a control point.
 
