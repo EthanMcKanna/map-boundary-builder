@@ -46,7 +46,7 @@ def _inspect(image, session):
     scores = rgb_fields(image, session, 192)
     support = float(scores[2].mean())
     if support < 2:
-        return scores, support
+        return scores, support, None
     inside = scores[0]
     side = min(image.shape[:2])
     # A whole divider can land on one cell in a thumbnail. Test both
@@ -63,7 +63,8 @@ def _inspect(image, session):
         scales = ((288, 0), (304, 1))
         channels = 1
     else:
-        return scores, support
+        return scores, support, None
+    original = scores[1].copy() if channels == 2 else None
     for size, turns in scales:
         rotated = np.ascontiguousarray(np.rot90(image, turns))
         view = rgb_fields(rotated, session, size)
@@ -71,7 +72,7 @@ def _inspect(image, session):
             aligned = np.ascontiguousarray(np.rot90(view[k], -turns))
             scores[k] += cv2.resize(aligned, inside.shape[::-1])
     scores[:channels] /= 1 + len(scales)
-    return scores, support
+    return scores, support, original
 
 
 def detect(grid, paper, palette, ranked, tolerance, allow_model):
@@ -86,12 +87,19 @@ def detect(grid, paper, palette, ranked, tolerance, allow_model):
         if item.method in ("fill", "wash", "bordered") and item.area > 0.02
     ]
     sparse = max(len(palette), len(fills)) < 2
-    if sparse and not (
+    partial = (
         len(fills) == 1
         and len(ranked) == 1
         and ranked[0].surroundings > 0.55
         and ranked[0].area < 0.32
         and ranked[0].texture > 0.45
+    )
+    # A fade or two very similar colours may yield no separate peaks.
+    # Require the texture of a map before spending a model read on it.
+    if (
+        sparse
+        and not partial
+        and not (len(ranked) <= 1 and not palette and native.parcel_texture(image))
     ):
         return None
     # This decoder gives each pigment one continuous interior. Preserve
@@ -107,11 +115,11 @@ def detect(grid, paper, palette, ranked, tolerance, allow_model):
         return None
     if (allow_model is not None and not allow_model()) or not MODEL.is_file():
         return None
-    logits, support = _inspect(image, load_onnx_session(MODEL))
+    logits, support, original = _inspect(image, load_onnx_session(MODEL))
     # A translucent overlay crossing a river may produce several
     # colours. In a marginal two-colour case require independent
     # support for the proposed divider along its actual path.
-    if sparse and support < 6:
+    if sparse and support < 1.6:
         return None
     if support < -2 or (support < 0 and len(fills) != 2):
         return None
@@ -119,8 +127,19 @@ def detect(grid, paper, palette, ranked, tolerance, allow_model):
     wall = cv2.resize(logits[1], (w, h))
     smooth = cv2.GaussianBlur(np.float32(image), (3, 3), 0.77)
     parts = native.neighbors(image, smooth, field, wall, paper, palette, fills)
-    if not parts or sparse and (len(parts) < 3 or min(p[2] for p in parts) < 0.6):
+    if not parts:
         return None
+    weakest = min(p[2] for p in parts)
+    if sparse and weakest < (0.86 if len(parts) < 3 or support < 6 else 0.60):
+        return None
+    # A second look at a small opening can break or extend a seam.
+    # Keep the improved surface, but anchor the divider to the original
+    # reading when the least supported face would otherwise be dubious.
+    if original is not None and weakest < 0.6:
+        anchored = cv2.addWeighted(wall, 0.5, cv2.resize(original, (w, h)), 0.5, 0)
+        other = native.neighbors(image, smooth, field, anchored, paper, palette, fills)
+        if other and len(other) != len(parts) and min(p[2] for p in other) >= 0.6:
+            parts = other
     # A park can extend through a translucent tint. Require both the
     # repeated terrain colour and a single independently measured rim.
     if (

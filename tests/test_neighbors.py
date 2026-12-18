@@ -79,6 +79,13 @@ def test_printed_word_over_continuous_paint_or_exclusion(seed, count, side, styl
         (1234770891, 3, 185, "dark", 79, True, True),
         (542907700, 2, 201, "ramp", 79, True, True),
         (1226580907, 5, 315, "border", 57, True, True),
+        (269371932, 5, 185, "ramp", 57, True, False),
+        (2093718617, 3, 185, "light", 57, True, True),
+        (36293501, 4, 185, "ramp", 79, True, False),
+        (1386286664, 5, 185, "dark", 57, True, False),
+        (1592368949, 3, 193, "ramp", 57, False, False),
+        (823795442, 2, 268, "ramp", 79, False, False),
+        (1749752980, 5, 193, "pale", 57, False, False),
     ],
 )
 def test_label_block_over_shared_edge(seed, count, side, style, quality, stacked, straddle):
@@ -109,16 +116,18 @@ def test_second_look_is_only_for_uncertain_enclosed_patches(monkeypatch):
     assert reads == [((288, 360), 192)]
     reads.clear()
     field[0, 67:94, 80:98] = -0.1
-    scores, support = neighbors._inspect(image, None)
+    scores, support, original = neighbors._inspect(image, None)
     assert reads == [((288, 360), 192), ((360, 288), 232), ((288, 360), 256), ((360, 288), 208)]
+    np.testing.assert_array_equal(original, field[1])
     np.testing.assert_allclose(scores[:2], field[:2] / 4)
     assert support == 8
 
     # A weak dip above zero at high resolution only refines the surface.
     reads.clear()
     field[0, 67:94, 80:98] = 1.6
-    scores, support = neighbors._inspect(image, None)
+    scores, support, original = neighbors._inspect(image, None)
     assert reads == [((288, 360), 192), ((288, 360), 288), ((360, 288), 304)]
+    assert original is None
     np.testing.assert_allclose(scores[0], field[0] / 3)
     np.testing.assert_array_equal(scores[1:], field[1:])
     assert support == 8

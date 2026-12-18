@@ -71,6 +71,31 @@ python -m tools.evaluate_shared_edges --stacked --straddle --seed 48892571 --rou
 python -m tools.evaluate_shared_edges --straddle --seed 827349013 --rounds 150 --out out/crossing.jsonl
 ```
 
+On a further 8,000 maps we found that recovering detail around a small
+opening sometimes broke a divider. When a district has little support,
+the solver now retries with the original and refined divider scores
+averaged. It changes the number of districts only if every replacement
+has sufficient support. These are development cases.
+
+| Label and opening position | Passed | Correct proposal count |
+| --- | ---: | ---: |
+| Stacked, inside | 1,989 / 2,000 | 2,000 |
+| Stacked, across a divider | 1,992 / 2,000 | 2,000 |
+| Single line, across a divider | 1,997 / 2,000 | 2,000 |
+| Single line, inside | 1,994 / 2,000 | 2,000 |
+
+The joint test passed on 7,972 maps, up from 7,964. Fifteen misses
+changed topology in the union, including eight that also changed
+topology within individual districts. The remaining thirteen missed the
+per-district overlap target.
+
+```sh
+python -m tools.evaluate_shared_edges --stacked --seed 2804479522 --rounds 200 --out out/more-stacked.jsonl
+python -m tools.evaluate_shared_edges --stacked --straddle --seed 1736205834 --rounds 200 --out out/more-both.jsonl
+python -m tools.evaluate_shared_edges --straddle --seed 304935755 --rounds 200 --out out/more-crossing.jsonl
+python -m tools.evaluate_shared_edges --seed 2914613190 --rounds 200 --out out/more-inside.jsonl
+```
+
 ## Whole maps and phone cards
 
 The paired test renders each map alone and again in a phone layout.
