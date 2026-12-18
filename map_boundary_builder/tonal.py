@@ -143,6 +143,31 @@ def _colored_ring(chip, coordinates, width):
     return cv2.mean(np.uint8(np.ptp(chip, axis=2) > 31), band)[0] > 0.41
 
 
+def _overprint(chip, levels, coordinates):
+    """Check that the apparent opening isn't inside a monochrome symbol."""
+    paper, fill = levels
+    region = np.zeros(chip.shape[:2], np.uint8)
+    cv2.fillPoly(region, [np.rint(coordinates).astype(np.int32)], 1)
+    gray = cv2.cvtColor(chip, cv2.COLOR_RGB2GRAY)
+    # A true gap exposes the map in the direction from fill to paper.
+    # A white road shield over a light wash on a dark map goes the
+    # other way. Check both sides of its edge since a real exclusion
+    # can have a sign in the middle or a bright rim of its own.
+    direction = 1 if fill > paper else -1
+    offset = (np.arange(256) - fill) * direction
+    bare = cv2.LUT(gray, np.uint8(offset < -0.5 * abs(fill - paper)))
+    if cv2.mean(bare, region)[0] >= 0.2:
+        return False
+    opposite = cv2.LUT(gray, np.uint8(offset > 25))
+    if cv2.mean(opposite, region)[0] <= 0.5:
+        return False
+    radius = max(1, int(0.04 * min(region.shape)))
+    band = np.ones((2 * radius + 1,) * 2, np.uint8)
+    outer = cv2.dilate(region, band) - region
+    inner = region - cv2.erode(region, band)
+    return cv2.mean(opposite, outer)[0] > 0.5 and cv2.mean(opposite, inner)[0] > 0.5
+
+
 def _stable_island(chip, levels, origin, scale, hole, patch, peak):
     # Check the same region on either side of the nominal sample
     # pitch. A high peak elsewhere in the opening is insufficient.
@@ -194,6 +219,8 @@ def _inside(image, levels, shell, scale, full):
             continue
         hole = max(candidates, key=lambda p: p.intersection(hint).area)
         if any(hole.intersects(a) for a in holes):
+            continue
+        if _overprint(chip, levels, (shapely.get_coordinates(hole) - origin) / scale):
             continue
         holes.append(hole)
         parts = [

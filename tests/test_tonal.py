@@ -64,6 +64,28 @@ def test_shifted_islands_remain_separate_and_labels_never_cut_the_fill(style, sh
         assert row["passed"], (name, row)
 
 
+@pytest.mark.parametrize("invert", [False, True])
+def test_road_shield_does_not_expose_unpainted_paper(invert):
+    def value(level):
+        return 255 - level if invert else level
+
+    paper, fill = levels = value(15), value(60)
+    chip = np.full((80, 96, 3), fill, np.uint8)
+    sign = (value(191),) * 3
+    ink = (value(37),) * 3
+    cv2.rectangle(chip, (14, 19), (81, 60), sign, -1)
+    cv2.putText(chip, "436", (22, 50), 0, 0.83, ink, 2, cv2.LINE_AA)
+    inside = np.array([[21, 26], [73, 26], [73, 54], [21, 54]])
+    assert tonal._overprint(chip, levels, inside)
+    # An exclusion may have a bright perimeter, or the very same shield
+    # printed inside it. In both cases preserve the exposed map.
+    chip[30:51, 26:69] = paper
+    assert not tonal._overprint(chip, levels, inside)
+    chip[20:60, 15:81] = paper
+    chip[28:54, 23:73] = sign
+    assert not tonal._overprint(chip, levels, inside)
+
+
 def test_a_pin_has_a_chromatic_edge_but_a_symbol_inside_a_gap_does_not():
     a = np.full((80, 80, 3), 200, np.uint8)
     cv2.circle(a, (40, 40), 24, (245, 20, 32), 5, cv2.LINE_AA)
