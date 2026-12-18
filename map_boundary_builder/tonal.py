@@ -20,6 +20,7 @@ from shapely.geometry import MultiPolygon, Polygon
 from .coating import corner_endpoints
 from .inclusions import _shapes, confirm_island
 from .model_extract import load_onnx_session
+from .resample import area_resize
 
 MODEL = Path(__file__).with_name("models") / "tonal_v1.onnx"
 
@@ -44,11 +45,8 @@ def _read(image, levels, limit, *, minimum=0):
     side = max(h, w)
     scale = min(limit, max(minimum, side)) / side
     if scale != 1:
-        image = cv2.resize(
-            image,
-            (max(1, round(w * scale)), max(1, round(h * scale))),
-            interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR,
-        )
+        dims = max(1, round(w * scale)), max(1, round(h * scale))
+        image = area_resize(image, dims) if scale < 1 else cv2.resize(image, dims)
     hh, ww = image.shape[:2]
     chip = cv2.copyMakeBorder(image, 0, (-hh) % 16, 0, (-ww) % 16, cv2.BORDER_REPLICATE)
     scores = load_onnx_session(MODEL).run(None, {"pixels": features(chip, *levels)[None]})[0]

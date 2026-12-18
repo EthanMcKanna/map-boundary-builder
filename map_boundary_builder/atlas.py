@@ -16,6 +16,7 @@ import _boundary_native as native
 import cv2
 import numpy as np
 
+from .resample import area_resize
 from .resources import cached_resource
 from .runtime_config import REGISTRATION_THREADS
 
@@ -64,7 +65,9 @@ def resize(image, size):
         return image
     if scale < 1 and image.ndim == 2 and image.dtype == np.float32:
         return native.area(image, *dims)
-    return cv2.resize(image, dims, interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+    if scale < 1:
+        return area_resize(image, dims)
+    return cv2.resize(image, dims, interpolation=cv2.INTER_LINEAR)
 
 
 def smooth(image, size):

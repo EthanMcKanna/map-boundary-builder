@@ -23,6 +23,7 @@ from .model_extract import (
     load_onnx_session,
     predict_mask_probabilities,
 )
+from .resample import area_resize
 
 MODEL_STYLE = "model-mask"
 DEFAULT_MODEL_FILENAME = "boundary_v1.onnx"
@@ -527,7 +528,7 @@ def _trim_background(mask: np.ndarray, rgb: np.ndarray) -> np.ndarray:
     scale = min(1.0, 384 / max(w, h))
     size = max(1, round(w * scale)), max(1, round(h * scale))
     region = cv2.resize(mask.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST)
-    image = cv2.resize(rgb, size, interpolation=cv2.INTER_AREA)
+    image = area_resize(rgb, size)
     sampled = region[::3, ::3].astype(bool)
     if sampled.all() or not sampled.any():
         return mask

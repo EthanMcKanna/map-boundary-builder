@@ -16,6 +16,7 @@ import numpy as np
 
 from .label_store import ocr_cache_dependency_signature, read_ocr_cache, write_ocr_cache
 from .records import OcrLabel
+from .resample import area_resize
 from .resources import cached_resource
 from .runtime_config import (
     OCR_THREADS,
@@ -213,7 +214,7 @@ def _small_print(rgb, preview):
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     if long > 1440:
         size = round(w * 1440 / long), round(h * 1440 / long)
-        gray = cv2.resize(gray, size, interpolation=cv2.INTER_AREA)
+        gray = area_resize(gray, size)
     boxes = native.glyphs(gray, w, h, 20 if preview else 44)
     if len(boxes) < 5:
         return [], False
@@ -497,7 +498,7 @@ def supplement_sparse_labels(rgb, labels):
     h, w = rgb.shape[:2]
     scale = min(1.0, 1320 / max(h, w))
     dw, dh = max(1, round(scale * w)), max(1, round(scale * h))
-    image = cv2.resize(rgb, (dw, dh), interpolation=cv2.INTER_AREA) if scale < 1 else rgb
+    image = area_resize(rgb, (dw, dh)) if scale < 1 else rgb
     gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
     if int(gray.max()) - int(gray.min()) < 10:
         return labels

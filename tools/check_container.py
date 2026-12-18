@@ -6,9 +6,13 @@ from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import cv2
+import numpy as np
+
 from map_boundary_builder import place_index
 from map_boundary_builder.pipeline import PipelineOptions, run_pipeline
 from map_boundary_builder.pipeline_version import get_pipeline_version
+from map_boundary_builder.resample import area_resize
 from map_boundary_builder.runtime_warmup import prewarm_generation_runtime
 from tools.check_picker import fixtures
 
@@ -19,6 +23,14 @@ def main():
     for name in place_index.TABLES:
         assert (place_index.directory() / f"{name}.idx").is_file(), name
         assert len(place_index.load(name)), name
+    # Exercise the compiled Linux kernel on half values and fractional edges.
+    rng = np.random.default_rng(4695126)
+    pixels = rng.integers(0, 256, size=(580, 880, 3), dtype=np.uint8)
+    for image in (pixels, pixels[:, :, 1]):
+        for size in ((768, 506), (448, 295), (400, 264)):
+            np.testing.assert_array_equal(
+                area_resize(image, size), cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+            )
     status = prewarm_generation_runtime()
     print(status)
     assert status["status"] == "ok"

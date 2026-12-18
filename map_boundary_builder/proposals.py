@@ -18,6 +18,7 @@ from shapely.geometry import MultiPolygon, Polygon
 
 from .coating import corner_endpoints, faded_outline, reconstruct, stroke_envelope
 from .extract import ExtractionResult
+from .resample import area_resize
 from .runtime_config import PROPOSAL_THREADS
 
 
@@ -46,7 +47,7 @@ class Grid:
                 max(1, round((right - x) * scale)),
                 max(1, round((bottom - y) * scale)),
             )
-            image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+            image = area_resize(image, size)
         return cls(np.ascontiguousarray(image), (x, y, right, bottom), w, h, source)
 
     def point(self, seed):
@@ -1004,9 +1005,7 @@ def _districts(grid, seed, tolerance, allow_model=None):
         h, w = source.shape[:2]
         if max(h, w) > 1600:
             scale = 1600 / max(h, w)
-            source = cv2.resize(
-                source, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA
-            )
+            source = area_resize(source, (round(w * scale), round(h * scale)))
         grid = replace(grid, image=np.ascontiguousarray(source))
     lines = district_lines(grid.image)
     if lines is None:

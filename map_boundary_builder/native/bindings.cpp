@@ -87,6 +87,7 @@ void bind_paint(py::module_&);
 void bind_raster(py::module_&);
 void bind_streets(py::module_&);
 void bind_registration(py::module_&);
+void bind_resample(py::module_&);
 } // namespace boundary
 
 PYBIND11_MODULE(_boundary_native, m) {
@@ -106,6 +107,7 @@ PYBIND11_MODULE(_boundary_native, m) {
     bind_raster(m);
     bind_streets(m);
     bind_registration(m);
+    bind_resample(m);
     m.def("solve", &solve);
     m.def("project", &project);
     py::class_<Gazetteer>(m, "Gazetteer")

@@ -94,6 +94,8 @@ PIPELINE_VERSION_FILES = (
     "native/regions.cpp",
     "native/regions.hpp",
     "native/registration.cpp",
+    "native/resample.cpp",
+    "resample.py",
     "native/restore.cpp",
     "native/rims.cpp",
     "native/rings.hpp",

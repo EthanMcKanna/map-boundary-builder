@@ -20,6 +20,7 @@ from .extract import (
     load_rgb,
     mask_to_geometry,
 )
+from .resample import area_resize
 from .resources import cached_resource
 from .runtime_config import (
     MASK_THREADS,
@@ -263,8 +264,8 @@ def rgb_fields(image: np.ndarray, session: InferenceSessionLike, side: int) -> n
     """Run a fully convolutional field model without distorting the map aspect ratio."""
     h, w = image.shape[:2]
     scale = side / min(w, h)
-    interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
-    view = cv2.resize(image, (round(w * scale), round(h * scale)), interpolation=interpolation)
+    dims = round(w * scale), round(h * scale)
+    view = area_resize(image, dims) if scale < 1 else cv2.resize(image, dims)
     a, b = view.shape[:2]
     patch = cv2.copyMakeBorder(view, 0, -a % 16, 0, -b % 16, cv2.BORDER_REPLICATE)
     tensor = np.ascontiguousarray(patch.transpose(2, 0, 1)[None], dtype=np.float32)
@@ -341,7 +342,7 @@ def preprocess_rgb_for_model(
     config: ModelExtractionConfig | None = None,
 ) -> np.ndarray:
     cfg = config or ModelExtractionConfig()
-    resized = cv2.resize(rgb, (cfg.input_width, cfg.input_height), interpolation=cv2.INTER_AREA)
+    resized = area_resize(rgb, (cfg.input_width, cfg.input_height))
     normalized = resized.astype(np.float32) / 255.0
     channels = np.transpose(normalized, (2, 0, 1))
     return channels[np.newaxis, :, :, :]

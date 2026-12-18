@@ -13,6 +13,7 @@ import shapely
 from .coating import stroke_envelope
 from .model_extract import load_onnx_session
 from .proposals import _refine_outline, vectorize
+from .resample import area_resize
 
 MODEL = Path(__file__).with_name("models") / "detail_v1.onnx"
 DISTRICTS = MODEL.with_name("districts_v1.onnx")
@@ -111,10 +112,10 @@ def _crossing_paint(grid, prior, allow_model):
     size = round(w * scale), round(h * scale)
 
     def reduce(mask):
-        return cv2.resize(mask * 255, size, interpolation=cv2.INTER_AREA) >= 128
+        return area_resize(mask * 255, size) >= 128
 
     core = reduce(opened).view(np.uint8)
-    tensor = native.detail_input(cv2.resize(grid.image, size, interpolation=cv2.INTER_AREA), core)
+    tensor = native.detail_input(area_resize(grid.image, size), core)
     if tensor is None:
         return None
     fields = tensor[0, :, : size[1], : size[0]]
