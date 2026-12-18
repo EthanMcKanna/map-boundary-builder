@@ -319,10 +319,36 @@ std::optional<std::array<int, 4>> inset(const RGB& rgb) {
     bottom = refine(bottom, l, r, false, -1);
     if (l >= r || top >= bottom || std::min(l, w - r) < .018 * w || std::max(l, w - r) > .21 * w)
         return {};
-    if (mean(cols, l, r) < .44 || mean(cols, 0, l - 3) + mean(cols, r + 3, w) > .66 ||
-        mean(cols, l - 8, l - 2) + mean(cols, r + 2, r + 8) > .85 ||
+    double interior = mean(cols, l, r);
+    double margin = mean(cols, 0, l - 3) + mean(cols, r + 3, w);
+    double fringe = mean(cols, l - 8, l - 2) + mean(cols, r + 2, r + 8);
+    if (interior < .34 || margin > .66 ||
         std::min(mean(rows, top - 13, top - 5), mean(rows, bottom + 5, bottom + 13)) > .27)
         return {};
+    if (interior < .44 || fringe > .85) {
+        // A grey map can match the panel on one side. Conversely JPEG
+        // chroma can spill across both margins. Look for straight changes
+        // of surface against the same quiet surround, away from the
+        // compressed edge. Never use this fallback on asymmetric crops.
+        if (std::abs(l - (w - r)) > 2 || std::min(l, w - r) < 5 || r - l < 16)
+            return {};
+        auto contrast = [&](int x, int direction) {
+            int normal = 0, strong = 0;
+            for (int k = 1; k <= 64; ++k) {
+                int y = top + (bottom - top) * k / 65;
+                Ink out(rgb.at(x - direction * 4, y)), in(rgb.at(x + direction * 3, y));
+                if (out.delta(paper) >= 16)
+                    continue;
+                normal += in.delta(out) > 9;
+                strong += in.delta(out) > 30;
+            }
+            return strong >= 48 ? 2 : normal >= 48 ? 1 : 0;
+        };
+        int left = contrast(l, 1), right = contrast(r - 1, -1);
+        if (!(left == 2 && right == 2) &&
+            (fringe > .08 || margin > .08 || std::max(left, right) == 0))
+            return {};
+    }
     // Settle small disagreements using both margins together.
     if (std::abs(l - (w - r)) >= 3) {
         int offset = 0;
@@ -358,6 +384,19 @@ std::optional<std::array<int, 4>> inset(const RGB& rgb) {
     }
     if (textured > 36)
         return {};
+    // A single bright area on a dark, sparse map can have quiet margins
+    // too. A real panel has at least one straight transition across most
+    // of a side. Allow ringing a few pixels either side of the estimate.
+    if (paper.value() < 80 && std::min(l, w - r) >= 5 && r - l > 12) {
+        int left = 0, right = 0;
+        for (int i = 1; i <= 64; ++i) {
+            int y = top + (bottom - top) * i / 65;
+            left += Ink(rgb.at(l - 4, y)).delta(Ink(rgb.at(l + 3, y))) > 9;
+            right += Ink(rgb.at(r + 3, y)).delta(Ink(rgb.at(r - 4, y))) > 9;
+        }
+        if (std::max(left, right) < 36)
+            return {};
+    }
     return std::array<int, 4>{l, top, r, bottom};
 }
 

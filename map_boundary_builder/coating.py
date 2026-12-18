@@ -525,6 +525,32 @@ def reconstruct(image, prior, *, survey_rim=False, color=None, bordered=False):
         nearby = cv2.dilate(cv2.compare(gradient, 106, cv2.CMP_GT), np.ones((9, 9), np.uint8))
         recovered = cv2.subtract(candidate, prior)
         explained = cv2.countNonZero(cv2.bitwise_and(nearby, recovered))
+        # A road running just outside a crisp fill can hide the surrounding
+        # paper. Nearest-sample interpolation then expands the region out
+        # onto the road. Keep the measured edge when the new pixels contain
+        # almost no paint and moving the edge loses image support. Changes
+        # to islands or exclusions still go through the normal checks.
+        if (
+            color is not None
+            and max(color) - min(color) > 40
+            and not estimates
+            and common > 0.98 * count
+            and 0.018 * count < change < 0.16 * count
+            and cv2.countNonZero(cv2.bitwise_and(paint, recovered)) < 0.02 * change
+            and all(
+                len(cv2.findContours(m, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]) == 1
+                for m in (prior, candidate)
+            )
+        ):
+            kernel = np.ones((3, 3), np.uint8)
+            sharp = cv2.dilate(cv2.compare(gradient, 120, cv2.CMP_GT), kernel)
+
+            def alignment(layer):
+                border = cv2.subtract(layer, cv2.erode(layer, kernel))
+                return cv2.mean(sharp, mask=border)[0] / 255
+
+            if alignment(prior) > alignment(candidate) + 0.10:
+                return None
         if explained < 0.006 * count and change <= 0.16 * count:
             # An interrupted tip, or a park attached to the outer edge,
             # need not have any high contrast lettering. Count only

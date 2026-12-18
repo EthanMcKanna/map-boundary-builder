@@ -585,16 +585,23 @@ def test_write_failure_finishes_stream_and_includes_timings(tmp_path, monkeypatc
         (417901417, "different", True, True),
         (3096417107, "same", False, True),
         (24776777, "different", False, False),
+        (346178784, "different", False, True),
+        (2079710361, "same", True, False),
+        (979292195, "same", True, True),
+        (39198909, "single", True, True),
+        (889841639, "single", True, True),
+        (3179919953, "single", True, True),
+        (4023538242, "single", True, False),
     ],
 )
 def test_shaded_blocks_leave_peers_selectable_and_preserve_exclusions(seed, style, dark, hole):
-    # Compressed images. A halo along the streets spans both targets.
+    # A compression halo can span several blocks or even both targets.
     from tools.evaluate_block_maps import scene
 
     image, truth, centers = scene(seed, style, dark, hole)
     first = segment.segment_image(image)
     choices = pipeline.ordered_objects(first)
-    assert len(choices) == 2
+    assert len(choices) == len(truth)
     for obj, area, (x, y) in zip(choices, truth, centers):
         assert obj.diagnostics["method"] == "blocks"
         assert np.count_nonzero(obj.mask & area) > 0.93 * np.count_nonzero(obj.mask | area)

@@ -294,6 +294,19 @@ class Proposal:
             return False
         if other.compact > 0.94 and self.compact < 0.9 and other.area < 0.55 * self.area:
             return False
+        # Smooth shading on a basemap can cover as much area as the zone
+        # itself. Require some boundary support or contrast before offering
+        # that patch alongside a sharply defined fill.
+        if (
+            self.method == other.method == "fill"
+            and min(self.support, self.density) > 0.90
+            and self.contrast > 45
+            and other.support < 0.4
+            and other.evidence < 0.30
+            and other.contrast < 25
+            and other.noise < 0.015
+        ):
+            return False
         return not (other.evidence < 0.4 * self.evidence and other.method != self.method)
 
     def result(self, grid, simplify_px, engine=None, *, single=True, neutral_rim=False):
@@ -775,9 +788,36 @@ def _reconcile(candidates, predictions):
     return candidates
 
 
+def _dominant_stroke(image, outline, votes):
+    """Check for one consistent pen surrounded by much fainter streets."""
+    if (
+        outline.area < 0.075
+        or outline.compact > 0.85
+        or outline.texture < 0.035
+        or outline.surroundings < 0.018
+        or any(p.quality > 0.96 or p.support > 0.53 or p.contrast > 74 for p in votes)
+    ):
+        return False
+    tone = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+    if np.median(tone[::8, ::8]) < 128:
+        tone = 255 - tone
+    edge = cv2.morphologyEx(outline.mask, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+    sample = cv2.erode(tone, np.ones((5, 5), np.uint8))[edge != 0]
+    dark, light = np.percentile(sample, (10, 93))
+    paper = np.median(tone[::8, ::8])
+    if light - dark > 29 or paper - light < 68:
+        return False
+    # Another equally clear line elsewhere is independent evidence. A
+    # label or a small group of icons can share the pen but will not
+    # account for much of its length.
+    ink = np.uint8(tone < light + 0.22 * (paper - light))
+    near = cv2.dilate(edge, np.ones((13, 13), np.uint8))
+    return cv2.countNonZero(ink & near) >= 0.64 * cv2.countNonZero(ink)
+
+
 def _enclosed_predictions(grid, ranked, votes, tolerance):
     """Check whether weak predictions are just pieces of one closed stroke."""
-    if len(ranked) != 1 or len(votes) < 2:
+    if len(ranked) != 1:
         return None
     outline = ranked[0]
     if (
@@ -786,13 +826,15 @@ def _enclosed_predictions(grid, ranked, votes, tolerance):
         or outline.density < 0.95
         or outline.quality < 0.90
         or outline.evidence < 0.94
-        or any(
-            p.quality > 0.92
-            or p.area > 0.50 * outline.area
-            or cv2.countNonZero(p.mask & outline.mask) < 0.95 * p.area * p.mask.size
-            for p in votes
-        )
     ):
+        return None
+    fragments = len(votes) >= 2 and all(
+        p.quality <= 0.92
+        and p.area <= 0.50 * outline.area
+        and cv2.countNonZero(p.mask & outline.mask) >= 0.95 * p.area * p.mask.size
+        for p in votes
+    )
+    if not fragments and not _dominant_stroke(grid.image, outline, votes):
         return None
     try:
         result = outline.result(grid, tolerance)

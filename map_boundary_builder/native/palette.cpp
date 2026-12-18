@@ -73,7 +73,7 @@ std::vector<Ink> competing_colors(const Scene& s, const Paint& paint) {
 // A road or a shadow can be a strong peak in the colour histogram. To
 // separate two very similar inks, require the second colour to cover a
 // neighbourhood, not just many isolated pixels along a network of lines.
-bool wide_patches(const Scene& s, Ink color, Ink other) {
+bool wide_patches(const Scene& s, Ink color, Ink other, double fraction) {
     int r = std::max(5, s.shorter / 44);
     int samples = 0, interior = 0;
     for (int y = r; y < s.h - r; y += 3)
@@ -92,7 +92,7 @@ bool wide_patches(const Scene& s, Ink color, Ink other) {
                 }
             interior += neighbours >= 6;
         }
-    return 2 * interior > samples;
+    return interior > fraction * samples;
 }
 
 void read_palette(Scene& scene, const std::vector<Bin>& peaks) {
@@ -141,12 +141,16 @@ void read_palette(Scene& scene, const std::vector<Bin>& peaks) {
         auto alike = [&](const Mode& m) {
             Ink z = m.color;
             int chroma = std::max(std::abs(c.u() - z.u()), std::abs(c.v() - z.v()));
+            // A busy grid or JPEG shadow can form a second peak without
+            // a broad patch. Require less spatial support to keep a more
+            // distinct or more frequent pigment separate.
+            double fraction = chroma <= 8 && b.total < .45 * m.count ? .5 : .16;
             return c.delta(z) < 13 || color_distance(c, z) <= same_mode || chroma < 5 ||
                    same_pigment(c, z) ||
                    (c.delta(z) < 38 &&
                     (b.total < .19 * m.count || underlying(c, z, background, surfaces) ||
                      (b.total < .42 * m.count && repeated_shift(c, z)))) ||
-                   (chroma <= 8 && b.total < .45 * m.count && !wide_patches(scene, c, z));
+                   (chroma <= 12 && b.total < .55 * m.count && !wide_patches(scene, c, z, fraction));
         };
         auto match = std::find_if(palette.begin(), palette.end(), alike);
         if (match == palette.end())
@@ -295,6 +299,15 @@ Scene::Scene(RGB src) : rgb(src), w(src.w), h(src.h), shorter(std::min(w, h)), n
     std::sort(peaks.begin(), peaks.end(),
               [](const Bin& a, const Bin& b) { return a.edge * 8 + a.total > b.edge * 8 + b.total; });
     background = peaks[0].average();
+    // On sparse maps JPEG shading can spread the paper over many bins
+    // while the saturated interior stays in one. Prefer a well represented
+    // neutral margin over a pigment essentially absent from the border.
+    if (background.chroma() > 48 && peaks[0].edge < .005 * peaks[0].total) {
+        auto border = std::max_element(peaks.begin(), peaks.end(),
+                                       [](const Bin& a, const Bin& b) { return a.edge < b.edge; });
+        if (border->edge > .012 * n && border->average().chroma() < 18)
+            background = border->average();
+    }
     if (background.value() < 6) {
         for (const auto& bin : peaks)
             if (bin.average().value() > 18 && bin.total > .06 * n && bin.edge > .013 * n) {
@@ -342,10 +355,10 @@ Scene::Scene(RGB src) : rgb(src), w(src.w), h(src.h), shorter(std::min(w, h)), n
         };
         std::stable_sort(peaks.begin(), peaks.end(),
                          [&](auto& a, auto& b) { return weight(a) > weight(b); });
-        for (const auto& b : peaks) {
+        auto add_accent = [&](const Bin& b) {
             auto c = b.average();
             if (!clear(c) || b.total < .001 * n || b.edge > .14 * b.total)
-                continue;
+                return;
             auto close = [&](const Mode& m) {
                 auto z = m.color;
                 if (!clear(z))
@@ -355,10 +368,39 @@ Scene::Scene(RGB src) : rgb(src), w(src.w), h(src.h), shorter(std::min(w, h)), n
                 return dot > 0 && std::abs(cross) < .52 * dot;
             };
             if (std::any_of(accents.begin(), accents.end(), close))
-                continue;
+                return;
             accents.push_back({c, b.total, b.edge});
+        };
+        for (const auto& b : peaks) {
+            add_accent(b);
             if (accents.size() >= 3)
                 break;
+        }
+        // If the most common colours are all pale, a narrow grid of
+        // shaded parcels can have its entire peak split over adjacent
+        // JPEG bins. Reuse the histogram at half resolution. A coarse
+        // peak must still pass the separate block layout checks.
+        if (paper && !count && accents.size() < 3 && modes.size() >= 6) {
+            std::vector<Bin> coarse(4096);
+            for (int i = 0; i < 32768; ++i) {
+                if (!hist[i].total)
+                    continue;
+                int red = i >> 11, green = (i >> 6) & 15, blue = (i >> 1) & 15;
+                auto& b = coarse[256 * red + 16 * green + blue];
+                b.r += hist[i].r;
+                b.g += hist[i].g;
+                b.b += hist[i].b;
+                b.total += hist[i].total;
+                b.edge += hist[i].edge;
+            }
+            std::erase_if(coarse, [&](const Bin& b) { return b.total < .003 * n; });
+            std::stable_sort(coarse.begin(), coarse.end(),
+                             [&](auto& a, auto& b) { return weight(a) > weight(b); });
+            for (const auto& b : coarse) {
+                add_accent(b);
+                if (accents.size() >= 3)
+                    break;
+            }
         }
     }
     photo = largest < .045 * n && peaks.size() >= 75;

@@ -73,6 +73,7 @@ void seal(Mask& mask, const Scene& s, const Mask& raw, const Paint& paint) {
     std::vector<Byte> keep(gaps.parts.size());
     keep[0] = 1;
     bool gradient = paint.gradient();
+    bool neutral_layer = paint.ink.chroma() < 18 && paint.paper.chroma() > 33;
     std::vector<int> evidence(gaps.parts.size()), dark(gaps.parts.size());
     for (int y = inside.y0; y < inside.y1; ++y) {
         for (int i = y * s.w + inside.x0; i < y * s.w + inside.x1; ++i) {
@@ -83,7 +84,9 @@ void seal(Mask& mask, const Scene& s, const Mask& raw, const Paint& paint) {
             if (gradient) {
                 if (c.value() >= 251 || (c.b - c.r > 8 && c.b > 225))
                     ++evidence[id];
-            } else if (c.delta(paint.paper) < 26 || (paint.wash && c.v() > 0 && c.u() < 0))
+            } else if ((c.delta(paint.paper) < 26 &&
+                        (!neutral_layer || c.chroma() * 2 >= paint.paper.chroma())) ||
+                       (paint.wash && c.v() > 0 && c.u() < 0))
                 ++evidence[id];
             if (c.value() < 140)
                 ++dark[id];
@@ -121,40 +124,78 @@ void seal(Mask& mask, const Scene& s, const Mask& raw, const Paint& paint) {
 
 // A label plate touching two screen edges has two straight, perpendicular
 // ends. Detect it before closing small gaps to avoid merging it into a zone.
-void strip_cards(Mask& plane, const Scene& s) {
+void strip_cards(Mask& plane, const Scene& s, bool framed) {
     int w = s.w, h = s.h;
     if (s.shorter < 84)
         return;
-    for (int sx : {-1, 1})
-        for (int sy : {-1, 1}) {
-            auto at = [&](int x, int y) {
-                return (sy > 0 ? y : h - y - 1) * w + (sx > 0 ? x : w - x - 1);
-            };
-            if (!plane[at(2, 2)])
-                continue;
-            int dx = 0, dy = 0;
-            while (dx < w / 2 && plane[at(dx, 1)])
-                ++dx;
-            while (dy < h / 3 && plane[at(1, dy)])
-                ++dy;
-            if (dx < w * .08 || dy < h * .035 || dx >= w / 2 || dy >= h / 3 || dx * dy > s.n * .08 ||
-                dx < 1.65 * dy)
-                continue;
-            int inside = 0, outside = 0;
-            for (int x = 0; x < dx; ++x) {
-                inside += plane[at(x, dy - 2)];
-                outside += plane[at(x, dy + 2)];
+    // A compressed inset can include a narrow remnant of the surrounding
+    // panel. Only trim a near-continuous border followed immediately by
+    // exposed map. Leave a clipped layer that continues into the view.
+    bool trimmed = false;
+    if (framed) {
+        for (bool vertical : {false, true})
+            for (bool reverse : {false, true}) {
+                int span = vertical ? h : w;
+                auto index = [&](int u, int v) {
+                    int pos = reverse ? (vertical ? w : h) - 1 - v : v;
+                    return vertical ? u * w + pos : pos * w + u;
+                };
+                auto count = [&](int v) {
+                    int total = 0;
+                    for (int u = 0; u < span; ++u)
+                        total += plane[index(u, v)];
+                    return total;
+                };
+                if (count(0) < .75 * span || count(6) > .42 * span)
+                    continue;
+                for (int v = 0; v < 5 && count(v) > .50 * span; ++v)
+                    for (int u = 0; u < span; ++u)
+                        plane[index(u, v)] = 0;
+                trimmed = true;
             }
-            for (int y = 0; y < dy; ++y) {
-                inside += plane[at(dx - 2, y)];
-                outside += plane[at(dx + 2, y)];
+    }
+    for (int scan : {1, 3, 6}) {
+        if (scan > 1 && !trimmed)
+            break;
+        for (int sx : {-1, 1})
+            for (int sy : {-1, 1}) {
+                auto at = [&](int x, int y) {
+                    return (sy > 0 ? y : h - y - 1) * w + (sx > 0 ? x : w - x - 1);
+                };
+                if (!plane[at(scan + 1, scan + 1)])
+                    continue;
+                int dx = trimmed ? scan : 0, dy = dx;
+                while (dx < w / 2 && plane[at(dx, scan)])
+                    ++dx;
+                while (dy < h / 3 && plane[at(scan, dy)])
+                    ++dy;
+                // A letter can intersect every scan across the top
+                // margin. The other edge of the plate is still visible.
+                if (trimmed && scan > 1 && dy >= 10 && dy < h / 3 && dx < 1.65 * dy) {
+                    int extent = scan;
+                    while (extent < w / 2 && plane[at(extent, dy - 4)])
+                        ++extent;
+                    dx = std::max(dx, extent);
+                }
+                if (dx < w * .08 || dy < h * .035 || dx >= w / 2 || dy >= h / 3 || dx * dy > s.n * .08 ||
+                    dx < 1.65 * dy)
+                    continue;
+                int inside = 0, outside = 0;
+                for (int x = 0; x < dx; ++x) {
+                    inside += plane[at(x, dy - 2)];
+                    outside += plane[at(x, dy + 2)];
+                }
+                for (int y = 0; y < dy; ++y) {
+                    inside += plane[at(dx - 2, y)];
+                    outside += plane[at(dx + 2, y)];
+                }
+                if (inside < .84 * (dx + dy) || outside > .23 * (dx + dy))
+                    continue;
+                for (int y = 0; y < dy; ++y)
+                    for (int x = 0; x < dx; ++x)
+                        plane[at(x, y)] = 0;
             }
-            if (inside < .84 * (dx + dy) || outside > .23 * (dx + dy))
-                continue;
-            for (int y = 0; y < dy; ++y)
-                for (int x = 0; x < dx; ++x)
-                    plane[at(x, y)] = 0;
-        }
+    }
 }
 
 // A pale overlay and a saturated road can be close in RGB yet have
@@ -245,7 +286,7 @@ std::vector<Candidate> propose_fill(const Scene& s, Paint paint, bool guided, bo
     if (blocks_only)
         return {};
     if (!guided && paint.ink.chroma() < 18 && !paint.wash)
-        strip_cards(raw, s);
+        strip_cards(raw, s, paint.paper.chroma() > 33);
     int fine = radius(s.shorter, paint.wash ? .0045 : .002);
     if (paint.ink.chroma() > 28 && paint.paper.chroma() < 9 && total > .24 * s.n)
         fine = radius(s.shorter, .005);

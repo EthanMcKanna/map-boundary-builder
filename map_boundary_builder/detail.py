@@ -12,7 +12,7 @@ import shapely
 
 from .coating import stroke_envelope
 from .model_extract import load_onnx_session
-from .proposals import _refine_outline, vectorize
+from .proposals import _rasterize, _refine_outline, vectorize
 from .resample import area_resize
 
 MODEL = Path(__file__).with_name("models") / "detail_v1.onnx"
@@ -170,7 +170,95 @@ def _trim_crossing(prior, revised):
     return (prior, revised) if cv2.countNonZero(revised) else None
 
 
+def _bridge_dot(grid, result):
+    """Separate a location dot from a similarly coloured service area.
+
+    Require a uniform disk, a contrasting collar and two sides of the
+    same edge entering the symbol. Never bridge across a real opening.
+    """
+    info = result.diagnostics or {}
+    if (
+        info.get("method") != "fill"
+        or result.alternatives
+        or info.get("color") is None
+        or shapely.get_num_geometries(result.pixel_geometry) != 2
+    ):
+        return result
+    body, piece = sorted(shapely.get_parts(result.pixel_geometry), key=lambda p: -p.area)
+    x, y = grid.window[:2]
+    image = grid.source
+    a, b, c, d = piece.bounds
+    span = max(c - a, d - b)
+    if (
+        piece.interiors
+        or piece.area > 0.025 * body.area
+        or not 6 <= span <= min(280, 0.14 * min(image.shape[:2]))
+        or piece.area < 0.19 * span**2
+        or piece.distance(body.exterior) > 0.6 * span
+    ):
+        return result
+    left, top = max(0, int(a - x - span)), max(0, int(b - y - span))
+    chip = image[top : int(d - y + span + 1), left : int(c - x + span + 1)]
+    offset = np.array([x + left, y + top])
+    points = np.int32(np.rint(shapely.get_coordinates(piece.exterior) - offset))
+    area = cv2.fillPoly(np.zeros(chip.shape[:2], np.uint8), [points], 1)
+    if not cv2.countNonZero(area):
+        return result
+    tone = np.median(chip[area != 0], axis=0)
+    paint = np.asarray(info["color"], dtype=float)
+    if np.ptp(tone) < 78 or np.max(abs(tone - paint)) < 36:
+        return result
+    matching = cv2.inRange(chip, tone - 36, tone + 36)
+    contours = cv2.findContours(matching, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+    if not contours:
+        return result
+    face = max(contours, key=cv2.contourArea)
+    center, radius = cv2.minEnclosingCircle(face)
+    if not 3 <= radius <= span or cv2.contourArea(face) < 0.74 * np.pi * radius**2:
+        return result
+    angles = np.arange(48) * (np.pi / 24)
+    directions = np.column_stack((np.cos(angles), np.sin(angles)))
+    distances = radius * np.arange(0.55, 1.9, 0.1)
+    rays = np.float32(center + directions[:, None] * distances[None, :, None])
+    samples = cv2.remap(chip, rays, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    collar = samples[:, 5:10]
+    level = collar.mean(axis=2)
+    rim = (np.ptp(collar, axis=2) < 76) & ((level > 164) | (level < 64))
+    matches = np.max(abs(samples[:, 11:] - paint), axis=2) < 40
+    if (
+        np.max(abs(samples[:, :2] - tone), axis=2).mean() > 22
+        or np.mean(rim.any(axis=1)) < 0.85
+        or not 0.26 <= np.mean(matches.any(axis=1)) <= 0.74
+    ):
+        return result
+    # Keep every vertex outside the collar. A single open path gives
+    # exactly two contacts. Closing it interpolates the covered chord.
+    point = shapely.Point(offset + center)
+    disk = point.buffer(radius * 1.85)
+    if not disk.contains(piece) or any(disk.intersects(r) for r in body.interiors):
+        return result
+    path = shapely.line_merge(body.exterior.difference(disk))
+    if path.geom_type != "LineString" or path.is_closed or len(path.coords) < 3:
+        return result
+    revised = shapely.Polygon(path, body.interiors)
+    if not revised.is_valid or revised.exterior.distance(point) > 0.7 * radius:
+        return result
+    mask = _rasterize([revised], result.mask.shape)
+    return replace(
+        result,
+        mask=mask,
+        pixel_geometry=revised,
+        contour_count=1,
+        coverage_ratio=cv2.countNonZero(mask.view(np.uint8)) / mask.size,
+        diagnostics=dict(info, marker_bridged=True, grouped=False),
+    )
+
+
 def refine(grid, result, simplify_px, allow_model):
+    return _bridge_dot(grid, _refine(grid, result, simplify_px, allow_model))
+
+
+def _refine(grid, result, simplify_px, allow_model):
     """The proposal decides which object to trace. Only refine its mask."""
     info = result.diagnostics or {}
     if (
