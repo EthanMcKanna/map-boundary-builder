@@ -18,7 +18,7 @@ import numpy as np
 from shapely.geometry import Polygon, shape
 from shapely.ops import transform
 
-from map_boundary_builder import pipeline, road_match
+from map_boundary_builder import atlas, pipeline, road_match
 from map_boundary_builder.georef_transform import lonlat_to_mercator, pixel_to_lonlat
 
 VERTICES = np.array([(0.09, 0.24), (0.52, 0.12), (0.53, 0.26), (0.82, 0.18),
@@ -77,8 +77,7 @@ def measure(image, points, expected, city, *, mirrored=False, end_to_end=False):
             result = pipeline.run_pipeline(path, options=opts)
             fit = result.georeference if result.geojson else None
     else:
-        crop = road_match.overview_window(image)
-        fit = road_match.fit_overview(image, (), None, crop) if crop else None
+        fit = atlas.register(image)
     row = dict(city=city, mirrored=mirrored, ms=round(1000 * (time.perf_counter() - start), 2),
                predicted=fit.transform.city if fit else None)
     if fit and not mirrored:

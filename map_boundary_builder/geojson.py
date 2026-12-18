@@ -4,10 +4,12 @@ import json
 from pathlib import Path
 from typing import Any
 
+import _boundary_native as native
+import shapely
 from shapely.geometry import MultiPolygon, Polygon, mapping
 
 from .extract import ExtractionResult
-from .georef_transform import GeoreferenceTransform, ring_to_lonlat
+from .georef_transform import GeoreferenceTransform
 
 
 def geometry_to_geojson(
@@ -16,17 +18,31 @@ def geometry_to_geojson(
     height: int,
     geo_transform: GeoreferenceTransform,
 ) -> dict[str, Any]:
-    if isinstance(pixel_geometry, Polygon):
-        return {
-            "type": "Polygon",
-            "coordinates": polygon_coordinates(pixel_geometry, width, height, geo_transform),
-        }
-    return {
-        "type": "MultiPolygon",
-        "coordinates": [
-            polygon_coordinates(poly, width, height, geo_transform) for poly in pixel_geometry.geoms
-        ],
-    }
+    """Project every ring together. Reject out-of-world or collapsed exports."""
+    t = geo_transform
+
+    def project(geometry):
+        coordinates = native.project(
+            shapely.get_coordinates(geometry),
+            t.origin_x_ratio * width,
+            t.origin_y_ratio * height,
+            t.lon,
+            t.lat,
+            t.meters_per_pixel,
+            t.rotation_radians,
+        )
+        return shapely.set_coordinates(geometry, coordinates)
+
+    world = project(pixel_geometry)
+    if not world.is_valid and isinstance(pixel_geometry, MultiPolygon) and pixel_geometry.is_valid:
+        # At a T junction only one ring may include the contact vertex.
+        # Projecting its neighbour as a single chord can put the vertex
+        # inside that neighbour. Node the rings in their original space
+        # so that both components project exactly the same contact point.
+        world = project(shapely.union_all(shapely.get_parts(pixel_geometry)))
+    if world.is_empty or not world.is_valid or world.area <= 0:
+        raise ValueError("The map placement produces invalid geographic geometry")
+    return json.loads(shapely.to_geojson(shapely.orient_polygons(world)))
 
 
 def polygon_coordinates(
@@ -35,9 +51,7 @@ def polygon_coordinates(
     height: int,
     geo_transform: GeoreferenceTransform,
 ) -> list[list[list[float]]]:
-    exterior = ring_to_lonlat(poly.exterior.coords, width, height, geo_transform)
-    interiors = [ring_to_lonlat(ring.coords, width, height, geo_transform) for ring in poly.interiors]
-    return [exterior, *interiors]
+    return geometry_to_geojson(poly, width, height, geo_transform)["coordinates"]
 
 
 def feature_collection(
@@ -50,7 +64,18 @@ def feature_collection(
 ) -> dict[str, Any]:
     geom = geometry_to_geojson(result.pixel_geometry, width, height, geo_transform)
     attribution = "© OpenStreetMap contributors, https://www.openstreetmap.org/copyright"
-    if geo_transform.source == "ocr-georeference:civic-markers":
+    if geo_transform.source in {
+        "place-symbol-consensus",
+        "place-consensus",
+        "place-consensus+streets",
+        "landmark-symbol-consensus",
+        "public-landmark-consensus",
+        "symbol-consensus",
+        "landmark-consensus",
+        "geocoded-consensus",
+    }:
+        attribution += ", GeoNames (CC BY 4.0), https://www.geonames.org/"
+    if geo_transform.source in {"ocr-georeference:civic-markers", "symbol-consensus", "landmark-consensus"}:
         attribution += ", NCES EDGE Public Schools 2024–25, IMLS Public Libraries Survey FY2024"
     feature = {
         "type": "Feature",
@@ -74,6 +99,9 @@ def feature_collection(
         },
         "geometry": geom,
     }
+    estimated = (result.diagnostics or {}).get("estimated_islands")
+    if estimated:
+        feature["properties"]["estimated_islands"] = estimated
     return {
         "type": "FeatureCollection",
         "features": [feature],

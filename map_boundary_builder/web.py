@@ -9,7 +9,7 @@ import re
 import secrets
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,9 +21,18 @@ from .extract import DEFAULT_SIMPLIFY_PX, ExtractionResult
 from .github_reports import FailureReport, GithubReportError, create_failure_issue
 from .image_io import safe_image_extension
 from .pipeline_version import get_pipeline_version, pipeline_version_dependency_versions
-from .pipeline import PipelineOptions, PipelineResult, complete_with_city, run_pipeline
+from .pipeline import (
+    PipelineOptions,
+    PipelineResult,
+    complete_with_city,
+    ordered_objects,
+    proposal_details,
+    run_pipeline,
+)
 from .request_options import (
     city_hint_for_request,
+    proposal_field,
+    selection_payload,
     extraction_hints_for_request,
     float_field,
     int_field,
@@ -32,8 +41,8 @@ from .runtime_warmup import prewarm_generation_runtime, should_prewarm_generatio
 from .upload_payload import UploadPayloadError, json_upload_body_limit, parse_json_upload_body
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
-TERMINAL_STATUSES = {"complete", "needs_city", "error", "failed"}
-RUNS: dict[str, "RunState"] = {}
+TERMINAL_STATUSES = {"complete", "needs_city", "needs_selection", "error", "failed"}
+RUNS: dict[str, RunState | SavedRun] = {}
 RUNS_LOCK = threading.Lock()
 
 
@@ -75,6 +84,30 @@ class RunState:
 
 
 @dataclass(frozen=True)
+class SavedRun:
+    """Keep the paths and a small event log. Geometry lives with its artifacts."""
+
+    state: RunState
+
+    def restore(self) -> RunState:
+        state = self.state
+        details = json.loads((state.debug_dir / "summary.json").read_bytes())
+        events = [*state.events[:-1], dict(state.events[-1], details=details)]
+        return replace(state, events=events, summary=None if state.error else details)
+
+
+def save_run(state: RunState) -> None:
+    # Replace the registry entry, never the object in a live stream. A
+    # reconnect can replay the same terminal event from the summary file.
+    last = dict(state.events[-1])
+    last.pop("details", None)
+    stripped = replace(state, summary=None, events=[*state.events[-20:-1], last])
+    with RUNS_LOCK:
+        if RUNS.get(state.run_id) is state:
+            RUNS[state.run_id] = SavedRun(stripped)
+
+
+@dataclass(frozen=True)
 class CityRetry:
     image_path: Path
     filename: str
@@ -90,10 +123,23 @@ CITY_RETRIES: dict[str, CityRetry] = {}
 MAX_RETRY_MASK_BYTES = 32 * 1024 * 1024
 
 
+def retry_mask_bytes(result: PipelineResult) -> int:
+    # A picker references the same masks as its individual results.
+    return sum(
+        choice.extraction.mask.nbytes
+        for choice in result.choices or (result,)
+        if choice.extraction is not None
+    )
+
+
 def remember_city_retry(state: RunState, options: PipelineOptions, result: PipelineResult) -> bool:
-    if result.status != "needs_city" or result.extraction is None or not result.cacheable:
+    if (
+        result.extraction is None
+        or not result.cacheable
+        or not any(choice.status == "needs_city" for choice in result.choices or (result,))
+    ):
         return False
-    size = result.extraction.mask.nbytes
+    size = retry_mask_bytes(result)
     if size > MAX_RETRY_MASK_BYTES:
         return False
     try:
@@ -105,7 +151,7 @@ def remember_city_retry(state: RunState, options: PipelineOptions, result: Pipel
     with RUNS_LOCK:
         while CITY_RETRIES:
             oldest = next(iter(CITY_RETRIES))
-            used = sum(r.result.extraction.mask.nbytes for r in CITY_RETRIES.values() if r.result.extraction)
+            used = sum(retry_mask_bytes(r.result) for r in CITY_RETRIES.values())
             if len(CITY_RETRIES) < 8 and used + size <= MAX_RETRY_MASK_BYTES and CITY_RETRIES[oldest].expires > now:
                 break
             del CITY_RETRIES[oldest]
@@ -118,13 +164,25 @@ def remember_city_retry(state: RunState, options: PipelineOptions, result: Pipel
 def take_city_retry(run_id: str, digest: str, options: PipelineOptions) -> CityRetry:
     with RUNS_LOCK:
         entry = CITY_RETRIES.get(run_id)
+        if entry and entry.result.choices:
+            n = options.proposal
+            if type(n) is not int or not 1 <= n <= len(entry.result.choices):
+                raise RequestError(HTTPStatus.CONFLICT, "Choose a boundary before retrying.")
+            entry = replace(
+                entry, options=replace(entry.options, proposal=n), result=entry.result.choices[n - 1]
+            )
         if (
-            entry is None or entry.expires <= time.monotonic() or entry.options != options
-            or not digest.isascii() or not secrets.compare_digest(entry.digest, digest)
+            entry is None
+            or entry.result.status != "needs_city"
+            or entry.expires <= time.monotonic()
+            or entry.options != options
+            or not digest.isascii()
+            or not secrets.compare_digest(entry.digest, digest)
             or not entry.image_path.is_file()
         ):
             raise RequestError(HTTPStatus.CONFLICT, "Retry unavailable. Upload the image again.")
-        return CITY_RETRIES.pop(run_id)
+        del CITY_RETRIES[run_id]
+        return entry
 
 
 class RequestError(ValueError):
@@ -139,6 +197,12 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         try:
+            if parsed.path == "/api/places":
+                from map_boundary_builder.locations import search
+
+                query = first_query_value(parse_qs(parsed.query), "q")
+                self.send_json({"places": search(query)})
+                return
             if parsed.path == "/api/health":
                 payload: dict[str, Any] = {
                     "ok": True,
@@ -163,7 +227,7 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND, "Not found")
         except RequestError as exc:
             self.send_json({"error": str(exc)}, status=exc.status)
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError):
             return
 
     def do_POST(self) -> None:
@@ -183,6 +247,10 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND, "Not found")
         except RequestError as exc:
             self.send_json({"error": str(exc)}, status=exc.status)
+        except (BrokenPipeError, ConnectionResetError):
+            # The worker owns the upload now. Its outcome remains available
+            # on the run URL even if the browser leaves during the stream.
+            return
 
     def log_message(self, fmt: str, *args: Any) -> None:
         print(f"[map-boundary-web] {self.address_string()} - {fmt % args}")
@@ -192,7 +260,7 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
         if len(parts) < 3:
             raise RequestError(HTTPStatus.NOT_FOUND, "Run not found")
         run_id = parts[2]
-        state = get_run(run_id)
+        state = get_run(run_id, details=parts[3:4] != ["artifact"])
         if state is None:
             raise RequestError(HTTPStatus.NOT_FOUND, "Run not found")
 
@@ -212,7 +280,12 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
         city = city_hint_for_request(fields)
         upload = files.get("image")
         extraction_hints = extraction_hints_for_request(fields) or {}
+        try:
+            proposal = proposal_field(fields)
+        except ValueError as exc:
+            raise RequestError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
         options = PipelineOptions(
+            proposal=proposal,
             compact_preview=fields.get("preview") == "compact",
             allow_manual_placement=fields.get("manual_placement") == "1",
             simplify_px=float_field(fields, "simplify_px", DEFAULT_SIMPLIFY_PX, 0.0, 10.0),
@@ -272,6 +345,11 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
         args = (state, options, retry.result) if retry else (state, options)
         thread = threading.Thread(target=run_worker, args=args, daemon=True)
         thread.start()
+        # Send the same events on the original connection when requested.
+        # A dropped connection can replay this run without another upload.
+        if self.headers.get("Accept", "").strip().lower() == "text/event-stream":
+            self.stream_events(state, created=True)
+            return
         self.send_json({"id": run_id, "status_url": f"/api/runs/{run_id}"}, status=HTTPStatus.CREATED)
 
     def handle_create_report(self) -> None:
@@ -381,10 +459,13 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
                 fields[field_name] = content.decode("utf-8", "replace").strip()
         return fields, files
 
-    def stream_events(self, state: RunState) -> None:
-        self.send_response(HTTPStatus.OK)
+    def stream_events(self, state: RunState, *, created: bool = False) -> None:
+        self.send_response(HTTPStatus.CREATED if created else HTTPStatus.OK)
+        if created:
+            self.send_header("Location", f"/api/runs/{state.run_id}")
+            self.send_header("X-Run-Id", state.run_id)
         self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", "no-cache, no-transform")
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
 
@@ -427,12 +508,24 @@ class BoundaryWebHandler(BaseHTTPRequestHandler):
         mime = mimetypes.guess_type(str(artifact_path))[0] or "application/octet-stream"
         if artifact_path.suffix == ".geojson":
             mime = "application/geo+json"
+        elif artifact_path.suffix.lower() in {".svg", ".svgz"}:
+            mime = "image/svg+xml"
         elif artifact_path.suffix.lower() == ".webp":
             # Minimal Linux images may not include a system MIME database.
             mime = "image/webp"
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(artifact_path.stat().st_size))
+        if name == "input":
+            # An uploaded vector is image data. Keep it isolated even if
+            # a user opens the artifact URL in its own browser tab.
+            self.send_header(
+                "Content-Security-Policy",
+                "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:",
+            )
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if artifact_path.suffix.lower() == ".svgz":
+                self.send_header("Content-Encoding", "gzip")
         if name in {"geojson", "summary"}:
             self.send_header("Content-Disposition", f'attachment; filename="{artifact_path.name}"')
         self.end_headers()
@@ -465,16 +558,24 @@ def publish_trace(state: RunState, extraction: ExtractionResult) -> None:
     from shapely import get_num_coordinates
     from shapely.geometry import mapping
 
-    geometry = extraction.pixel_geometry
-    if get_num_coordinates(geometry) > 4096:
+    objects = ordered_objects(extraction)
+    if sum(get_num_coordinates(item.pixel_geometry) for item in objects) > 4096:
         return
     height, width = extraction.mask.shape
-    data = json.dumps({"width": width, "height": height, "geometry": mapping(geometry)}, separators=(",", ":"))
+    if extraction.alternatives:
+        # No geographic coordinates or download until registration has
+        # passed the same checks as a single-object upload.
+        event = "proposals"
+        payload = {"image_width": width, "image_height": height, "proposals": proposal_details(objects)}
+    else:
+        event = "trace"
+        payload = {"width": width, "height": height, "geometry": mapping(extraction.pixel_geometry)}
+    data = json.dumps(payload, separators=(",", ":"))
     if len(data) > 65536:
         return
     with state.condition:
         if state.status not in TERMINAL_STATUSES:
-            state.trace_event = f"event: trace\ndata: {data}\n\n".encode()
+            state.trace_event = f"event: {event}\ndata: {data}\n\n".encode()
             state.condition.notify_all()
 
 
@@ -501,9 +602,15 @@ def run_worker(state: RunState, options: PipelineOptions, prior: PipelineResult 
                 debug_dir=None if state.vector_preview else state.debug_dir, options=options, progress=progress,
                 trace=lambda extraction: publish_trace(state, extraction),
             )
-        if result.status == "needs_city":
+        if result.status in {"needs_city", "needs_selection"}:
             result.summary["can_resume"] = remember_city_retry(state, options, result)
+        event = _result_event(result)
+        summary_path = state.debug_dir / "summary.json"
+        summary_path.parent.mkdir(parents=True, exist_ok=True)
+        summary_path.write_text(json.dumps(event["details"], separators=(",", ":")) + "\n", encoding="utf-8")
     except Exception as exc:
+        # A failed encode or disk write must terminate the event stream
+        # just like an inference error. Never leave an open progress bar.
         record_event(
             state,
             {
@@ -513,62 +620,31 @@ def run_worker(state: RunState, options: PipelineOptions, prior: PipelineResult 
                 "status": "failed",
                 "details": {"error": str(exc)},
             },
+            started=build_started,
         )
-        finalize_profile(state, build_started)
         return
+    record_event(state, event, started=build_started)
+    save_run(state)
 
-    summary_path = state.debug_dir / "summary.json"
-    summary_path.parent.mkdir(parents=True, exist_ok=True)
-    summary_path.write_text(json.dumps(result.summary, indent=2) + "\n", encoding="utf-8")
 
-    if result.status == "complete":
-        record_event(
-            state,
-            {
-                "stage": "complete",
-                "message": "Boundary complete",
-                "percent": 100,
-                "status": "complete",
-                "details": result.summary,
-            },
-        )
-    elif result.status == "needs_city":
-        record_event(
-            state,
-            {
-                "stage": "needs_city",
-                "message": (
-                    "City match uncertain. Place the boundary manually or try another city."
-                    if result.summary.get("city_input")
-                    else "Boundary extracted. Enter a city to finish georeferencing."
-                ),
-                "percent": 100,
-                "status": "needs_city",
-                "details": result.summary,
-            },
+def _result_event(result: PipelineResult) -> dict[str, Any]:
+    status = result.status
+    details = result.summary
+    if status == "complete":
+        message = "Boundary complete"
+    elif status == "needs_selection":
+        message = "Choose a boundary"
+        details = selection_payload(result)
+    elif status == "needs_city":
+        message = (
+            "City match uncertain. Place the boundary manually or try another city."
+            if details.get("city_input")
+            else "Boundary extracted. Enter a city to finish georeferencing."
         )
     else:
-        record_event(
-            state,
-            {
-                "stage": "failed",
-                "message": result.summary.get("message", "Generation failed"),
-                "percent": 100,
-                "status": "failed",
-                "details": {"error": result.summary.get("message", result.reason), **result.summary},
-            },
-        )
-    finalize_profile(state, build_started)
-
-
-def finalize_profile(state: RunState, build_started: float) -> None:
-    with state.condition:
-        profile = dict(state.profile or {})
-        profile["build_boundary_s"] = elapsed_seconds(build_started)
-        profile["build_stage_elapsed_s"] = event_stage_elapsed_seconds(state.events)
-        profile["total_before_send_s"] = profile["build_boundary_s"]
-        state.profile = profile
-        state.condition.notify_all()
+        message = details.get("message", "Generation failed")
+        details = {"error": details.get("message", result.reason), **details}
+    return {"stage": status, "message": message, "percent": 100, "status": status, "details": details}
 
 
 def elapsed_seconds(started: float) -> float:
@@ -624,7 +700,7 @@ def completed_result(state: RunState) -> dict[str, Any]:
     return result
 
 
-def record_event(state: RunState, event: dict[str, Any]) -> None:
+def record_event(state: RunState, event: dict[str, Any], *, started: float | None = None) -> None:
     enriched = {
         "timestamp": time.time(),
         **event,
@@ -635,18 +711,35 @@ def record_event(state: RunState, event: dict[str, Any]) -> None:
         state.percent = int(enriched.get("percent", state.percent))
         if state.status in TERMINAL_STATUSES:
             state.trace_event = None
-        if state.status in {"complete", "needs_city"}:
+        if state.status in {"complete", "needs_city", "needs_selection"}:
             state.summary = enriched.get("details") if isinstance(enriched.get("details"), dict) else state.summary
         elif state.status in {"error", "failed"}:
             details = enriched.get("details")
             error = details.get("error") if isinstance(details, dict) else None
             state.error = str(error or enriched.get("message", "Run failed."))
+        if started is not None:
+            # Publish the final timings and terminal event atomically.
+            elapsed = elapsed_seconds(started)
+            state.profile = dict(
+                state.profile or {},
+                build_boundary_s=elapsed,
+                build_stage_elapsed_s=event_stage_elapsed_seconds(state.events),
+                total_before_send_s=elapsed,
+            )
         state.condition.notify_all()
 
 
-def get_run(run_id: str) -> RunState | None:
+def get_run(run_id: str, *, details=True) -> RunState | None:
     with RUNS_LOCK:
-        return RUNS.get(run_id)
+        state = RUNS.get(run_id)
+    if isinstance(state, SavedRun):
+        if not details:
+            return state.state
+        try:
+            return state.restore()
+        except (OSError, ValueError) as exc:
+            raise RequestError(HTTPStatus.NOT_FOUND, "Run summary unavailable") from exc
+    return state
 
 
 def artifact_urls(state: RunState) -> dict[str, str]:

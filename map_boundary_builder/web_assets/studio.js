@@ -28,6 +28,8 @@
   }
   let map, session, mode, draft, initial, drag, image, manual, undo, pins, suggestion, worker;
   let pair, changes, metric = false, busy, pendingFile;
+  let locationSearch, chosenPlace;
+  const locationQuery = $("jumpCoordinates"), locationResults = $("locationResults");
   let brushMode = "add";
   const message = text => { $("studioMessage").textContent = text; };
   const notice = text => { $("mapNotice").textContent = text; $("mapNotice").hidden = !text; };
@@ -165,6 +167,9 @@
   function refresh() {
     const placing = !draft.placed;
     $("locationJump").hidden = $("placeHere").hidden = !placing;
+    $("saveEdit").hidden = placing;
+    if (manual && !initial.placed) $("fitName").textContent = draft.name || "Manual placement";
+    if (placing) updatePlacement();
     $("fitView").hidden = placing;
     $("peek").hidden = !image || placing;
     $("opacity").disabled = !image || placing;
@@ -333,23 +338,78 @@
     if (draft.placed) fitView();
     else message("Pan and zoom to position the image again.");
   };
-  $("jumpTo").onclick = () => {
-    const coords = $("jumpCoordinates").value.trim().split(/[,\s]+/).map(Number);
-    if (!map || coords.length !== 2 || !coords.every(Number.isFinite) ||
-        Math.abs(coords[0]) > 85 || Math.abs(coords[1]) > 180) {
-      return message("Enter a latitude and longitude such as 37.77, -122.42.");
-    }
-    map.jumpTo({center: [coords[1], coords[0]], zoom: 10});
+  function updatePlacement() {
+    $("placeHere").disabled = !map || map.getZoom() < 4;
+    $("jumpTo").disabled = !map;
+  }
+  function clearSearch() {
+    locationSearch?.abort();
+    locationSearch = null;
+    locationResults.replaceChildren();
     message("");
+  }
+  function showPlace(place, explicit) {
+    if (!map || draft?.placed) return;
+    clearSearch();
+    const {lon, lat, zoom, label} = place;
+    chosenPlace = explicit && label ? place : null;
+    if (label) locationQuery.value = label;
+    map.jumpTo({center: [lon, lat], zoom});
+    updatePlacement();
+    if (explicit) $("placeHere").focus();
+  }
+  function offerPlaces(places, explicit) {
+    if (!places.length) return message("No matches. Add a state or country, or enter latitude and longitude.");
+    if (places.length === 1 && !places[0].suggestion) return showPlace(places[0], explicit);
+    const hint = document.createElement("p");
+    hint.textContent = places[0].suggestion ? "Did you mean…" : "Choose a location";
+    locationResults.append(hint);
+    for (const place of places) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = place.label;
+      button.onclick = () => showPlace(place, true);
+      locationResults.append(button);
+    }
+    if (explicit) locationResults.querySelector("button").focus();
+  }
+  locationQuery.oninput = () => { clearSearch(); chosenPlace = null; };
+  locationQuery.onkeydown = e => {
+    if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); $("jumpTo").click(); }
+  };
+  $("jumpTo").onclick = async () => {
+    clearSearch();
+    const query = locationQuery.value.trim();
+    if (!query) return message("Enter a city or a latitude and longitude.");
+    if (/^[+\-\d.,\s]+$/.test(query)) {
+      const coords = query.split(/\s*,\s*|\s+/);
+      if (coords.length !== 2 || !coords.every(t => t && Number.isFinite(+t)) ||
+          Math.abs(+coords[0]) > 85 || Math.abs(+coords[1]) > 180) {
+        return message("Enter latitude first, for example 37.77, -122.42.");
+      }
+      return showPlace({lon: +coords[1], lat: +coords[0], zoom: 10}, true);
+    }
+    const request = locationSearch = new AbortController();
+    message("Finding city…");
+    try {
+      const response = await fetch("/api/places?q=" + encodeURIComponent(query), {signal: request.signal});
+      if (!response.ok) throw new Error();
+      const {places} = await response.json();
+      if (request.signal.aborted) return;
+      message("");
+      offerPlaces(places, true);
+    } catch {
+      if (!request.signal.aborted) message("City search unavailable. Enter coordinates or pan to the area.");
+    }
   };
   $("placeHere").onclick = () => {
     if (!map) return message("A basemap is required to place an unlocated image.");
     const [w, h] = dims();
     if (map.getZoom() < 4) return message("Zoom in to a region or enter coordinates first.");
-    message("");
+    clearSearch();
     const origin = world([w / 2, h / 2]);
     const mpp = length(minus(world([w, h / 2]), origin)) * 1.6 / initial.width;
-    draft = {...structuredClone(initial), origin, mpp, baseScale: mpp, placed: true};
+    draft = {...structuredClone(initial), origin, mpp, baseScale: mpp, placed: true, name: chosenPlace?.label};
     undo = [];
     invalidate();
     chooseMode("move");
@@ -357,6 +417,8 @@
   $("fitView").onclick = () => { if (pair || draft.placed) fitView(); };
   $("studioClose").onclick = () => dialog.close();
   dialog.onclose = () => {
+    clearSecond();
+    clearSearch();
     session?.abort();
     session = null;
     map?.remove();
@@ -389,7 +451,8 @@
     $("saveEdit").hidden = compare;
     $("exportChanges").hidden = true;
     $("fitView").hidden = false;
-    $("jumpCoordinates").value = "";
+    chosenPlace = null;
+    locationQuery.value = manual ? needsCityInput.value.trim() : "";
     canvas.className = "";
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     dialog.querySelector("aside").scrollTop = 0;
@@ -419,9 +482,11 @@
       initial = {width, height, origin, angle, mpp, baseScale: mpp, placed: located, pixels: meta.pixel_geometry};
       draft = structuredClone(initial);
       undo = [];
-      $("fitName").textContent = props.city || "Manual placement";
+      $("fitName").textContent = props.city_basis === "near_center" ? "Near " + props.city : props.city || "Manual placement";
       const fit = latestRunSummary?.georeference;
-      $("fitEvidence").textContent = fit?.residual_median_m != null ? Math.round(fit.residual_median_m) + " m initial residual" : "";
+      const basis = fit?.residual_basis?.startsWith("street_") ? "Streets" : "Points";
+      $("fitEvidence").textContent = Number.isFinite(fit?.residual_median_px)
+        ? `${basis} · ${fit.residual_median_px.toFixed(1)} px median` : "";
       if (hint) {
         $("studioTitle").textContent = "Review placement";
         $("fitEvidence").textContent = meta.not_to_scale ? "Not to scale" : "Approximate";
@@ -454,6 +519,7 @@
         map.keyboard.disableRotation();
         map.addControl(new maplibregl.NavigationControl({showCompass: false}), "top-right");
         map.on("move", draw);
+        map.on("zoom", updatePlacement);
         map.on("error", e => {
           if (session === run && !e.tile) notice("Some map data could not load. Check the background before saving.");
         });
@@ -462,8 +528,14 @@
         map = null;
       }
     }
-    if (!map) notice("Basemap unavailable. Showing boundary coordinates only.");
+    if (!map) notice(manual && !draft?.placed ? "A basemap is required for manual placement. Check your connection and reopen." :
+      "Basemap unavailable. Showing boundary coordinates only.");
     if (!manual || draft?.placed) fitView();
+    else if (map) {
+      const options = latestRunSummary.location_options;
+      if (locationQuery.value && locationQuery.value !== latestRunSummary.city_input) $("jumpTo").click();
+      else if (options?.length) offerPlaces(options, false);
+    }
     if (!compare) { invalidate(); refresh(); }
   }
   $("alignButton").onclick = () => openStudio("edit");
@@ -483,7 +555,8 @@
     if (pins.length) return message("Finish matching the landmarks or switch to Pan before saving.");
     const shape = transform(draft.pixels, p => unproject(toWorld(p)).map(n => +n.toFixed(7)));
     const original = manual ? {} : latestGeojson.features[0].properties;
-    const city = original.city || needsCityInput.value.trim() || latestRunSummary?.suggested_placement?.city || "Manual placement";
+    const nearby = chosenPlace && length(minus(project([chosenPlace.lon, chosenPlace.lat]), draft.origin)) < 50000;
+    const city = original.city || (nearby && chosenPlace.label) || latestRunSummary?.suggested_placement?.city || "Manual placement";
     const [lon, lat] = unproject(draft.origin);
     const properties = {...original, city, origin_lon: lon, origin_lat: lat, origin_x_ratio: 0.5,
       origin_y_ratio: 0.5, rotation_degrees: -draft.angle, meters_per_pixel: draft.mpp,
@@ -493,11 +566,11 @@
     if (manual && latestRunSummary?.suggested_placement) properties.placement_reviewed = true;
     // The original mask's area, contour count and confidence no longer
     // describe a hand-edited shape.
-    for (const key of ["coverage_ratio", "contour_count", "extraction_confidence", "target_selection_confidence"]) {
+    for (const key of ["coverage_ratio", "contour_count", "extraction_confidence", "target_selection_confidence", "estimated_islands"]) {
       delete properties[key];
     }
     const geojson = {type: "FeatureCollection", features: [{type: "Feature", properties, geometry: shape}],
-      metadata: {generator: "map-boundary-builder", attribution: latestGeojson?.metadata?.attribution || "© OpenStreetMap contributors",
+      metadata: {generator: "map-boundary-builder", attribution: latestGeojson?.metadata?.attribution || "© OpenStreetMap contributors · GeoNames (CC BY 4.0)",
         image_width: initial.width, image_height: initial.height, pixel_geometry: structuredClone(draft.pixels)}};
     $("saveEdit").disabled = true;
     $("alignment").inert = canvas.inert = true;
@@ -525,7 +598,7 @@
     $("afterName").textContent = pair[1]?.name || "Choose a map";
     $("exportChanges").hidden = $("changes").hidden = !changes;
     $("compareHelp").hidden = Boolean(changes);
-    $("compareUpload").disabled = $("compareHistory").disabled = $("compareRetry").disabled = busy;
+    $("compareUpload").disabled = $("compareHistory").disabled = $("compareRetry").disabled = $("compareSwitch").disabled = busy;
     $("compareFile").value = "";
     if (!changes) return;
     const stats = changes.summary;
@@ -571,19 +644,75 @@
       if (session === run) { busy = false; updateComparison(); }
     }
   }
+  // The second map has its own picker. Never replace the first map's
+  // active history item, original image or outstanding boundary choices.
+  const secondLayer = $("compareLayer");
+  new ResizeObserver(() => positionProposals(secondLayer)).observe(secondLayer);
+  function clearSecond() {
+    if (pendingFile?.url) URL.revokeObjectURL(pendingFile.url);
+    pendingFile = null;
+    $("compareImage").removeAttribute("src");
+    $("comparePreview").hidden = $("compareChoices").hidden = $("compareSwitch").hidden = true;
+    $("compareHint").hidden = $("compareRetry").hidden = true;
+    $("compareCity").value = "";
+    $("compareButtons").replaceChildren();
+    $("compareOutlines").replaceChildren();
+    secondLayer.querySelectorAll(".proposal-pin").forEach(el => el.remove());
+  }
+  function secondChoices() {
+    if (!pendingFile?.choices || busy) return;
+    const {choices, url} = pendingFile;
+    $("compareSwitch").hidden = $("compareHint").hidden = $("compareRetry").hidden = true;
+    $("compareImage").src = choices.summary.preview_url || url;
+    $("comparePreview").hidden = $("compareChoices").hidden = false;
+    changes = null;
+    pair[1] = null;
+    updateComparison();
+    $("afterName").textContent = pendingFile.file.name;
+    message("");
+    drawChoices(choices.summary, secondLayer, $("compareButtons"), pickSecond, pendingFile.proposal);
+    $("compareChoiceTitle").focus({preventScroll: true});
+    dialog.querySelector("aside").scrollTop = 0;
+  }
+  function pickSecond(item) {
+    if (busy || $("compareChoices").hidden) return;
+    const {choices} = pendingFile;
+    pendingFile.proposal = item.id;
+    $("comparePreview").hidden = $("compareChoices").hidden = true;
+    $("compareSwitch").hidden = false;
+    $("compareSwitch").focus({preventScroll: true});
+    finishSecond({...item.outcome, id: choices.id + "-" + item.id}, session, choices.id);
+  }
+  dialog.addEventListener("keydown", event => {
+    if ($("compareChoices").hidden || event.altKey || event.metaKey || event.ctrlKey ||
+        event.repeat || isEditablePasteTarget(event.target)) return;
+    const item = pendingFile?.choices?.summary.proposals.find(p => String(p.id) === event.key);
+    if (item) { event.preventDefault(); pickSecond(item); }
+  });
   $("compareHistory").onchange = e => {
     const entry = historyEntries.find(item => item.id === e.target.value);
-    if (entry) compareTo({name: entry.title, geojson: entry.geojson});
+    if (entry) {
+      clearSecond();
+      compareTo({name: entry.title, geojson: entry.geojson});
+    }
   };
+  $("compareSwitch").onclick = secondChoices;
   $("compareUpload").onclick = () => $("compareFile").click();
   $("compareFile").onchange = e => {
-    pendingFile = e.target.files[0];
-    $("compareCity").value = "";
-    if (pendingFile) buildSecond(pendingFile);
+    const file = e.target.files[0];
+    if (!file) return;
+    clearSecond();
+    pendingFile = {file, url: URL.createObjectURL(file)};
+    buildSecond();
   };
-  $("compareRetry").onclick = () => buildSecond(pendingFile);
-  async function buildSecond(file) {
+  $("compareRetry").onclick = buildSecond;
+  $("compareCity").onkeydown = e => {
+    if (e.key === "Enter") { e.preventDefault(); buildSecond(); }
+  };
+  async function buildSecond() {
+    if (busy || !pendingFile) return;
     const run = session;
+    const upload = pendingFile;
     busy = true;
     changes = null;
     pair[1] = null;
@@ -591,47 +720,72 @@
     draw();
     message("Building the second boundary…");
     try {
+      const {file, proposal, resumeId} = upload;
+      upload.source ??= isSvgFile(file) && !isCompressedSvgFile(file) ? await packVector(file) : file;
       const body = new FormData();
-      body.set("image", file, file.name);
-      body.set("preview", "compact");
+      body.set("image", upload.source, upload.source.name);
+      const vector = /\.(png|jpe?g|webp|gif)$/i.test(file.name);
+      body.set("preview", vector ? "vector" : "compact");
       body.set("include_overlay", "0");
       body.set("no_catalog", "1");
+      body.set("manual_placement", "1");
       body.set("min_confidence", "0.55");
       body.set("simplify_px", "6");
-      if ($("compareCity").value.trim()) body.set("city", $("compareCity").value.trim());
-      const response = await fetch("/api/runs", await uploadFetchOptions(body, file, {signal: run.signal}));
-      let result = await response.json();
-      if (!response.ok) throw new Error(result.error || "Could not upload the second image.");
+      if (proposal) body.set("proposal", String(proposal));
+      const city = $("compareCity").value.trim();
+      if (city) body.set("city", city);
+      const resumed = resumeId && city && await tryCityRetry(resumeId, body, upload.source, run.signal);
+      const request = resumed || await requestRun(await uploadFetchOptions(body, upload.source, {signal: run.signal}));
+      const {response} = request;
+      let result = request.payload;
+      if (!response.ok) throw new Error(result?.error || "Could not upload the second image.");
       const deadline = Date.now() + 120000;
-      while (!["needs_city", "failed", "error", "complete"].includes(result.status)) {
+      let delay = 50;
+      while (!finalRunStatuses.has(result.status)) {
         if (!result.id || Date.now() > deadline) throw new Error("The second run timed out. Try again.");
-        await new Promise(resolve => setTimeout(resolve, 350));
+        await new Promise(resolve => setTimeout(resolve, delay));
+        delay = Math.min(350, delay * 2);
         const poll = await fetch("/api/runs/" + encodeURIComponent(result.id), {signal: run.signal});
         if (!poll.ok) throw new Error("Could not load the second boundary.");
         result = await poll.json();
       }
       if (session !== run) return;
-      if (result.status !== "complete") {
-        $("compareHint").hidden = $("compareRetry").hidden = false;
-        throw new Error(result.status === "needs_city" ? "Enter a city for the second map." : result.error || "Try a clearer map.");
+      if (result.status === "needs_selection") {
+        busy = false;
+        upload.choices = result;
+        secondChoices();
+        return;
       }
-      const geojson = result.artifacts.geojson_inline || result.geojson ||
+      await finishSecond(result, run, result.id);
+    } catch (error) {
+      if (session === run) { busy = false; message(error.message); updateComparison(); }
+    }
+  }
+  async function finishSecond(result, run, resumeId) {
+    const upload = pendingFile;
+    busy = true;
+    updateComparison();
+    try {
+      upload.resumeId = result.summary?.can_resume ? resumeId : null;
+      if (result.status === "needs_city") {
+        $("compareHint").hidden = $("compareRetry").hidden = false;
+        $("compareCity").focus();
+        throw new Error("Enter a city for the second map.");
+      }
+      if (result.status !== "complete") throw new Error(result.error || result.summary?.message || "Try a clearer map.");
+      const geojson = result.artifacts?.geojson_inline || result.geojson ||
         await fetch(result.artifacts.geojson, {signal: run.signal}).then(r => r.json());
-      const url = URL.createObjectURL(file);
-      const inputImage = await imageUrlToStoredDataUrl(url).finally(() => URL.revokeObjectURL(url));
+      const inputImage = await (upload.thumbnail ??= imageUrlToStoredDataUrl(upload.choices?.summary.preview_url || upload.url));
       if (session !== run) return;
-      const name = file.name;
-      const selected = activeHistoryId;
-      upsertHistoryEntry({id: result.id || crypto.randomUUID(), title: name, city: result.city, filename: name,
-        geojson, inputImage, summary: result.summary, createdAt: Date.now(), cacheKeys: []});
-      activeHistoryId = selected;
-      renderHistory();
+      const name = upload.file.name + (upload.proposal ? " · Area " + upload.proposal : "");
+      upsertHistoryEntry({id: result.id || crypto.randomUUID(), title: name, city: result.city, filename: upload.file.name,
+        geojson, inputImage, summary: result.summary, createdAt: Date.now(), cacheKeys: []}, false);
       await compareTo({name, geojson});
     } catch (error) {
       if (session === run) { busy = false; message(error.message); updateComparison(); }
     }
   }
-  $("swapMaps").onclick = () => compareTo(pair[0], true);
+  $("swapMaps").onclick = () => { clearSecond(); compareTo(pair[0], true); };
   $("compareUnit").onclick = () => { metric = !metric; updateComparison(); };
   $("exportChanges").onclick = () => {
     const doc = {...changes, metadata: {before: pair[0].name, after: pair[1].name,

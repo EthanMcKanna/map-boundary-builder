@@ -14,5 +14,6 @@
   {"city": "Denver", "region": "Colorado", "code": "CO", "center": [-104.9849, 39.7392], "bbox": [-105.2849, 39.5012, -104.6849, 39.9772]},
   {"city": "San Diego", "region": "California", "code": "CA", "center": [-117.1611, 32.7157], "bbox": [-117.4611, 32.4777, -116.8611, 32.9537]},
   {"city": "Atlanta", "region": "Georgia", "code": "GA", "center": [-84.388, 33.749], "bbox": [-84.688, 33.511, -84.088, 33.987]},
-  {"city": "Bay Area", "region": "California", "code": "CA", "center": [-122.125, 37.58], "bbox": [-122.725, 37.1, -121.525, 38.06], "resolution": 64, "aliases": ["San Francisco Bay Area", "SF Bay Area", "San Francisco", "Oakland", "San Jose"]}
+  {"city": "Bay Area", "region": "California", "code": "CA", "center": [-122.125, 37.58], "bbox": [-122.725, 37.1, -121.525, 38.06], "resolution": 64, "aliases": ["San Francisco Bay Area", "SF Bay Area", "San Francisco", "Oakland", "San Jose"]},
+  {"city": "Grand Rapids", "region": "Michigan", "code": "MI", "center": [-85.6678639, 42.9632425], "bbox": [-85.7518691, 42.883648, -85.568646, 43.0290471], "resolution": 8}
 ]

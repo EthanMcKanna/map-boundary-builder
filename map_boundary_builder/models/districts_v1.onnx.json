@@ -1,0 +1,29 @@
+{
+  "architecture": "districts-v1",
+  "artifact": {
+    "bytes": 213223,
+    "sha256": "adcfc6ffec7232b47bc3fd8759c4ee0b84b33f2af431cd004676ce3c912c31ec"
+  },
+  "license": "MIT",
+  "onnx_input_name": "rgb",
+  "onnx_output_name": "seams",
+  "production": {
+    "input_channels": 3,
+    "logits": [
+      "divider"
+    ],
+    "spatial_multiple": 8
+  },
+  "training": {
+    "checkpoint": "024000.pt",
+    "script": "tools/train_districts.py",
+    "source": "Procedurally generated maps only",
+    "versions": {
+      "numpy": "2.4.6",
+      "onnx": "1.22.0",
+      "opencv-python-headless": "4.10.0.84",
+      "pillow": "12.2.0",
+      "torch": "2.12.1"
+    }
+  }
+}

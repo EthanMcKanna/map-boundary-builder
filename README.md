@@ -1,62 +1,32 @@
 # Map Boundary Builder
 
-`map-boundary-builder` turns a service-map screenshot into a georeferenced
-GeoJSON polygon. It ships as a CLI, a local browser workspace, and a hosted
-Cloudflare app.
+Turn a map screenshot or SVG into a GeoJSON service area. The CLI, browser
+workspace and HTTP handlers use the same [pipeline](map_boundary_builder/pipeline.py).
+One clear area goes straight to placement. When several areas look plausible,
+select one on the original image. The solver can place a map without reading
+the city name.
 
-The CLI and both web servers share the same pipeline.
+## Quick start
 
-```
-          ┌─ segment → polygonize ─┐
-decode ───┤                        ├─ locate → georeference → export
-          └─ read labels ──────────┘
-```
-
-1. **Segment.** The extractor traces distinct overlays at native resolution.
-   It checks color consistency, coverage, stroke closure and perimeter support
-   before accepting a region. A tap selects the connected patch of similar
-   color around that point. Ambiguous images and explicit model settings use
-   the packaged ONNX model (`boundary_v1`, ~24.6 MB). LAB clustering covers
-   degenerate predictions.
-2. **Locate.** OCR reads map labels (RapidOCR/ONNX, with local Tesseract as a
-   CLI fallback). The first fit uses local OpenStreetMap data. When there
-   is no city hint and the fit fails, an index of bundled place names
-   looks for at least five distinct, geographically consistent labels.
-   Ambiguous clusters are rejected. Printed maps can also use at least four
-   [school and library markers](benchmarks/landmarks.md) in one town.
-   A second offline index covers named landmarks in 35 regions. It pairs
-   printed symbols with their captions, tests the fit on omitted sites
-   and checks uncertain placements against independent street geometry.
-   If those fits fail, a separate matcher
-   checks the visible street network against a local road atlas. Tesseract
-   and live lookups can fill remaining gaps.
-3. **Georeference.** A rotation-aware Web Mercator transform is fitted from
-   label control points with residual gates, optionally refined against OSM
-   road geometry. The fitter scores batches of point pairs and uses
-   triples for small sets of up to 32 controls. Rotations beyond 20°
-   require at least five well-distributed inliers, support from two thirds
-   of the controls and a 90th-percentile error of at most 20 pixels.
-
-When the city cannot be inferred, the pipeline does not fail: it returns a
-`needs_city` result carrying the extracted boundary and the labels it could
-read, and the CLI/web UI ask you for the city and finish georeferencing
-without re-extracting. If there is a `suggested_placement`, **Review placement**
-opens an approximate starting view in the editor. Check landmarks, adjust
-with pins and save a copy. Recognized “not to scale” diagrams require manual
-review even when landmarks match. A single global transform cannot correct
-local distortion on a schematic.
-
-The browser requests `preview=vector` for supported raster uploads. It draws
-the final pixel geometry over the original, preserving interior rings and
-detached components. API clients that require a rendered overlay should
-leave `preview` unset or request `compact`.
-
-## Quick Start
+Use Python 3.12 and a C++20 compiler. On macOS install the Xcode command
+line tools. On Linux install a recent g++ and Python development headers.
+Install any optional [accelerators](#build-and-runtime-settings) **before**
+building. An editable install compiles the native modules in the checkout.
+Reinstall after changing C++ sources or switching Python environments.
 
 ```bash
 python3.12 -m venv .venv
-.venv/bin/python -m pip install -e .
+MAP_BOUNDARY_BUILD_JOBS=2 .venv/bin/python -m pip install -e .
+.venv/bin/map-boundary-web
+```
 
+Open [the local editor](http://127.0.0.1:8765). Drop in a screenshot and run
+the builder. The solver uses local data by default. The interactive basemap
+still needs network access to display its tiles.
+
+To run from a terminal, supply an input image and a destination.
+
+```bash
 .venv/bin/map-boundary \
   --image /path/to/service-map.png \
   --output out/boundary.geojson \
@@ -64,71 +34,144 @@ python3.12 -m venv .venv
   --print-summary
 ```
 
-The output is a GeoJSON `FeatureCollection` with the polygon in
-longitude/latitude coordinates plus metadata describing extraction and
-georeference confidence.
+The CLI prompts when it needs a choice or a city. Use `--no-input` in a
+script. Read the JSON summary before deciding how to proceed.
 
-CLI exit codes: `0` success, `1` failure, `3` city needed (with `--no-input`;
-on a terminal the CLI prompts for the city instead). `--city "Austin, TX"`
-supplies it up front. `--seed-x/--seed-y` and `--target-color` optionally
-steer which region is selected when a screenshot contains several candidates.
+| Exit | Outcome | Next step |
+| --- | --- | --- |
+| 0 | `complete` | Use the exported GeoJSON FeatureCollection. |
+| 1 | Failure | Check the reason, image or extraction settings. |
+| 3 | `needs_city` | Try `--city "Austin, TX"` or verify the placement in the editor. |
+| 4 | `needs_selection` | Select a one-based ID from `proposals` with e.g. `--proposal 2`. |
 
-## Requirements
+A city constrains the search. It cannot determine scale or rotation by
+itself. To target an area directly, use `--seed-x` and `--seed-y` in image
+pixels or `--target-color` with a hex color. Leave `--proposal` unset when
+using those options. A failed or unresolved run never writes a new
+geographic boundary. Check the exit code before consuming an existing file.
 
-- Python 3.12
-- Internet access for OpenStreetMap/Nominatim lookups during georeferencing
-  (bundled read-only seed caches cover common lookups; `MAP_BOUNDARY_BLOCK_NETWORK=1`
-  forces seed-only operation)
-- Optional: local Tesseract (`brew install tesseract`) as a CLI OCR fallback
+## How it works
 
-## Runtime settings
+1. **Decode once.** Normalize orientation and transparency. Identify a
+   possible map window inside a screenshot. Keep the transform to the
+   original pixel grid for every crop and scale. Large path-only SVGs can
+   use the native renderer. Supported SVG text is measured where it
+   actually renders so editable maps can skip recognition.
+2. **Find objects.** [C++ image kernels](map_boundary_builder/native) search
+   a working image up to 768 pixels on its longer side. They compare local
+   color shifts, closed strokes and connected regions. The
+   [proposal selector](map_boundary_builder/proposals.py) groups compatible
+   fragments, tests shared edges between adjacent zones, rejects duplicates
+   and uses the packaged mask model on uncertain evidence. It preserves
+   holes and detached components. Confident inputs need no chooser.
+3. **Read evidence.** In parallel where CPU capacity permits, the
+   [reader](map_boundary_builder/reader.py) finds oriented lines and
+   recognizes batches of crops. It can retry low-contrast captions, inspect
+   text near symbols or read a more detailed crop. Weak labels alone do
+   not authorize a placement.
+4. **Find and verify a projection.** Search for one translation, rotation
+   and scale consistent with distributed labels, markers, streets or
+   combinations of those observations. Check competing candidates and
+   errors on withheld points. See [Georeferencing](#georeferencing).
+5. **Export.** Check that the chosen outline lies inside the region
+   supported by the fit. Project all rings to longitude and latitude,
+   validate the result and write the GeoJSON with source and confidence
+   metadata. Multiple objects share the observations and projection but
+   can have different export decisions.
 
-Segmentation and OCR run concurrently. The default thread counts share the
-available CPUs, accounting for affinity and Linux cgroup v2 quotas. Set
-`MAP_BOUNDARY_MODEL_THREADS` or `MAP_BOUNDARY_OCR_THREADS` to tune them for a
-specific deployment. The summary reports `segment_s` and `ocr_s` separately.
-They overlap, so use `extract_s` for elapsed extraction time. Deferred
-Tesseract work is included in georeferencing time.
+See the [measurements and known limitations](benchmarks/native-pipeline.md)
+and [offline data sources](map_boundary_builder/DATA.md).
 
-On Apple Silicon, the packaged model defaults to OpenCV DNN. The model
-weights are unchanged. Its ONNX graph includes explicit convolution kernel
-sizes so either runtime can read it. OpenCV uses a shared thread pool,
-capped at the model thread count at import. Other platforms and custom
-models default to ONNX Runtime. Set `MAP_BOUNDARY_MODEL_BACKEND=ort` to
-force ONNX Runtime or `opencv` to try DNN for the packaged model. The
-latter falls back to ONNX Runtime if the graph or a kernel is unsupported.
+## Build and runtime settings
 
-The longest side of a large SVG defaults to 1600 pixels. Set
-`MAP_BOUNDARY_SVG_RASTER_MAX_DIMENSION=0` to retain native resolution.
-Supplying a seed point also preserves native SVG coordinates. Raster inputs
-keep their source dimensions. Low-support predictions on trip itineraries
-and very small diffuse masks are rejected unless a seed or color is supplied.
+The required `_boundary_native` extension handles image processing, place
+indexes, fitting, street search, tracing and projection. Python coordinates
+these stages, model fallbacks, file formats and the server. The same
+installation works without the following optional extensions.
 
-`MAP_BOUNDARY_LOOKUP_SECONDS` defaults to 12. After local matching, the
-pipeline waits up to that many seconds for the entire live fallback,
-including geocoding, Overpass and any extra matching work. Local extraction
-and fitting run outside this budget. On timeout the pipeline keeps the
-pixel outline, sets `live_lookup_timeout` in the summary and skips result
-caching. A blocked provider may finish in the background. Failed provider
-queries can be retried on the next run. Setting the budget to zero or
-setting `MAP_BOUNDARY_BLOCK_NETWORK=1` disables live lookups.
-The packaged place data has limited geographic coverage and live geocoding
-defaults to the US.
+| Work | Accelerated build | Fallback |
+| --- | --- | --- |
+| PNG decode and inflation | pkg-config and libdeflate | Pillow and gzip |
+| Supported SVG paths | pkg-config, Cairo and Expat | resvg, then CairoSVG where available |
+| Text detector and boundary model | Accelerate on Apple Silicon, or OpenBLAS and OpenMP on arm64 and x86-64 Linux with SIMDe headers on x86-64 | ONNX Runtime or supported DNN backend |
+| Tiny text recognizer | Accelerate on Apple Silicon | ONNX Runtime |
 
-## Interactive Web Tool
+For a complete Linux build use the [Dockerfile](Dockerfile). It checks the
+accelerators during the build and precomputes the name indexes. On macOS
+with Homebrew, `brew install pkg-config cairo expat libdeflate` provides
+the optional codec libraries. Point `PKG_CONFIG_PATH` at the Expat pkgconfig
+directory if necessary. Tesseract is an optional last reading attempt for
+the CLI. The old Python OCR wrapper is available via the `legacy-ocr` extra.
 
-```bash
-.venv/bin/map-boundary-web
-```
+- `MAP_BOUNDARY_BUILD_JOBS` controls compiler parallelism (default 1, max 4).
+  At runtime, CPU affinity and Linux cgroup v2 quotas inform the defaults.
+  Use `MAP_BOUNDARY_MODEL_THREADS`, `MAP_BOUNDARY_OCR_THREADS`,
+  `MAP_BOUNDARY_PROPOSAL_THREADS` and `MAP_BOUNDARY_REGISTRATION_THREADS`
+  to tune the individual operations. Stage timings overlap. Use elapsed
+  time to compare runs.
+- `MAP_BOUNDARY_MODEL_BACKEND` accepts `auto`, `native`, `ort`, `opencv`
+  or `coreml`. `MAP_BOUNDARY_READER_BACKEND=ort` disables both native OCR
+  kernels. The accelerated inference paths check the model digest before
+  reading any weights. Replacing a graph uses a general inference engine.
+  See [model sources](map_boundary_builder/ocr_models/README.md).
+- To reduce cold-start work, run
+  `.venv/bin/python -m map_boundary_builder.place_index`. The optional
+  binary copies live in `MAP_BOUNDARY_INDEX_DIR` or the `indexes` directory
+  under `MAP_BOUNDARY_CACHE_DIR` (default `.cache/map-boundary-builder`).
+  Missing, stale or corrupt indexes fall back to the bundled tables.
+- Decoded images are limited to 64 megapixels. SVGs default to a maximum
+  dimension of 1,600 pixels. A seed preserves native SVG coordinates.
+  `MAP_BOUNDARY_SVG_RASTER_MAX_DIMENSION=0` disables downscaling.
+- `MAP_BOUNDARY_LOOKUP_SECONDS` defaults to **0**. A positive budget
+  enables a last-resort geocoder request for up to six high-confidence
+  place labels with a single city context. This can send the names and
+  city to a public service. `MAP_BOUNDARY_BLOCK_NETWORK=1` disables these
+  lookups even with a positive budget. Timeouts preserve the pixel
+  boundary and skip result caching.
 
-Open `http://127.0.0.1:8765`, drop in a screenshot, and run the builder. The
-app streams each stage, previews the extracted mask, renders the boundary on
-a map, and offers the GeoJSON for download. An optional **City** field
-overrides auto-detection; when a run ends in *city needed*, the app shows
-what it extracted and asks inline. The server can reuse the mask and labels
-for two minutes when the image digest and settings still match. It holds at
-most eight prompts with up to 32 MiB of masks in total. A changed upload,
-expired prompt, or restarted container triggers a fresh run.
+## Interactive web tool
+
+Select a numbered outline or its matching swatch if several areas are
+shown. A single clear object continues automatically. You can choose
+while the map is being located. Press **1** through **5** to choose
+directly, or use the arrow keys and **Enter** on the swatches. After a
+choice, use **Change area** or **Esc** to revisit the other outlines.
+Switching objects uses the same placement without a new upload or
+another OCR pass.
+
+When placement is uncertain, review the pixel outline and try a city,
+preferably with a state or country. A hint entered at this step applies
+only to the current image. The local server can reuse the mask
+and labels for two minutes when the digest and settings still match.
+It holds up to eight prompts and 32 MiB of masks in total. Expired
+prompts or changed images require a fresh run. **Review placement**
+opens an approximate suggestion when one is available. Manual pins
+remain available when the place is unknown or the map is schematic.
+
+### Calling the pipeline
+
+Python callers can use `run_pipeline`, then
+`complete_with_proposal(result, 2)` for `needs_selection`, followed by
+`complete_with_city(image_path, selected, "Austin, TX")` if the selected
+outcome still needs a hint.
+`PipelineOptions(proposal=2)` supplies a known ID up front.
+
+Both HTTP handlers accept the form field `proposal`. The local server
+can stream progress and the final result in one request. Send a multipart
+`POST /api/runs` with `Accept: text/event-stream`. On creation it replies
+with HTTP 201, `X-Run-Id` and a `Location` pointing to the run. If the
+stream ends early, reconnect with `GET /api/runs/{id}/events` to replay
+the run without another upload. Without the event-stream header, the local
+server returns a JSON ID and status URL. The serverless handler returns
+the result as JSON.
+
+The stream can include `proposals` before placement finishes. A terminal
+`needs_selection` summary contains up to five numbered entries with
+pixel geometry, anchor, bounds and a separate `outcome` per entry.
+For a completed choice the GeoJSON is in `outcome.artifacts.geojson_inline`.
+Use the terminal outcome for export. The early event is a preview.
+`preview=vector` draws the final geometry over the original in supported
+browsers. Omit it or request `compact` for a rendered preview.
 
 ### Align, verify and compare
 
@@ -285,93 +328,54 @@ Retraining:
   not regress any previously-complete case to failure. Baselines live in
   `benchmarks/baselines/`.
 
-## Georeferencing Model
+## Georeferencing
 
-The label fitter uses OpenStreetMap place names and public geocoding
-services. Road geometry can refine a label fit. The pipeline also supports
-near-north-up maps with few or no readable labels. A supplied city restricts
-the road search. Otherwise a visible city name narrows the candidates.
-With at most eight labels and no matching name, the initial search uses
-all standard city tiles. If a busy map has no usable placement, the final
-recovery pass can also search these tiles. Requesting more than three
-OCR controls disables this road-only recovery.
+The image coordinate system has its origin at the top left. The solver
+uses a similarity transform in Web Mercator. It can account for a rotated,
+cropped or resized map. Local stretching, perspective and diagrams with
+different scales in different neighborhoods violate that model.
 
-Large near-monochrome maps and colorful overviews on pale backgrounds
-first use a smaller OCR preview. On wide maps the matcher can search the
-center where streets remain visible at higher detail. For tall phone
-screenshots it can exclude a dark bottom panel. Both paths preserve the
-original image coordinates and require at least seven matching patches
-when using a cropped window. A verified road fit can finish the run
-directly. Otherwise OCR retries at normal resolution.
+### Where the evidence comes from
 
-On filled maps, the matcher uses local brightness to detect a street even
-when its contrast reverses at the boundary. It reduces broad changes in
-brightness during the search, then checks the original streets. Dimmed
-close-ups can search a city center at four times the usual resolution.
-Wide maps can use regional highways or retry on a smaller field of view.
-The matcher verifies each proposal against fine street detail in a 5 × 5
-grid. At least nine distributed patches must agree, with stronger support
-required for weak matches. Disagreement between verified placements or
-insufficient evidence leaves the regular pipeline available.
+- [Places](map_boundary_builder/alignment.py). A label can mean several
+  places. Generate candidate correspondences from normalized names and
+  restricted spelling searches. Solve for consistent groups, allowing
+  outliers and limiting each observation to one vote. Keep geographically
+  plausible alternatives until the geometry distinguishes them. This also
+  supports groups of towns or neighborhoods with no title or central city.
+- [Markers](map_boundary_builder/sites.py). A caption is often offset
+  from its map position. Match the symbol near it when possible. Towns,
+  stations, parks and civic landmarks can support a single fit. Sparse
+  groups need a distinctive arrangement. Collinear markers, a competing
+  reflected fit or an unstable solution after removing one observation
+  can block export.
+- [Streets](map_boundary_builder/atlas.py). Compare local light and dark
+  line patterns against multiple scales and orientations of the offline
+  atlas. A title or a weak label fit can reduce the search area. A
+  verified street match can place even a label-free screenshot. Check
+  local displacements across the view, refine the transform and test for
+  competing or mirrored placements. A street-only fit reports zero OCR
+  controls. Raising `--min-control-points` above three requires label
+  support.
+- [Printed maps](map_boundary_builder/diagrams.py). Measure distance
+  from captions to the corresponding road segments. A caption can lie
+  anywhere along its road. Verify the proposed view against independent
+  visible strokes. Maps explicitly marked as unscaled still need review.
 
-For a thin outline on a muted map, the matcher checks streets inside
-the outline. When light and dark details are both common, it first
-looks for both street colors at a consistent resolution and suppresses
-bold text. Otherwise, it first looks for a single street color. If the
-first search lacks support, it tries the other. Both searches require
-nine matching patches and map them back to the original screenshot.
+### Reading the outcome
 
-For a regional map with a dark border around a tint, or a bright border
-around a gray fill, the pipeline can trace the center of the border before
-OCR. It checks freeways across the bounding rectangle, including roads
-outside the polygon, and suppresses bold text. At least ten distributed
-patches must agree. Otherwise the normal segmentation and OCR paths run.
+The estimated pixel uncertainty and road residuals measure agreement
+between observations. They cannot certify absolute geographic accuracy.
+Even a plausible placement can be wrong when text or roads are displaced
+for legibility. A fit with limited spatial support may cover one candidate
+and leave another for review. The solver checks every ring of the
+selected shape. It will not silently clip a boundary to the supported area.
 
-For difficult or rotated views, `street_consensus.py` searches an index
-of street patterns at multiple scales and orientations. It estimates
-local translations, fits a common translation, rotation and scale, then
-resamples the original atlas. The final 7 × 7 grid must supply at least
-ten consistent patches. Weak matches need more support. The whole view
-must also predict the same shift. A stronger reflected grid can veto a
-candidate even if it matches a different city. For a phone card, both
-the polygon and its geographic transform are moved back into the full
-screenshot coordinates before export.
+Use the editor to check the result against well-separated landmarks.
+When the outcome is `needs_city`, inspect `suggested_placement` if present.
+A city hint can help distinguish locations with similar names. Where the
+reference data is missing or the map is distorted, match pins manually
+and treat derived distances and areas with caution.
 
-A label fit can also seed the street search near an indexed metro.
-The pipeline preserves precise fits with many supporting places.
-For less certain fits it measures label residuals again at the proposed
-position. Displaced labels can be dropped when the roads have broad
-support. In those cases the exported control count can decrease. A
-road-only result reports zero OCR controls.
-
-The road matcher compares thin bright or dark strokes at multiple zoom
-levels. Adjacent zooms that refine to the same location count as one
-solution. It rejects competing placements and verifies translation and scale
-with at least five spatially distributed patches. It estimates subpixel
-offsets around local correlation peaks. A small rotation requires at least
-seven patches and a substantial reduction in residual error. A weak global
-match also requires a second successful alignment after rotation. It reports
-`osm-road-correlation`, `road_score`, and `road_tie_points` separately
-from OCR controls. Residuals on these fits measure agreement between
-patches in projected meters. They do not measure absolute geographic
-accuracy. A weak match leaves the other fallbacks available.
-
-### Offline road data
-
-`map_boundary_builder/road_atlas.npz` contains 15 city tiles at 32 Web
-Mercator meters per pixel and a Bay Area regional tile at 64 meters per
-pixel. The regional layer emphasizes highways and bridges across the bay.
-Tile centers, query bounds, regional resolution and accepted regional
-aliases are listed in `tools/road_atlas_cities.json`.
-Each tile records its Overpass cache key and OSM timestamp. The atlas
-contains no service polygons, screenshot coordinates or provider rules.
-
-To extend the atlas, add a city with longitude/latitude center and a
-west/south/east/north bounding box. Populate the local Overpass cache
-with the geometry query in `osm_roads.load_overpass_roads` for each
-bounding box. Run `PYTHONPATH=. .venv/bin/python tools/build_road_atlas.py`
-from the repository root. The builder reads the cache offline and fails
-on missing inputs. Changing the atlas invalidates the pipeline cache.
-
-Road data and city metadata © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright),
-available under the [Open Database License 1.0](https://opendatacommons.org/licenses/odbl/1-0/).
+See [data and rebuild instructions](map_boundary_builder/DATA.md) to
+extend the place tables or road atlas.

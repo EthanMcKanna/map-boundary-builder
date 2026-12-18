@@ -1,0 +1,32 @@
+{
+  "architecture": "corners-v1",
+  "artifact": {
+    "bytes": 103021,
+    "sha256": "1d82a1042f30326158b94858a55689f7f74c77e558170b8090792dc071adf6fc"
+  },
+  "license": "MIT",
+  "onnx_input_name": "corner",
+  "onnx_output_name": "endpoints",
+  "production": {
+    "height": 32,
+    "input_channels": 4,
+    "logits": [
+      "incoming",
+      "outgoing"
+    ],
+    "spatial_multiple": 8,
+    "width": 40
+  },
+  "training": {
+    "checkpoint": "016000.pt",
+    "script": "tools/train_corners.py",
+    "source": "Procedurally generated maps only",
+    "versions": {
+      "numpy": "2.4.6",
+      "onnx": "1.22.0",
+      "opencv-python-headless": "4.10.0.84",
+      "pillow": "12.2.0",
+      "torch": "2.12.1"
+    }
+  }
+}

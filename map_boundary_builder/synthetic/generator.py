@@ -414,9 +414,9 @@ def generate_synthetic_sample(
     sample_dir = root / _sample_slug(config)
     sample_dir.mkdir(parents=True, exist_ok=True)
 
-    rng = random.Random(config.seed)
     if config.negative_scene:
-        return _generate_negative_sample(root, sample_dir, config, rng)
+        return _generate_negative_sample(root, sample_dir, config)
+    rng = random.Random(config.seed)
     style = config.overlay_style or DEFAULT_OVERLAY_STYLES[config.seed % len(DEFAULT_OVERLAY_STYLES)]
     labels_on_top = config.labels_on_top or style.labels_on_top
     # Border-pressure fixtures must expose the actual rectangular capture edge;
@@ -518,12 +518,9 @@ def generate_synthetic_sample(
     return SyntheticRenderResult(sample=sample, polygon=polygon, mask_area_px=_count_mask_pixels(mask))
 
 
-def _generate_negative_sample(
-    root: Path,
-    sample_dir: Path,
-    config: SyntheticSceneConfig,
-    rng: random.Random,
-) -> SyntheticRenderResult:
+def render_negative(config: SyntheticSceneConfig) -> Image.Image:
+    """Draw a control image without serializing unused overlay and mask files."""
+    rng = random.Random(config.seed)
     if config.negative_family == "document":
         image = _render_document_page(config, rng)
     elif config.negative_family == "chart":
@@ -533,7 +530,15 @@ def _generate_negative_sample(
     else:
         base = _render_basemap(config, rng)
         image = _render_app_ui(base, config, rng)
-    image = _apply_capture_effects(image, config)
+    return _apply_capture_effects(image, config)
+
+
+def _generate_negative_sample(
+    root: Path,
+    sample_dir: Path,
+    config: SyntheticSceneConfig,
+) -> SyntheticRenderResult:
+    image = render_negative(config)
     mask = Image.new("L", (config.width, config.height), 0)
 
     screenshot_path = sample_dir / "image.jpg" if config.jpeg_quality else sample_dir / "image.png"
@@ -987,7 +992,7 @@ def _render_basemap(
             cx = water_rng.uniform(0.1, 0.9) * config.width
             cy = water_rng.uniform(0.1, 0.9) * config.height
             radius = water_rng.uniform(0.04, 0.12) * min(config.width, config.height)
-            blob = Point(cx, cy).buffer(radius, resolution=10)
+            blob = Point(cx, cy).buffer(radius, quad_segs=10)
             ring = [
                 (
                     x + water_rng.uniform(-radius * 0.25, radius * 0.25),
@@ -1003,7 +1008,7 @@ def _render_basemap(
         cx = park_rng.uniform(0.05, 0.95) * config.width
         cy = park_rng.uniform(0.05, 0.95) * config.height
         radius = park_rng.uniform(0.03, 0.1) * min(config.width, config.height)
-        blob = Point(cx, cy).buffer(radius, resolution=8)
+        blob = Point(cx, cy).buffer(radius, quad_segs=8)
         ring = [
             (
                 x + park_rng.uniform(-radius * 0.3, radius * 0.3),

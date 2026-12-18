@@ -65,14 +65,18 @@ def examples(count, seed):
             return
 
 
-def evaluate(count, seed):
+def evaluate(count, seed, *, hide_town=False):
+    from map_boundary_builder import sites
+
     passed = wrong = negative_matches = total = 0
     errors = []
     for town, state, rgb, labels, origin, k in examples(count, seed):
         total += 1
-        result = civic.fit_landmarks(rgb, labels, None, 3)
-        if result is not None:
-            t = result.transform
+        if hide_town:
+            labels = labels[1:]
+        result = sites.locate(rgb, labels, None, 3)
+        if result and result.automatic:
+            t = result.result.transform
             position = complex(*lonlat_to_mercator(t.lon, t.lat))
             factor = t.meters_per_pixel * np.exp(1j*t.rotation_radians)
             error = max(abs(position-origin + (factor-k)*p) for p in (0, 920, -920j, 920-920j))/abs(k)
@@ -84,7 +88,8 @@ def evaluate(count, seed):
                 print("wrong", town, state, round(error, 1))
         # All names and symbols are present but the layout is mirrored.
         flipped = tuple(replace(label, x=919-label.x) for label in labels)
-        negative_matches += civic.fit_landmarks(rgb[:, ::-1].copy(), flipped, None, 3) is not None
+        other = sites.locate(rgb[:, ::-1].copy(), flipped, None, 3)
+        negative_matches += bool(other and other.automatic)
     print(f"{passed}/{total} within 24px at all corners, {wrong} wrong placements, "
           f"{negative_matches}/{total} accepted mirrors")
     if errors:
@@ -95,5 +100,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--count", type=int, default=180)
     parser.add_argument("--seed", type=int, default=89041)
+    parser.add_argument("--hide-town", action="store_true", help="Withhold the central town label.")
     args = parser.parse_args()
-    evaluate(args.count, args.seed)
+    evaluate(args.count, args.seed, hide_town=args.hide_town)

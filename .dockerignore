@@ -1,4 +1,10 @@
 .git
+.cache
+.playwright-cli
+output
+promo-video
+*.so
+*.pyd
 .venv
 _uv
 node_modules

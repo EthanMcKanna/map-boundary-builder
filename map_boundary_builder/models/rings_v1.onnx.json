@@ -1,0 +1,31 @@
+{
+  "architecture": "rings-v1",
+  "artifact": {
+    "bytes": 1485663,
+    "sha256": "cbc6b9a00535f8354685685289370ca9f7163e11db95dc6b191cc6273a66c0b3"
+  },
+  "license": "MIT",
+  "onnx_input_name": "rgb",
+  "onnx_output_name": "lines",
+  "production": {
+    "input_channels": 8,
+    "logits": [
+      "exterior",
+      "opening",
+      "island"
+    ],
+    "spatial_multiple": 32
+  },
+  "training": {
+    "checkpoint": "014000.pt",
+    "script": "tools/train_rings.py",
+    "source": "Procedurally generated maps only",
+    "versions": {
+      "numpy": "2.4.6",
+      "onnx": "1.22.0",
+      "opencv-python-headless": "4.10.0.84",
+      "pillow": "12.2.0",
+      "torch": "2.12.1"
+    }
+  }
+}

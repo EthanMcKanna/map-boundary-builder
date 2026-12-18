@@ -92,13 +92,15 @@
           </div>
           <ol id="timeline" class="timeline"></ol>
           <div id="needsCityPanel" class="needs-city-panel" hidden>
-            <p>Boundary extracted, but the city couldn't be determined.</p>
-            <p id="needsCityLabels" class="needs-city-labels" hidden></p>
+            <details id="mapLabels" hidden>
+              <summary>Labels read from the map</summary>
+              <p id="needsCityLabels" class="needs-city-labels"></p>
+            </details>
             <label class="field compact">
               <span>City</span>
               <input id="needsCityInput" type="text" placeholder="e.g. Portland, OR" autocomplete="off" />
             </label>
-            <button id="needsCityButton" class="needs-city-button" type="button">Georeference with this city</button>
+            <button id="needsCityButton" class="needs-city-button" type="button">Try this city</button>
             <button id="manualButton" type="button" hidden>Place manually</button>
           </div>
           <div id="reportPanel" class="report-panel" hidden>
@@ -118,6 +120,7 @@
               <button class="tab" type="button" data-tab="boundary">Boundary</button>
               <button class="tab" type="button" data-tab="geojson">GeoJSON</button>
             </nav>
+            <button type="button" id="switchProposal" class="ghost-action" hidden>Change area</button>
             <div id="outputActions" class="output-actions" aria-label="Output actions" hidden>
               <a id="downloadLink" class="output-action disabled" href="#" aria-disabled="true" aria-label="Download GeoJSON" title="Download GeoJSON">
                 <svg class="output-action-icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -143,6 +146,13 @@
               </button>
             </div>
           </div>
+          <section id="proposalBar" aria-labelledby="proposalTitle" hidden>
+            <div>
+              <h3 id="proposalTitle" tabindex="-1" aria-live="polite">Choose a boundary</h3>
+              <p>Tap an outlined area or choose its number.</p>
+            </div>
+            <div id="proposalButtons" role="group" aria-label="Detected boundaries"></div>
+          </section>
           <div id="boundaryTools" hidden>
             <span id="resultEvidence"></span>
             <button id="alignButton" class="ghost-action">Align &amp; edit</button>
@@ -169,6 +179,9 @@
             </div>
             <div class="image-preview-stack">
               <img id="inputPreview" alt="Uploaded map screenshot preview" title="Tap a colored area to select it" />
+              <div id="proposalLayer" aria-hidden="true" hidden>
+                <svg id="proposalMap" focusable="false"></svg>
+              </div>
               <span id="seedDot" aria-hidden="true" hidden></span>
               <button id="clearSeed" type="button" hidden>Clear selection ×</button>
               <img id="overlayPreview" alt="Extracted mask overlay preview" />
@@ -232,7 +245,7 @@
           <div class="settings-grid">
             <label class="field compact">
               <span>City (optional)</span>
-              <input id="cityInput" form="runForm" name="city" type="text" placeholder="Auto-detect from map labels" autocomplete="off" />
+              <input id="cityInput" form="runForm" name="city" type="text" placeholder="Detect from streets and labels" autocomplete="off" />
             </label>
             <label class="field compact">
               <span>Target color (optional)</span>
@@ -347,6 +360,10 @@
             <button id="peek" title="Toggle the screenshot">Hide image</button>
           </div>
           <span id="mapNotice" hidden></span>
+          <div id="comparePreview" hidden>
+            <img id="compareImage" alt="Second map">
+            <div id="compareLayer" aria-hidden="true"><svg id="compareOutlines" focusable="false"></svg></div>
+          </div>
         </div>
         <aside>
           <section id="alignment">
@@ -365,10 +382,12 @@
             </div>
             <p id="editHelp"></p>
             <div id="locationJump" hidden>
-              <label class="field">Latitude, longitude (optional)
-                <input id="jumpCoordinates" placeholder="37.77, -122.42" autocomplete="off">
+              <label class="field">City or coordinates
+                <input id="jumpCoordinates" placeholder="Portland, ME or 43.66, -70.26" maxlength="128"
+                  autocomplete="off" enterkeyhint="search" aria-controls="locationResults">
               </label>
-              <button id="jumpTo">Go</button>
+              <button id="jumpTo" type="button" aria-label="Find location">Go</button>
+              <div id="locationResults" aria-live="polite"></div>
             </div>
             <button id="placeHere" hidden>Place on this view</button>
             <div class="studio-sliders">
@@ -388,6 +407,12 @@
           <section id="comparison" hidden>
             <div class="studio-line"><strong>Before</strong><span id="beforeName"></span></div>
             <div class="studio-line"><strong>After</strong><span id="afterName">Choose a map</span></div>
+            <div id="compareChoices" hidden>
+              <h3 tabindex="-1" id="compareChoiceTitle">Choose a boundary</h3>
+              <p>Tap the area on the second map or choose its number.</p>
+              <div id="compareButtons" role="group" aria-labelledby="compareChoiceTitle"></div>
+            </div>
+            <button id="compareSwitch" type="button" hidden>Change area</button>
             <select id="compareHistory" aria-label="Compare with a saved boundary"></select>
             <input hidden type="file" accept="image/*" id="compareFile">
             <button id="compareUpload">Upload another map</button>

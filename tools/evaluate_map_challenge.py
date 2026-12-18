@@ -121,6 +121,7 @@ def render(city, seed, style, level, *, vectors=None, card=False):
                 cv2.circle(rgb, marker, size // 32, (250, 250, 250), -1)
             cv2.circle(rgb, marker, size // 40, (21, 110, 235), -1)
             rgb = cv2.GaussianBlur(rgb, (5, 5), rng.uniform(.5, 1.1))
+    content_box = (0, 0, w, h)
     if card:
         # Offset the view independently of the image center. The controls
         # are decorations and carry no geographic information.
@@ -135,6 +136,7 @@ def render(city, seed, style, level, *, vectors=None, card=False):
         cv2.putText(screen, "Explore the map", (gap + 12, top + h + 79), 0, .68, (34, 34, 34), 2, cv2.LINE_AA)
         cv2.line(screen, (full_width // 3, full_height - 14), (2 * full_width // 3, full_height - 14),
                  (36, 36, 36), 5)
+        content_box = (gap, top, gap + w, top + h)
         rgb = screen
         vertices += [gap, top]
         view[:, 2] += [gap, top]
@@ -150,7 +152,7 @@ def render(city, seed, style, level, *, vectors=None, card=False):
 
     corners = np.array([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]])
     return jpeg, Polygon(project(vertices)), corners, project(corners), dict(
-        angle=round(angle, 3), span=round(side, 1), width=w, height=h, quality=quality)
+        angle=round(angle, 3), span=round(side, 1), width=w, height=h, quality=quality, content_box=content_box)
 
 
 def evaluate(path, city, scene, mirror=False):

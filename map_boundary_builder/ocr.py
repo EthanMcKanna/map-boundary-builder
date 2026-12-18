@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from contextvars import ContextVar, copy_context
 from contextlib import contextmanager
-from dataclasses import dataclass
 from functools import lru_cache
 import csv
 import hashlib
@@ -24,7 +22,14 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from . import label_store
+from .label_store import (
+    OCR_CACHE_DIR,
+    OCR_DISK_CACHE_ENABLED,
+    OCR_CACHE_DEPENDENCY_PACKAGES,
+)
 from .pipeline_version import runtime_dependency_signature
+from .records import OcrLabel
 from .runtime_config import (
     OCR_THREADS,
     FAST_TEXT_OCR_RESCUE_MIN_AREA,
@@ -54,37 +59,17 @@ from .runtime_config import (
     rapidocr_warm_detector_limits,
 )
 
-
-@dataclass(frozen=True)
-class OcrLabel:
-    text: str
-    x: float
-    y: float
-    width: float
-    height: float
-    confidence: float
+# Keep the existing OCR cache API bound to the shared storage.
+OCR_MEMORY_CACHE_MAX = label_store.OCR_MEMORY_CACHE_MAX
+_OCR_MEMORY_CACHE = label_store._OCR_MEMORY_CACHE
+ocr_cache_tmp_path = label_store.ocr_cache_tmp_path
 
 
-_CACHE_ROOT = Path(os.environ.get("MAP_BOUNDARY_CACHE_DIR", ".cache/map-boundary-builder"))
-OCR_CACHE_DIR = _CACHE_ROOT / "ocr-labels"
 OCR_CACHE_VERSION = "ocr-labels-v10"
 OCR_VISUAL_CACHE_QUANTIZATION_MASK = 0xFC
 OCR_COARSE_VISUAL_CACHE_QUANTIZATION_MASK = 0xF8
 OCR_BORDER_COLOR_TOLERANCE = 6
 OCR_BORDER_ROW_MATCH_RATIO = 0.995
-OCR_MEMORY_CACHE_MAX = 128
-OCR_DISK_CACHE_ENABLED = os.environ.get("MAP_BOUNDARY_OCR_DISK_CACHE", "").lower() in {
-    "1",
-    "true",
-    "yes",
-}
-OCR_CACHE_DEPENDENCY_PACKAGES = (
-    "onnxruntime",
-    "opencv-python",
-    "opencv-python-headless",
-    "pillow",
-    "rapidocr-onnxruntime",
-)
 RAPIDOCR_RECOGNITION_PROFILE_DEFAULT = "default"
 RAPIDOCR_RECOGNITION_PROFILE_EN_PPOCRV5 = "en-ppocrv5"
 RAPIDOCR_DETECTOR_LIMIT_TYPE_DEFAULT = "default"
@@ -150,8 +135,6 @@ RAPIDOCR_HEADER_REGION_FILTER_WIDE_TEXT_RATIO = 0.12
 RAPIDOCR_HEADER_REGION_FILTER_FOOTER_Y_RATIO = 0.93
 RAPIDOCR_HEADER_REGION_FILTER_MIN_FOOTER_REMOVED_BOXES = 2
 RAPIDOCR_HEADER_REGION_FILTER_MIN_FOOTER_SELECTED_BOXES = 10
-_OCR_MEMORY_CACHE: OrderedDict[str, tuple[OcrLabel, ...]] = OrderedDict()
-_OCR_MEMORY_CACHE_LOCK = threading.RLock()
 _RAPIDOCR_SESSION_OPTIONS_PATCHED = False
 _RAPIDOCR_PROFILE_LOCK = threading.RLock()
 _RAPIDOCR_PROFILE_EVENTS: ContextVar[list[dict[str, Any]] | None] = ContextVar(
@@ -1019,56 +1002,18 @@ def ocr_cache_key_for_digest(
 
 @lru_cache(maxsize=1)
 def ocr_cache_dependency_signature() -> str:
+    """Keep the legacy reader's dependency hook independent of the live reader."""
     return runtime_dependency_signature(OCR_CACHE_DEPENDENCY_PACKAGES)
 
 
 def read_ocr_cache(cache_key: str) -> tuple[OcrLabel, ...] | None:
-    with _OCR_MEMORY_CACHE_LOCK:
-        cached = _OCR_MEMORY_CACHE.get(cache_key)
-        if cached is not None:
-            _OCR_MEMORY_CACHE.move_to_end(cache_key)
-            return cached
-    if not OCR_DISK_CACHE_ENABLED:
-        return None
-    cache_path = OCR_CACHE_DIR / f"{cache_key}.json"
-    if not cache_path.exists():
-        return None
-    try:
-        data = json.loads(cache_path.read_text())
-        labels = tuple(OcrLabel(**item) for item in data if isinstance(item, dict))
-    except Exception:
-        return None
-    remember_ocr_memory_cache(cache_key, labels)
-    return labels
+    return label_store.read_ocr_cache(cache_key, directory=OCR_CACHE_DIR if OCR_DISK_CACHE_ENABLED else None)
 
 
 def write_ocr_cache(cache_key: str, labels: list[OcrLabel]) -> None:
-    cached = tuple(labels)
-    remember_ocr_memory_cache(cache_key, cached)
-    if not OCR_DISK_CACHE_ENABLED:
-        return
-    cache_path = OCR_CACHE_DIR / f"{cache_key}.json"
-    tmp_path = ocr_cache_tmp_path(cache_path)
-    try:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps([label.__dict__ for label in cached], separators=(",", ":"))
-        tmp_path.write_text(payload)
-        tmp_path.replace(cache_path)
-    except OSError:
-        tmp_path.unlink(missing_ok=True)
-        return
-
-
-def remember_ocr_memory_cache(cache_key: str, labels: tuple[OcrLabel, ...]) -> None:
-    with _OCR_MEMORY_CACHE_LOCK:
-        _OCR_MEMORY_CACHE[cache_key] = labels
-        _OCR_MEMORY_CACHE.move_to_end(cache_key)
-        while len(_OCR_MEMORY_CACHE) > OCR_MEMORY_CACHE_MAX:
-            _OCR_MEMORY_CACHE.popitem(last=False)
-
-
-def ocr_cache_tmp_path(cache_path: Path) -> Path:
-    return cache_path.with_name(f"{cache_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    label_store.write_ocr_cache(
+        cache_key, labels, directory=OCR_CACHE_DIR if OCR_DISK_CACHE_ENABLED else None
+    )
 
 
 def tesseract_available() -> bool:

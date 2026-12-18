@@ -1,0 +1,31 @@
+{
+  "architecture": "tonal-v1",
+  "artifact": {
+    "bytes": 654481,
+    "sha256": "fee2e20cc67102d8c4c6367ba47ff3ef0c395949aa73b4dccd495547234e1a94"
+  },
+  "license": "MIT",
+  "onnx_input_name": "pixels",
+  "onnx_output_name": "detail",
+  "production": {
+    "input_channels": 4,
+    "logits": [
+      "foreground",
+      "inside_exclusion",
+      "island"
+    ],
+    "spatial_multiple": 16
+  },
+  "training": {
+    "checkpoint": "014000.pt",
+    "script": "tools/train_tonal.py",
+    "source": "Procedurally generated maps only",
+    "versions": {
+      "numpy": "2.4.6",
+      "onnx": "1.22.0",
+      "opencv-python-headless": "4.10.0.84",
+      "pillow": "12.2.0",
+      "torch": "2.12.1"
+    }
+  }
+}

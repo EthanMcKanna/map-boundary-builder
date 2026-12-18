@@ -2,6 +2,8 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
+_boundary_*.so
+_boundary_*.pyd
 
 .venv/
 venv/

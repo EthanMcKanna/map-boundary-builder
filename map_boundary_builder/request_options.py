@@ -59,3 +59,38 @@ def extraction_hints_for_request(fields: dict[str, str]) -> dict[str, object] | 
     if re.fullmatch(r"[0-9a-fA-F]{6}", target):
         hints["target_rgb"] = tuple(int(target[index : index + 2], 16) for index in (0, 2, 4))
     return hints or None
+
+
+def proposal_field(fields: dict[str, str]) -> int | None:
+    value = fields.get("proposal", "").strip()
+    if not value:
+        return None
+    if not re.fullmatch("[1-5]", value) or extraction_hints_for_request(fields):
+        raise ValueError("Choose one numbered proposal, a seed, or a target color.")
+    return int(value)
+
+
+def selection_payload(result):
+    """Serializable, stateless choices for streaming and serverless clients.
+
+    Only the selected outcome enters the client history. All candidates
+    share a single camera, so switching takes no additional HTTP request.
+    """
+    proposals = []
+    for item, choice in zip(result.summary["proposals"], result.choices, strict=True):
+        summary = dict(
+            choice.summary,
+            can_resume=choice.status == "needs_city" and result.summary.get("can_resume", False),
+        )
+        proposals.append(
+            dict(
+                item,
+                outcome={
+                    "status": choice.status,
+                    "summary": summary,
+                    "city": summary.get("city"),
+                    "artifacts": {"geojson_inline": choice.geojson} if choice.geojson else {},
+                },
+            )
+        )
+    return dict(result.summary, proposals=proposals)

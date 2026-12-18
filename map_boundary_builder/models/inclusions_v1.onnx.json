@@ -1,0 +1,33 @@
+{
+  "architecture": "inclusions-v1",
+  "artifact": {
+    "bytes": 658571,
+    "sha256": "11448fb193f886170824851e9f176f5f31702690b11df620ff1ee01c6caecf35"
+  },
+  "license": "MIT",
+  "onnx_input_name": "pixels",
+  "onnx_output_name": "detail",
+  "production": {
+    "height": 96,
+    "input_channels": 8,
+    "logits": [
+      "aperture",
+      "island",
+      "presence"
+    ],
+    "spatial_multiple": 16,
+    "width": 96
+  },
+  "training": {
+    "checkpoint": "016000.pt",
+    "script": "tools/train_inclusions.py",
+    "source": "Procedurally generated maps only",
+    "versions": {
+      "numpy": "2.4.6",
+      "onnx": "1.22.0",
+      "opencv-python-headless": "4.10.0.84",
+      "pillow": "12.2.0",
+      "torch": "2.12.1"
+    }
+  }
+}

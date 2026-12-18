@@ -45,8 +45,8 @@ def fake_extraction() -> ExtractionResult:
 
 def fake_labels() -> list[OcrLabel]:
     return [
-        OcrLabel(text="Main St", x=50.0, y=40.0, width=30.0, height=8.0, confidence=0.95),
-        OcrLabel(text="Oak Ave", x=80.0, y=70.0, width=30.0, height=8.0, confidence=0.90),
+        OcrLabel(text="Main St", x=50.0, y=40.0, width=30.0, height=8.0, confidence=95),
+        OcrLabel(text="Oak Ave", x=80.0, y=70.0, width=30.0, height=8.0, confidence=90),
     ]
 
 
@@ -70,8 +70,15 @@ def fake_georeference() -> GeoreferenceResult:
     )
 
 
+def fake_placement(*, automatic=True, quality=1.0, uncertainty=1.0):
+    return pipeline_module.Placement(fake_georeference(), automatic, quality, uncertainty)
+
+
 @pytest.fixture
 def patched_stages(monkeypatch):
+    monkeypatch.setattr(pipeline_module.atlas, "register", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline_module, "supplement_sparse_labels", lambda rgb, labels: labels)
+    monkeypatch.setattr(pipeline_module.sites, "locate", lambda *a, **kw: None)
     monkeypatch.setattr(pipeline_module, "segment_image", lambda rgb, **kwargs: fake_extraction())
     monkeypatch.setattr(
         pipeline_module,
@@ -84,8 +91,8 @@ def patched_stages(monkeypatch):
 def test_complete_run(image_path, tmp_path, patched_stages):
     patched_stages.setattr(
         pipeline_module,
-        "georeference_from_labels",
-        lambda *args, **kwargs: fake_georeference(),
+        "match_places",
+        lambda *args, **kwargs: fake_placement(),
     )
     output = tmp_path / "out" / "boundary.geojson"
     debug = tmp_path / "debug"
@@ -106,12 +113,12 @@ def test_complete_run(image_path, tmp_path, patched_stages):
 def test_needs_city_when_no_georeference(image_path, patched_stages):
     patched_stages.setattr(
         pipeline_module,
-        "georeference_from_labels",
+        "match_places",
         lambda *args, **kwargs: None,
     )
     patched_stages.setattr(
         pipeline_module,
-        "resolve_city_contexts",
+        "city_contexts",
         lambda labels, city: [],
     )
     result = run_pipeline(image_path)
@@ -131,21 +138,28 @@ def test_printed_diagram_skips_only_unanchored_grid_search(monkeypatch):
     extraction = replace(fake_extraction(), diagnostics={"segmentation_engine": "zone-fill"})
     rgb = np.full((120, 160, 3), 255, dtype=np.uint8)
     calls = []
-    monkeypatch.setattr(pipeline_module, "resolve_city_contexts", lambda *a: [])
-    monkeypatch.setattr(pipeline_module, "_label_anchors", lambda *a: [])
-    monkeypatch.setattr(pipeline_module, "georeference_from_city_context", lambda *a: calls.append(a[1]))
+    monkeypatch.setattr(
+        pipeline_module.atlas,
+        "register",
+        lambda rgb, labels, city, **kw: calls.append((city, kw["global_search"])),
+    )
     labels = (replace(fake_labels()[0], text="Service Zone"),)
-    assert pipeline_module._road_search_fallback(rgb, extraction, labels, "Leander") is None
-    assert not calls
-    pipeline_module._road_search_fallback(rgb, extraction, tuple(fake_labels()), "Austin")
-    pipeline_module._road_search_fallback(rgb, fake_extraction(), labels, "Miami")
-    pipeline_module._road_search_fallback(rgb // 2, extraction, labels, "Dallas")
-    assert calls == ["Austin", "Miami", "Dallas"]
+    options = PipelineOptions(allow_tesseract_fallback=False)
+    for image, trace, texts, city in [
+        (rgb, extraction, labels, "Leander"),
+        (rgb, extraction, tuple(fake_labels()), "Austin"),
+        (rgb, fake_extraction(), labels, "Miami"),
+        (rgb // 2, extraction, labels, "Dallas"),
+    ]:
+        result, _, _ = pipeline_module._locate(
+            None, image, trace, texts, city, options, {"timings": {}}, retry=False
+        )
+        assert result is None
+    assert calls == [("Austin", True), ("Miami", False), ("Dallas", True)]
 
 
 def test_manual_placement_preserves_unfittable_city_retry(image_path, patched_stages, tmp_path):
-    patched_stages.setattr(pipeline_module, "_road_search_fallback", lambda *args: None)
-    patched_stages.setattr(pipeline_module, "georeference_from_labels", lambda *args, **kwargs: None)
+    patched_stages.setattr(pipeline_module, "match_places", lambda *args, **kwargs: None)
     patched_stages.setattr(pipeline_module, "LOOKUP_SECONDS", 0)
     opts = PipelineOptions(allow_manual_placement=True)
     first = run_pipeline(image_path, options=opts)
@@ -162,10 +176,9 @@ def test_manual_placement_preserves_unfittable_city_retry(image_path, patched_st
 
 def test_failed_when_city_supplied_but_unfittable(image_path, patched_stages):
     # A live lookup failure would make this a transient, uncacheable miss.
-    patched_stages.setattr(pipeline_module, "_road_search_fallback", lambda *args: None)
     patched_stages.setattr(
         pipeline_module,
-        "georeference_from_labels",
+        "match_places",
         lambda *args, **kwargs: None,
     )
     result = run_pipeline(image_path, city="Austin, TX")
@@ -204,7 +217,7 @@ def test_transient_georeference_error_not_cacheable(image_path, patched_stages):
     def explode(*args, **kwargs):
         raise TimeoutError("nominatim timed out")
 
-    patched_stages.setattr(pipeline_module, "georeference_from_labels", explode)
+    patched_stages.setattr(pipeline_module, "match_places", explode)
     result = run_pipeline(image_path)
     assert result.status == "failed"
     assert result.reason == "georeference_error"
@@ -214,10 +227,10 @@ def test_transient_georeference_error_not_cacheable(image_path, patched_stages):
 def test_low_confidence_gate(image_path, patched_stages):
     patched_stages.setattr(
         pipeline_module,
-        "georeference_from_labels",
-        lambda *args, **kwargs: fake_georeference(),
+        "match_places",
+        lambda *args, **kwargs: fake_placement(),
     )
-    result = run_pipeline(image_path, options=PipelineOptions(min_confidence=0.95))
+    result = run_pipeline(image_path, options=PipelineOptions(min_confidence=95))
     assert result.status == "failed"
     assert result.reason == "low_confidence"
 
@@ -225,7 +238,7 @@ def test_low_confidence_gate(image_path, patched_stages):
 def test_complete_with_city_reuses_extraction(image_path, tmp_path, patched_stages):
     patched_stages.setattr(
         pipeline_module,
-        "georeference_from_labels",
+        "match_places",
         lambda *args, **kwargs: None,
     )
     first = run_pipeline(image_path)
@@ -240,8 +253,8 @@ def test_complete_with_city_reuses_extraction(image_path, tmp_path, patched_stag
     patched_stages.setattr(pipeline_module, "segment_image", count_segment)
     patched_stages.setattr(
         pipeline_module,
-        "georeference_from_labels",
-        lambda *args, **kwargs: fake_georeference(),
+        "match_places",
+        lambda *args, **kwargs: fake_placement(),
     )
     output = tmp_path / "retry.geojson"
     second = complete_with_city(image_path, first, "Austin, TX", output_path=output)
@@ -254,16 +267,16 @@ def test_complete_with_city_reuses_extraction(image_path, tmp_path, patched_stag
 def test_road_search_fallback_rescues_label_fit_failure(image_path, patched_stages):
     patched_stages.setattr(
         pipeline_module,
-        "georeference_from_labels",
+        "match_places",
         lambda *args, **kwargs: None,
     )
     calls: list[str] = []
 
-    def fake_road_search(rgb, candidate, geometry):
+    def fake_road_search(rgb, labels, candidate, **kwargs):
         calls.append(candidate)
         return fake_georeference()
 
-    patched_stages.setattr(pipeline_module, "georeference_from_city_context", fake_road_search)
+    patched_stages.setattr(pipeline_module.atlas, "register", fake_road_search)
     result = run_pipeline(image_path, city="Tampa, FL")
     assert result.status == "complete"
     assert calls == ["Tampa, FL"]
@@ -280,9 +293,11 @@ def test_blocked_live_fit_returns_outline_and_discards_late_completion(image_pat
         started.set()
         release.wait(4)
         finished.set()
-        return fake_georeference()
+        return fake_placement()
 
-    patched_stages.setattr(pipeline_module, "georeference_from_labels", stalled_fit)
+    labels = [*fake_labels(), OcrLabel("Austin, TX", 35, 30, 55, 10, 99)]
+    patched_stages.setattr(pipeline_module, "_read_labels", lambda *a, **kw: tuple(labels))
+    patched_stages.setattr(pipeline_module, "online", stalled_fit)
     try:
         start = time.monotonic()
         result = run_pipeline(image_path)
@@ -297,73 +312,49 @@ def test_blocked_live_fit_returns_outline_and_discards_late_completion(image_pat
     assert "georeference" not in result.summary and result.geojson is None
 
 
-def test_timeout_during_optional_refinement_keeps_completed_road_fit(image_path, patched_stages):
-    release, finished = threading.Event(), threading.Event()
+def test_completed_road_fit_never_waits_for_optional_online_refinement(image_path, patched_stages):
     patched_stages.delenv("MAP_BOUNDARY_BLOCK_NETWORK", raising=False)
     patched_stages.setattr(pipeline_module, "LOOKUP_SECONDS", 0.1)
-    patched_stages.setattr(pipeline_module, "georeference_from_labels", lambda *a, **kw: None)
-    patched_stages.setattr(pipeline_module, "_road_search_fallback", lambda *a: fake_georeference())
-    patched_stages.setattr(pipeline_module, "_full_resolution_road_score", lambda *a: 0)
+    patched_stages.setattr(pipeline_module, "match_places", lambda *a, **kw: None)
+    patched_stages.setattr(pipeline_module.atlas, "register", lambda *a, **kw: fake_georeference())
 
-    def stalled_retry(*args):
-        release.wait(4)
-        finished.set()
-        return tuple(fake_labels() * 2)
+    def unexpected(*args, **kwargs):
+        pytest.fail("A verified fit must bypass optional recognition and network requests")
 
-    patched_stages.setattr(pipeline_module, "_dense_label_retry", stalled_retry)
-    try:
-        result = run_pipeline(image_path)
-        assert result.summary["live_lookup_timeout"]
-        assert result.status == "complete" and not result.cacheable
-        assert result.summary["city"] == "Austin, TX"
-        assert not finished.is_set()
-    finally:
-        release.set()
-    assert finished.wait(1)
+    patched_stages.setattr(pipeline_module, "online", unexpected)
+    patched_stages.setattr(pipeline_module, "supplement_sparse_labels", unexpected)
+    result = run_pipeline(image_path, city="Austin")
+    assert result.status == "complete" and result.cacheable
+    assert result.summary["city"] == "Austin, TX"
     assert "ocr_dense_retry_label_count" not in result.summary
     assert len(result.labels) == 2
 
 
 def test_road_search_fallback_uses_inferred_contexts(image_path, patched_stages):
-    patched_stages.setattr(
-        pipeline_module,
-        "georeference_from_labels",
-        lambda *args, **kwargs: None,
-    )
+    labels = [
+        OcrLabel(text, i * 20, 25, 15, 8, 98)
+        for i, text in enumerate(("Tampa", "Hillsborough County", "Orlando"))
+    ]
+    patched_stages.setattr(pipeline_module, "_read_labels", lambda *a, **kw: labels)
+    calls = []
 
-    class FakeCenter:
-        mercator = (-9175000.0, 3225000.0)
+    def fake_road_search(rgb, labels, city, **kwargs):
+        assert city is None
+        calls.append(pipeline_module.atlas.title_cities(labels, city))
+        return fake_georeference()
 
-    class FakeContext:
-        def __init__(self, query):
-            self.query = query
-            self.center = FakeCenter()
-
-    patched_stages.setattr(
-        pipeline_module,
-        "resolve_city_contexts",
-        lambda labels, city: [FakeContext("Tampa"), FakeContext("Hillsborough County")],
-    )
-    patched_stages.setattr(pipeline_module, "_label_anchors", lambda labels, center, query="": [])
-    patched_stages.setattr(pipeline_module, "_rescue_fit_is_sane", lambda result, anchors, w, h: True)
-    calls: list[str] = []
-
-    def fake_road_search(rgb, candidate, geometry, *, city_center):
-        assert isinstance(city_center, FakeCenter)
-        calls.append(candidate)
-        return fake_georeference() if candidate == "Hillsborough County" else None
-
-    patched_stages.setattr(pipeline_module, "georeference_from_city_context", fake_road_search)
+    patched_stages.setattr(pipeline_module.atlas, "register", fake_road_search)
     result = run_pipeline(image_path)
     assert result.status == "complete"
-    assert calls == ["Tampa", "Hillsborough County"]
+    # Both cities can share a single search. A county cannot be a point.
+    assert calls == [{"Tampa", "Orlando"}]
 
 
 def test_progress_callback_stages(image_path, patched_stages):
     patched_stages.setattr(
         pipeline_module,
-        "georeference_from_labels",
-        lambda *args, **kwargs: fake_georeference(),
+        "match_places",
+        lambda *args, **kwargs: fake_placement(),
     )
     stages: list[str] = []
     run_pipeline(image_path, progress=lambda stage, percent, detail: stages.append(stage))
@@ -376,7 +367,7 @@ def test_svg_private_raster_and_native_seed_coordinates(tmp_path, monkeypatch):
     sentinel = tmp_path / "wide.raster.png"
     sentinel.write_bytes(b"unrelated")
     monkeypatch.setattr(pipeline_module, "SVG_RASTER_MAX_DIMENSION", 160)
-    monkeypatch.setattr(pipeline_module, "georeference_from_labels", lambda *a, **k: fake_georeference())
+    monkeypatch.setattr(pipeline_module, "match_places", lambda *a, **k: fake_placement())
     monkeypatch.setattr(pipeline_module, "extract_ocr_labels_from_rgb", lambda *a, **k: [])
     shapes = []
 
@@ -397,9 +388,9 @@ def test_local_success_does_not_enter_live_lookup_mode(image_path, patched_stage
 
     def fit(*args, **kwargs):
         calls.append(pipeline_module.network_blocked())
-        return fake_georeference()
+        return fake_placement()
 
-    patched_stages.setattr(pipeline_module, "georeference_from_labels", fit)
+    patched_stages.setattr(pipeline_module, "match_places", fit)
     result = run_pipeline(image_path)
     assert result.status == "complete"
     assert calls == [True]
@@ -411,7 +402,6 @@ def test_failed_live_lookup_does_not_cache_result(image_path, patched_stages):
 
     patched_stages.delenv("MAP_BOUNDARY_BLOCK_NETWORK", raising=False)
     patched_stages.setattr(pipeline_module, "LOOKUP_SECONDS", 1)
-    patched_stages.setattr(pipeline_module, "_road_search_fallback", lambda *args: None)
     modes = []
 
     def fit(*args, **kwargs):
@@ -420,7 +410,9 @@ def test_failed_live_lookup_does_not_cache_result(image_path, patched_stages):
             record_lookup_failure()
         return None
 
-    patched_stages.setattr(pipeline_module, "georeference_from_labels", fit)
+    patched_stages.setattr(pipeline_module, "match_places", fit)
+    patched_stages.setattr(pipeline_module, "online", fit)
+    patched_stages.setattr(pipeline_module, "_read_labels", lambda *a, **kw: tuple(fake_labels() * 2))
     result = run_pipeline(image_path, city="Nowhere")
     assert modes == [True, False]
     assert result.status == "failed"
@@ -431,7 +423,7 @@ def test_itinerary_rejection_requires_weak_mask_and_trip_context(image_path, pat
     extraction = fake_extraction()
     extraction.diagnostics["high_probability_fraction"] = 0.3
     patched_stages.setattr(pipeline_module, "segment_image", lambda *a, **kw: extraction)
-    patched_stages.setattr(pipeline_module, "georeference_from_labels", lambda *a, **kw: fake_georeference())
+    patched_stages.setattr(pipeline_module, "match_places", lambda *a, **kw: fake_placement())
     labels = [OcrLabel("Pick-up", 80, 50, 25, 10, 99)]
     patched_stages.setattr(pipeline_module, "extract_ocr_labels_from_rgb", lambda *a, **kw: labels)
     assert run_pipeline(image_path).status == "complete"
@@ -444,10 +436,11 @@ def test_itinerary_rejection_requires_weak_mask_and_trip_context(image_path, pat
 
 def test_deferred_ocr_retries_local_fit_before_using_network(image_path, patched_stages):
     extra = OcrLabel("Broadway", 70, 50, 45, 10, 97)
-    patched_stages.setattr(pipeline_module, "supplement_sparse_labels", lambda path, labels, shape: labels + (extra,))
+    patched_stages.setattr(pipeline_module, "supplement_sparse_labels", lambda rgb, labels: labels + (extra,))
     patched_stages.setattr(
-        pipeline_module, "georeference_from_labels",
-        lambda labels, *args, **kwargs: fake_georeference() if extra in labels else None,
+        pipeline_module,
+        "match_places",
+        lambda labels, *args, **kwargs: fake_placement() if extra in labels else None,
     )
     patched_stages.setattr(pipeline_module, "live_lookups", lambda *args: pytest.fail("unexpected live request"))
     result = run_pipeline(image_path)
@@ -458,12 +451,67 @@ def test_deferred_ocr_retries_local_fit_before_using_network(image_path, patched
 
 
 def test_disabled_tesseract_skips_deferred_ocr(image_path, patched_stages):
-    patched_stages.setattr(pipeline_module, "georeference_from_labels", lambda *a, **k: None)
-    patched_stages.setattr(pipeline_module, "_road_search_fallback", lambda *args: None)
-    patched_stages.setattr(pipeline_module, "resolve_city_contexts", lambda *args: [])
+    patched_stages.setattr(pipeline_module, "match_places", lambda *a, **k: None)
+    patched_stages.setattr(pipeline_module, "city_contexts", lambda *args: [])
     patched_stages.setattr(pipeline_module, "supplement_sparse_labels", lambda *args: pytest.fail("OCR disabled"))
     result = run_pipeline(image_path, options=PipelineOptions(allow_tesseract_fallback=False))
     assert result.status == "needs_city"
+
+
+@pytest.mark.parametrize("svg", [False, True])
+def test_newly_read_city_retries_only_its_streets(image_path, patched_stages, svg):
+    if svg:
+        image_path = image_path.with_suffix(".svg")
+        image_path.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="120">'
+            '<rect x="40" y="30" width="80" height="60" fill="blue"/></svg>'
+        )
+    title = OcrLabel("Austin, TX", 65, 25, 70, 12, 98)
+    searches = []
+
+    def streets(rgb, labels, city, *, global_search, **kwargs):
+        areas = pipeline_module.atlas.title_cities(labels, city)
+        searches.append((global_search, areas))
+        return fake_georeference() if "Austin" in areas else None
+
+    patched_stages.setattr(pipeline_module, "match_places", lambda *a, **kw: None)
+    patched_stages.setattr(pipeline_module, "supplement_sparse_labels", lambda rgb, labels: labels + (title,))
+    patched_stages.setattr(pipeline_module.atlas, "register", streets)
+    result = run_pipeline(image_path)
+    assert result.status == "complete"
+    assert result.labels[-1] == title
+    assert searches == [(True, set()), (False, {"Austin"})]
+
+
+def test_backup_reader_warning_blocks_automatic_placement(image_path, patched_stages):
+    warning = OcrLabel("NOT TO SCALE", 60, 50, 70, 14, 92)
+    patched_stages.setattr(
+        pipeline_module,
+        "match_places",
+        lambda labels, *args, **kwargs: fake_placement() if warning in labels else None,
+    )
+    patched_stages.setattr(
+        pipeline_module, "supplement_sparse_labels", lambda rgb, labels: labels + (warning,)
+    )
+    result = run_pipeline(image_path)
+    assert result.status == "needs_city"
+    assert result.summary["not_to_scale"]
+    assert result.geojson is None
+
+
+def test_default_generation_never_starts_live_geocoding(image_path, patched_stages):
+    from map_boundary_builder.runtime_config import GENERATION_ENV_DEFAULTS
+
+    patched_stages.delenv("MAP_BOUNDARY_BLOCK_NETWORK", raising=False)
+    default = float(GENERATION_ENV_DEFAULTS["MAP_BOUNDARY_LOOKUP_SECONDS"])
+    assert default == 0
+    patched_stages.setattr(pipeline_module, "LOOKUP_SECONDS", default)
+    patched_stages.setattr(pipeline_module, "match_places", lambda *a, **kw: None)
+    patched_stages.setattr(pipeline_module, "_read_labels", lambda *a, **kw: tuple(fake_labels() * 2))
+    patched_stages.setattr(pipeline_module, "live_lookups", lambda *a: pytest.fail("unexpected live request"))
+    result = run_pipeline(image_path, city="Nowhere", options=PipelineOptions(allow_manual_placement=True))
+    assert result.status == "needs_city"
+    assert not result.summary["live_lookups_enabled"]
 
 
 @pytest.fixture
@@ -479,8 +527,8 @@ def _dense_ocr(path, rgb, **kwargs):
     labels = fake_labels()
     if kwargs.get("rapidocr_detector_limit_side_len"):
         labels += [
-            OcrLabel(text="Elm St", x=900.0, y=500.0, width=30.0, height=8.0, confidence=0.9),
-            OcrLabel(text="Pine Rd", x=1200.0, y=200.0, width=30.0, height=8.0, confidence=0.9),
+            OcrLabel(text="Elm St", x=900.0, y=500.0, width=30.0, height=8.0, confidence=90),
+            OcrLabel(text="Pine Rd", x=1200.0, y=200.0, width=30.0, height=8.0, confidence=90),
         ]
     return labels
 
@@ -489,36 +537,33 @@ def test_sparse_labels_retry_ocr_at_full_resolution(large_image_path, patched_st
     patched_stages.setattr(pipeline_module, "extract_ocr_labels_from_rgb", _dense_ocr)
     patched_stages.setattr(
         pipeline_module,
-        "georeference_from_labels",
-        lambda labels, *args, **kwargs: fake_georeference() if len(labels) > 2 else None,
+        "match_places",
+        lambda labels, *args, **kwargs: fake_placement() if len(labels) > 2 else None,
     )
-    patched_stages.setattr(pipeline_module, "_road_search_fallback", lambda *args: None)
     result = run_pipeline(large_image_path, city="Austin, TX")
     assert result.status == "complete"
     assert result.summary["ocr_dense_retry_label_count"] == 4
     assert len(result.labels) == 4
 
 
-def test_dense_retry_replaces_a_weak_road_fit_only_when_clearly_better(large_image_path, patched_stages):
+def test_dense_retry_replaces_a_draft_only_when_more_reliable(large_image_path, patched_stages):
     patched_stages.setattr(pipeline_module, "extract_ocr_labels_from_rgb", _dense_ocr)
-    patched_stages.setattr(pipeline_module, "georeference_from_labels", lambda *args, **kwargs: None)
-    weak = fake_georeference()
-    strong = fake_georeference()
+    draft = fake_placement(automatic=False, uncertainty=20)
+    detailed = fake_placement(automatic=False, uncertainty=3)
     patched_stages.setattr(
-        pipeline_module,
-        "_road_search_fallback",
-        lambda rgb, extraction, labels, city: strong if len(labels) > 2 else weak,
+        pipeline_module, "match_places", lambda labels, *a, **kw: detailed if len(labels) > 2 else draft
     )
-    scores = {id(weak): 0.75, id(strong): 0.95}
-    patched_stages.setattr(
-        pipeline_module,
-        "_full_resolution_road_score",
-        lambda rgb, georeference, labels, city: scores.get(id(georeference), 0.0),
-    )
-    assert run_pipeline(large_image_path, city="Austin, TX").georeference is strong
-
-    scores[id(strong)] = 0.77
-    assert run_pipeline(large_image_path, city="Austin, TX").georeference is weak
+    opts = PipelineOptions(allow_manual_placement=True)
+    first = run_pipeline(large_image_path, city="Austin, TX", options=opts)
+    assert first.summary["placement_uncertainty_px"] == 3
+    assert first.status == "needs_city" and first.geojson is None
+    detailed = fake_placement(automatic=False, uncertainty=28)
+    second = run_pipeline(large_image_path, city="Austin, TX", options=opts)
+    assert second.summary["placement_uncertainty_px"] == 20
+    assert second.geojson is None
+    detailed = fake_placement(automatic=True)
+    confirmed = run_pipeline(large_image_path, city="Austin, TX", options=opts)
+    assert confirmed.georeference is detailed.result
 
 
 def test_small_images_skip_the_dense_ocr_retry(image_path, patched_stages):
@@ -529,8 +574,7 @@ def test_small_images_skip_the_dense_ocr_retry(image_path, patched_stages):
         return fake_labels()
 
     patched_stages.setattr(pipeline_module, "extract_ocr_labels_from_rgb", ocr)
-    patched_stages.setattr(pipeline_module, "georeference_from_labels", lambda *args, **kwargs: None)
-    patched_stages.setattr(pipeline_module, "_road_search_fallback", lambda *args: None)
+    patched_stages.setattr(pipeline_module, "match_places", lambda *args, **kwargs: None)
     run_pipeline(image_path, city="Austin, TX")
     assert calls == [None]
 
@@ -580,7 +624,7 @@ def test_photo_rejection_requires_weak_mask_and_no_label_support():
 def test_unscaled_diagram_preserves_trace_without_guessing_city(image_path, patched_stages):
     message = OcrLabel("Map not to scale", 80, 40, 95, 12, 98)
     patched_stages.setattr(pipeline_module, "_read_labels", lambda *a, **kw: (message,))
-    patched_stages.setattr(pipeline_module, "georeference_from_labels", lambda *a, **kw: fake_georeference())
+    patched_stages.setattr(pipeline_module, "match_places", lambda *a, **kw: fake_placement())
     result = run_pipeline(image_path, city="Austin", options=PipelineOptions(allow_manual_placement=True))
     assert result.status == "needs_city" and result.summary["not_to_scale"]
     assert result.summary["pixel_geometry"]["type"] == "Polygon"
@@ -593,21 +637,29 @@ def test_road_label_is_not_a_city_anchor_on_transit_diagram(monkeypatch):
     extraction = replace(fake_extraction(), diagnostics={"segmentation_engine": "zone-fill"})
     rgb = np.full((120, 160, 3), 190, dtype=np.uint8)
     labels = (replace(fake_labels()[0], text="E Houston"), replace(fake_labels()[1], text="Transit Center"))
-    monkeypatch.setattr(pipeline_module, "_label_anchors", lambda *a: [])
-    monkeypatch.setattr(pipeline_module, "resolve_city_contexts", lambda *a: [])
-    monkeypatch.setattr(pipeline_module, "georeference_from_city_context", lambda *a: pytest.fail("guessed city"))
+    monkeypatch.setattr(pipeline_module.atlas, "register", lambda *a, **kw: pytest.fail("guessed city"))
     assert pipeline_module._printed_transit_diagram(rgb, extraction, labels)
-    assert pipeline_module._road_search_fallback(rgb, extraction, labels, None) is None
+    assert not pipeline_module.atlas.title_cities(labels)
+    result, _, _ = pipeline_module._locate(
+        None,
+        rgb,
+        extraction,
+        labels,
+        None,
+        PipelineOptions(allow_tesseract_fallback=False),
+        {"timings": {}},
+        retry=False,
+    )
+    assert result is None
 
 
 @pytest.mark.parametrize("count", [0, 5, 12])
-def test_blank_zone_thumbnail_reuses_native_labels_and_keeps_sparse_search(
-    image_path, patched_stages, count,
+def test_blank_zone_thumbnail_reuses_native_labels_and_searches_once(
+    image_path,
+    patched_stages,
+    count,
 ):
     from dataclasses import replace
-    from map_boundary_builder import road_match, street_consensus
-
-    extraction = replace(fake_extraction(), style="overlay", diagnostics={"segmentation_engine": "zone-fill"})
     native = tuple(replace(fake_labels()[0], text=f"Place {i}") for i in range(count))
     reads, searches = [], []
 
@@ -615,25 +667,19 @@ def test_blank_zone_thumbnail_reuses_native_labels_and_keeps_sparse_search(
         reads.append(preview)
         return () if preview else native
 
-    patched_stages.setattr(pipeline_module, "segment_image", lambda *a, **kw: extraction)
-    patched_stages.setattr(pipeline_module, "_paper_zone", lambda *a: False)
+    patched_stages.setattr(pipeline_module, "_read_mode", lambda *a: "preview")
     patched_stages.setattr(pipeline_module, "_read_labels", read)
-    patched_stages.setattr(road_match, "overview_window", lambda rgb: (0, 0, 160, 120))
-    patched_stages.setattr(street_consensus, "fit_consensus", lambda *a: searches.append("full"))
-    patched_stages.setattr(road_match, "fit_overview", lambda *a: searches.append("crop"))
-    patched_stages.setattr(pipeline_module, "_georeference_and_export", lambda **kw: kw)
+    patched_stages.setattr(
+        pipeline_module.atlas, "register", lambda *a, **kw: searches.append(kw.get("global_search", True))
+    )
     result = run_pipeline(image_path)
-    assert result["labels"] == native
+    assert result.labels == native
     assert reads == [True, False]
-    if count > 8:
-        assert searches == []
-        assert result["overview_crop"] is not None
-    else:
-        assert searches == ["full", "crop"]
+    assert searches == [True]
+    assert result.status == "needs_city"
 
 
 def test_split_scale_warning_stays_review_only(image_path, patched_stages):
-    from map_boundary_builder import landmarks
 
     labels = (
         OcrLabel("Mapnot", 75, 40, 70, 10, 95),
@@ -641,7 +687,7 @@ def test_split_scale_warning_stays_review_only(image_path, patched_stages):
         *fake_labels(),
     )
     patched_stages.setattr(pipeline_module, "_read_labels", lambda *a, **kw: labels)
-    patched_stages.setattr(landmarks, "locate", lambda *a, **kw: fake_georeference())
+    patched_stages.setattr(pipeline_module.sites, "locate", lambda *a, **kw: fake_placement())
     result = run_pipeline(image_path, options=PipelineOptions(allow_manual_placement=True))
     assert result.status == "needs_city" and result.summary["not_to_scale"]
     assert result.summary["suggested_placement"]["origin_x_ratio"] == .5
@@ -650,7 +696,6 @@ def test_split_scale_warning_stays_review_only(image_path, patched_stages):
 
 
 def test_detail_recovery_is_only_a_draft(image_path, patched_stages):
-    from map_boundary_builder import civic, landmarks, road_match
 
     diagram = (OcrLabel("Transit Center", 55, 45, 90, 16, 99), *fake_labels() * 24)
     warning = OcrLabel("Map not to cale", 70, 52, 65, 10, 96)
@@ -661,11 +706,14 @@ def test_detail_recovery_is_only_a_draft(image_path, patched_stages):
         return (*diagram, warning) if reads[-1] else diagram
 
     patched_stages.setattr(pipeline_module, "extract_ocr_labels_from_rgb", read)
-    patched_stages.setattr(civic, "fit_landmarks", lambda *a, **kw: None)
     patched_stages.setattr(
-        landmarks, "locate", lambda rgb, labels, *a, **kw: fake_georeference() if warning in labels else None,
+        pipeline_module.sites,
+        "locate",
+        lambda rgb, labels, *a, **kw: fake_placement() if warning in labels else None,
     )
-    patched_stages.setattr(road_match, "confirm_landmarks", lambda *a: pytest.fail("unexpected auto placement"))
+    patched_stages.setattr(
+        pipeline_module.atlas, "register", lambda *a, **kw: pytest.fail("unexpected auto placement")
+    )
     result = run_pipeline(image_path, options=PipelineOptions(allow_manual_placement=True))
     assert reads == [None, 896]
     assert result.status == "needs_city" and result.summary["not_to_scale"]
@@ -673,7 +721,8 @@ def test_detail_recovery_is_only_a_draft(image_path, patched_stages):
     assert result.geojson is None and result.georeference is None
 
     from dataclasses import replace
-    patched_stages.setattr(pipeline_module, "georeference_from_labels", lambda *a, **kw: fake_georeference())
+
+    patched_stages.setattr(pipeline_module, "match_places", lambda *a, **kw: fake_placement())
     retry = complete_with_city(
         image_path, replace(result, labels=diagram), "Austin", options=PipelineOptions(allow_manual_placement=True),
     )
@@ -681,10 +730,21 @@ def test_detail_recovery_is_only_a_draft(image_path, patched_stages):
     assert reads == [None, 896]
 
 
-def test_card_probe_ignores_flat_padding_but_keeps_app_chrome():
+def test_card_probe_crops_padding_but_preserves_app_chrome_for_text(tmp_path, monkeypatch):
+    import _boundary_native as native
+
     rgb = np.full((720, 460, 3), 23, np.uint8)
     rgb[120:600, 40:420] = (160, 220, 255)
-    assert pipeline_module._letterboxed(rgb, 40, 120, 380, 480)
+    assert native.window(rgb) == [40, 120, 420, 600]
     rgb[20:40, 100:120] = 255
-    assert not pipeline_module._letterboxed(rgb, 40, 120, 380, 480)
-    assert not pipeline_module._letterboxed(rgb, 0, 120, 380, 480)
+    path = tmp_path / "screen.png"
+    Image.fromarray(rgb).save(path)
+
+    def check_chrome(path, image, **kw):
+        np.testing.assert_array_equal(image, rgb)
+        return fake_labels()
+
+    monkeypatch.setattr(pipeline_module, "_read_labels", check_chrome)
+    monkeypatch.setattr(pipeline_module, "segment_image", lambda *a, **kw: fake_extraction())
+    monkeypatch.setattr(pipeline_module.atlas, "register", lambda *a, **kw: fake_georeference())
+    assert run_pipeline(path).status == "complete"
