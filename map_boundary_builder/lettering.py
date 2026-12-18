@@ -202,3 +202,46 @@ def fine_print(rgb, initial, needed):
     boxes, ink = _lines(rgb, scale)
     if len(boxes) >= needed:
         yield Scan(read(boxes, _READER) + read(boxes, _FINE_READER), ink, scale)
+
+    # The strongest words can be street names printed across much
+    # fainter place names. Look for the two layers separately, after
+    # the ordinary readings have failed geometric verification.
+    for detect, pixels, ratio in _faint_layers(rgb, gray):
+        scale = min(ratio, 1216 / max(gray.shape))
+        boxes, ink = _lines(cv2.cvtColor(detect, cv2.COLOR_GRAY2RGB), scale)
+        if len(boxes) < needed:
+            continue
+        observations = tuple(
+            word
+            for factor, stretch in ((0.76, 0.93), (0.89, 1.15))
+            for word in _recognize(pixels, boxes, factor, stretch, model=_FINE_READER)
+        )
+        if observations:
+            yield Scan(observations, ink, scale)
+
+
+def _faint_layers(rgb, gray):
+    """Expose quiet type in a tint without treating a predicted name as evidence."""
+    dark = np.median(gray[::13, ::13]) < 128
+    # On a dark map, the darkest channel changes least across a
+    # translucent coloured wash. Use the opposite on light paper.
+    channel = cv2.min if dark else cv2.max
+    r, g, b = cv2.split(rgb)
+    neutral = channel(channel(r, g), b)
+    quiet = cv2.addWeighted(gray, 0.62, neutral, 0.38, 0)
+    yield quiet, quiet, 0.73
+
+    # Suppress very bright foreground ink to locate the quieter row.
+    # Read the glyphs from the unmodified image. An overprint must
+    # never turn into invented characters in the text recognizer.
+    active = gray if dark else cv2.bitwise_not(gray)
+    excess = cv2.subtract(active, cv2.blur(active, (15, 15)))
+    foreground = np.arange(256, dtype=np.float32)
+    boost = np.uint8(np.clip(foreground * 3.45 + 20, 20, 225))
+    suppress = np.uint8(np.clip((foreground - 118) * 5, 0, 255))
+    lines = cv2.subtract(cv2.LUT(excess, boost), cv2.LUT(active, suppress))
+    if not dark:
+        lines = cv2.bitwise_not(lines)
+    yield lines, gray, 0.95
+    if 1216 / max(gray.shape) > 0.73:
+        yield lines, gray, 0.73

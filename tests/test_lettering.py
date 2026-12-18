@@ -144,6 +144,55 @@ def test_fine_print_reuses_boxes_and_stops_before_redetection(monkeypatch):
     assert not initial.words
 
 
+@pytest.mark.parametrize("dark", [True, False])
+def test_faint_lines_are_detected_separately_but_read_on_the_original(dark):
+    gray = np.full((480, 720), 35, np.uint8)
+    gray[60:63, 100:141] = 96
+    gray[90:93, 100:141] = 220
+    if not dark:
+        gray = 255 - gray
+    rgb = np.repeat(gray[..., None], 3, axis=2)
+    rgb[:, 250:, 0] = 150 if dark else 105
+    layers = list(lettering._faint_layers(rgb, gray))
+    quiet, pixels, _ = layers[0]
+    assert quiet is pixels
+    assert np.array_equal(quiet, gray)
+    for detect, pixels, _ in layers[1:]:
+        assert pixels is gray
+        contrast = detect if dark else 255 - detect
+        assert contrast[61, 120] > contrast[91, 120] + 100
+    assert len(layers) == 3
+    # A tall screen already at the detector limit should only get one
+    # reading of the foreground-suppressed image.
+    tall = np.tile(gray, (4, 1))
+    assert len(list(lettering._faint_layers(np.tile(rgb, (4, 1, 1)), tall))) == 2
+
+
+def test_washed_out_landmarks_survive_stronger_road_labels(tmp_path, monkeypatch):
+    from tools.evaluate_place_challenge import evaluate
+
+    monkeypatch.setenv("MAP_BOUNDARY_BLOCK_NETWORK", "1")
+    # Relative point positions and a known projected camera for Antibes.
+    # Cover the same ground three times, changing only the label positions.
+    scene = (
+        "Antibes",
+        "FR",
+        793136.90 + 5400869.77j,
+        34.64524 - 3.00862j,
+        [
+            (-306.90, 163.72, "La Malmaison"),
+            (11.09, 1.21, "Picasso Museum"),
+            (-33.05, 55.29, "Juan-les-Pins"),
+            (-335.47, 49.76, "Le Cannet"),
+            (-263.37, -159.40, "Sophia Antipolis"),
+        ],
+        3291428678,
+    )
+    for variant in (None, "reflected", "shuffled"):
+        result = evaluate(tmp_path / "coast.jpg", scene, variant, style="washed")
+        assert result["passed"], result
+
+
 def test_failed_retry_keeps_observations_and_is_not_cached_or_repeated(monkeypatch):
     labels = tuple(OcrLabel(f"Line {i}", i * 120, 71, 84, 22, 91) for i in range(1, 5))
     search = search_for(labels)
