@@ -129,6 +129,10 @@ def segment_image(
                 from .inclusions import verify
 
                 result = verify(grid, result, allow_model)
+            if (result.diagnostics or {}).get("method") == "model":
+                from .linework import refine as refine_linework
+
+                result = refine_linework(grid, result, simplify_px, allow_model)
         return result
     raise ValueError("No service-area polygon could be extracted")
 

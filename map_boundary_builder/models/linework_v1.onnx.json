@@ -1,0 +1,31 @@
+{
+  "architecture": "linework-v1",
+  "artifact": {
+    "bytes": 1485663,
+    "sha256": "4c2a09ba1f3223f9826a28c7e61baf7c2ad7ea52db64f3be40eb06a2948283cf"
+  },
+  "license": "MIT",
+  "onnx_input_name": "rgb",
+  "onnx_output_name": "lines",
+  "production": {
+    "input_channels": 8,
+    "logits": [
+      "surface",
+      "stroke",
+      "presence"
+    ],
+    "spatial_multiple": 32
+  },
+  "training": {
+    "checkpoint": "008000.pt",
+    "script": "tools/train_linework.py",
+    "source": "Procedurally generated maps only",
+    "versions": {
+      "numpy": "2.4.6",
+      "onnx": "1.22.0",
+      "opencv-python-headless": "4.10.0.84",
+      "pillow": "12.2.0",
+      "torch": "2.12.1"
+    }
+  }
+}

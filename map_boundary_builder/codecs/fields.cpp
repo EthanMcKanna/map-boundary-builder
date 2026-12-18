@@ -255,7 +255,14 @@ class FieldNetwork {
             throw std::invalid_argument("Expected a batch of channels-first tensors");
         check_size(input.shape(3), input.shape(2));
         int h = input.shape(2), w = input.shape(3), n = input.shape(0);
-        int stride = graph->layers.size() == 18 ? 16 : 8;
+        // Every reduction before the first skip must divide both axes.
+        // The number of convolutions at a given resolution can vary.
+        int stride = 1;
+        for (const auto& layer : graph->layers) {
+            if (layer.skip >= 0)
+                break;
+            stride *= layer.sy;
+        }
         if (h * w > 4194304 || (graph->reading ? h != 32 : h % stride || w % stride) ||
             (graph->name == "corner" && w != 40))
             throw std::invalid_argument("Unexpected input size for field model");
